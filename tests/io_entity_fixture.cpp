@@ -5,9 +5,11 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <span>
 #include <string>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -419,6 +421,50 @@ TEST_F(io_entity_fixture, io_query_lengths_preserve_uint_max_boundary) {
     EXPECT_FALSE(ace::services::kernel_controller::is_io_length_supported(max_length + 1U));
 }
 
+// Verifies that typed send, recv and sendto use complete byte lengths without consuming the entities.
+TEST_F(io_entity_fixture, typed_network_queries_preserve_byte_lengths) {
+    int sockets[2];
+    ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+    ace::net::connection connection(sockets[0], false);
+    ace::net::net_interface interface(sockets[1], false);
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    const auto* destination = reinterpret_cast<const sockaddr*>(&address);
+
+    std::vector<std::uint16_t> vector {1, 2, 3};
+    std::array<std::uint32_t, 2> array {4, 5};
+    std::span fixed(array);
+    std::span<std::uint16_t> dynamic(vector);
+    std::span<std::uint32_t> empty;
+    const auto check_range = [&](auto& range, const std::size_t expected_bytes) {
+        // Query construction performs no I/O. The published length can be
+        // checked for all families without touching a kernel controller.
+        EXPECT_EQ(expected_bytes, connection.send(range)._len);
+        EXPECT_EQ(expected_bytes, connection.recv(range)._len);
+        EXPECT_EQ(expected_bytes, interface.sendto(range, 0, destination, sizeof(address))._len);
+    };
+
+    check_range(vector, 3 * sizeof(std::uint16_t));
+    check_range(array, 2 * sizeof(std::uint32_t));
+    check_range(fixed, 2 * sizeof(std::uint32_t));
+    check_range(dynamic, 3 * sizeof(std::uint16_t));
+    check_range(empty, 0);
+    vector.clear();
+    check_range(vector, 0);
+    std::array<std::uint32_t, 0> empty_array;
+    check_range(empty_array, 0);
+    EXPECT_FALSE(connection.is_closed());
+    EXPECT_FALSE(interface.is_closed());
+    const auto [connection_fd, connection_closed] = connection.extract();
+    const auto [interface_fd, interface_closed] = interface.extract();
+    EXPECT_EQ(sockets[0], connection_fd);
+    EXPECT_EQ(sockets[1], interface_fd);
+    EXPECT_FALSE(connection_closed);
+    EXPECT_FALSE(interface_closed);
+    EXPECT_EQ(0, ::close(sockets[0]));
+    EXPECT_EQ(0, ::close(sockets[1]));
+}
+
 // Verifies that every raw read/write/send/receive query reports oversize input asynchronously.
 TEST_F(io_entity_fixture, oversize_io_queries_return_eoverflow_without_submission) {
     int pipe_fds[2] = {-1, -1};
@@ -806,6 +852,64 @@ TEST_F(io_entity_fixture, direct_close_query_discard_remains_non_owning) {
     EXPECT_TRUE(ace::empty());
     ::close(pipe_fds[0]);
     ::close(pipe_fds[1]);
+}
+
+// Verifies bind, connect and listen transfer FD ownership at query creation.
+TEST_F(io_entity_fixture, transitions_own_socket_before_await) {
+    using socket_type = ace::net::socket_entity<AF_INET, SOCK_STREAM>;
+    using stream_type = ace::net::stream_mode_entity<AF_INET, SOCK_STREAM>;
+    const auto source_is_consumed = [&](auto start, auto make_entity) {
+        const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        ASSERT_GE(fd, 0);
+        auto source = make_entity(fd);
+        {
+            auto request = start(source);
+            auto moved_request = std::move(request);
+            // The query must keep the FD alive even though source was consumed.
+            EXPECT_TRUE(source.is_closed());
+            expect_fd_open(fd);
+            (void)moved_request;
+        }
+        // Draining the dispatcher checks that discarding the query releases its FD.
+        run_dispatcher();
+        const auto [remaining_fd, closed] = source.extract();
+        if (not closed)
+            (void)::close(remaining_fd);
+        else {
+            const int result = ::fcntl(fd, F_GETFD);
+            EXPECT_EQ(-1, result);
+            if (result != -1)
+                (void)::close(fd);
+        }
+    };
+    const auto make_socket = [](int fd) { return socket_type(fd); };
+    source_is_consumed([](auto& source) { return source.bind(INADDR_LOOPBACK, 0); }, make_socket);
+    source_is_consumed([](auto& source) { return source.connect(INADDR_LOOPBACK, 1); }, make_socket);
+    source_is_consumed([](auto& source) { return source.listen(); },
+        [](int fd) { return stream_type(fd, false); });
+}
+
+// Verifies a successful accept CQE owns the accepted FD before the waiter resumes.
+TEST_F(io_entity_fixture, accept_query_closes_unclaimed_completion) {
+    const int listener_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(listener_fd, 0);
+    const int accepted_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ace::net::listener listener(listener_fd, false);
+    ASSERT_GE(accepted_fd, 0);
+    {
+        auto request = listener.accept();
+        request.on_result(accepted_fd);
+        // Dropping a successful query models the waiter being canceled before resume.
+        expect_fd_open(accepted_fd);
+    }
+    const auto status = ::fcntl(accepted_fd, F_GETFD);
+    EXPECT_EQ(-1, status);
+    if (status != -1)
+        (void)::close(accepted_fd);
+    const auto [fd, closed] = listener.extract();
+    EXPECT_EQ(listener_fd, fd);
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(0, ::close(fd));
 }
 
 // Verifies that connection::recv(vector) writes only the vector's logical size.

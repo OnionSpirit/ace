@@ -35,8 +35,8 @@ namespace ace::fs {
      *
      * @details Stores a @c std::filesystem::path and provides async
      * @c open() / @c open_rewrite() / @c open_rdonly() / @c open_wronly()
-     * methods.  On successful open, the entity is consumed and produces a
-     * @c file_link.
+     * methods. Creating an open query consumes the entity. A successful query
+     * produces a @c file_link.
      */
     struct file;
 
@@ -140,8 +140,7 @@ namespace ace::fs {
      *
      * @details On construction, the file is in "idle" state (invalid FD).
      * Calling one of the @c open() variants returns an @c open_query
-     * awaitable; on success, @c await_resume() consumes the entity and
-     * returns a @c file_link ready for I/O.
+     * awaitable which takes ownership of the pathname and any existing FD.
      */
     struct ace::fs::file : io::entity<file> {
 
@@ -194,37 +193,76 @@ namespace ace::fs {
          * @brief Awaitable query for opening a file via @c io_uring.
          *
          * @details Submits @c io_uring_prep_open to @c kernel_controller.
-         * On success, @c await_resume() consumes the @c file entity and
-         * returns a @c file_link.
+         * Its pathname and any existing FD stay valid independently of the
+         * source. If the open completes after cancellation, the returned FD
+         * is closed when the query is destroyed.
          */
-        struct open_query : io::query<open_query> {
+        struct open_query : io::detail::transition_query<open_query> {
 
-            IMPORT_IO_QUERY_ENV(open_query)
+            using io::detail::transition_query<open_query>::_res;
 
             open_query() = delete;
+            open_query(const open_query&) = delete;
+            open_query(open_query&&) noexcept = default;
 
+            /**
+             * @brief Copies an explicit pathname and takes any source descriptor.
+             * @param entity Source file, invalidated on construction.
+             * @param path NUL-terminated pathname, which can point into the source.
+             * @param flags Open flags.
+             * @param mode Permissions for a newly created file.
+             */
             explicit open_query(file&& entity, const char* path, const int flags, const mode_t mode)
-                : io_query_t(0)
-                , _entity(entity)
+                : transition_query(0)
                 , _path(path)
                 , _flags(flags)
-                , _mode(mode) {}
-
-            bool setup_query(services::kernel_observer* kwp) const noexcept {
-                return services::kernel_controller::open(kwp, _path, _flags, _mode);
+                , _mode(mode) {
+                entity._path.clear();
+                _source.take(entity);
             }
 
             /**
-             * @brief Consumes the entity with the opened descriptor.
-             * @return A @c file_link ready for I/O.
+             * @brief Takes ownership of the source pathname and descriptor.
+             * @param entity Source file, invalidated on construction.
+             * @param flags Open flags.
+             * @param mode Permissions for a newly created file.
              */
-            [[nodiscard]] auto await_resume() const {
-                _entity._fd = _res;
-                return io::link::consume(_entity);
+            explicit open_query(file&& entity, const int flags, const mode_t mode)
+                : transition_query(0)
+                , _path(std::exchange(entity._path, {}))
+                , _flags(flags)
+                , _mode(mode) {
+                _source.take(entity);
             }
 
-            file& _entity;      ///< Entity being consumed by the open operation.
-            const char* _path;  ///< Path of the file to open.
+            /// @brief Submits the query using the owned pathname.
+            bool setup_query(services::kernel_observer* kwp) const noexcept {
+                return services::kernel_controller::open(kwp, _path.c_str(), _flags, _mode);
+            }
+
+            /**
+             * @brief Adopts the opened descriptor before waking the awaiting coroutine.
+             * @param res Completion result or negative errno.
+             */
+            void on_result(int res) override {
+                if (res >= 0)
+                    _opened.reset(res);
+                transition_query::on_result(res);
+            }
+
+            /**
+             * @brief Returns the opened file or its error.
+             * @return A @c file_link owning the opened FD on success.
+             */
+            [[nodiscard]] auto await_resume() {
+                _source.reset();
+                return _res >= 0 ? file_link{_opened.release(), false} : file_link{_res, true};
+            }
+
+        private:
+            io::detail::transition_descriptor _source; ///< Descriptor owned before the open.
+            io::detail::transition_descriptor _opened; ///< Completed open, until handed to the result.
+            std::filesystem::path _path; ///< Stable input for the kernel.
             const int _flags;   ///< Open flags (O_CREAT, O_RDWR, ...).
             const mode_t _mode; ///< Permission bits for newly created files.
         };
@@ -236,7 +274,7 @@ namespace ace::fs {
          * @return Awaitable resolving to a @c file_link.
          */
         ACE_AWAIT_NODISCARD auto open_impl(const int flags, const mode_t mode)
-        { return open_query { std::move(*this), _path.c_str(), flags, mode}; }
+        { return open_query { std::move(*this), flags, mode}; }
 
         /**
          * @brief Opens the file for append + read/write, creating it if missing.
@@ -245,7 +283,7 @@ namespace ace::fs {
          * @return Awaitable resolving to a @c file_link.
          */
         ACE_AWAIT_NODISCARD auto open(const int flags = O_CREAT | O_APPEND | O_RDWR, const mode_t mode = 0777)
-        -> open_query { return open_query { std::move(*this), _path.c_str(), flags, mode }; }
+        -> open_query { return open_query { std::move(*this), flags, mode }; }
 
         /**
          * @brief Opens the file for rewrite, creating it if it does not exist.
@@ -256,21 +294,21 @@ namespace ace::fs {
          * opened @c file_link.
          */
         ACE_AWAIT_NODISCARD auto open_rewrite()
-        -> open_query { return open_query { std::move(*this), _path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0777 }; }
+        -> open_query { return open_query { std::move(*this), O_CREAT | O_TRUNC | O_RDWR, 0777 }; }
 
         /**
          * @brief Opens the file read-only.
          * @return Awaitable resolving to a @c file_link.
          */
         ACE_AWAIT_NODISCARD auto open_rdonly()
-        -> open_query { return open_query { std::move(*this), _path.c_str(), O_RDONLY, 0777 }; }
+        -> open_query { return open_query { std::move(*this), O_RDONLY, 0777 }; }
 
         /**
          * @brief Opens the file for append + write-only, creating it if missing.
          * @return Awaitable resolving to a @c file_link.
          */
         ACE_AWAIT_NODISCARD auto open_wronly()
-        -> open_query { return open_query { std::move(*this), _path.c_str(), O_CREAT | O_APPEND | O_WRONLY, 0777 }; }
+        -> open_query { return open_query { std::move(*this), O_CREAT | O_APPEND | O_WRONLY, 0777 }; }
 
     };
 

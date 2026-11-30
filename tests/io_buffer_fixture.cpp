@@ -1,5 +1,6 @@
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <limits>
 #include <new>
@@ -14,8 +15,24 @@
 
 #include <ace/core/arena.h>
 #include <ace/io.h>
+#include <ace/futures/backup.h>
 
 struct io_buffer_fixture : ::testing::Test {};
+
+namespace {
+
+struct recording_output_link final : ace::io::link {
+    std::vector<std::vector<std::byte>> writes;
+
+protected:
+    void output_action(ace::io::buffer&& buffer) override {
+        writes.push_back(buffer.as<std::vector<std::byte>>());
+    }
+
+    ace::promise<int> input_action(void*, std::size_t) override { co_return 0; }
+};
+
+} // namespace
 
 // Verifies that expand() allocates writable storage.
 TEST_F(io_buffer_fixture, buffer_expand) {
@@ -138,6 +155,152 @@ TEST_F(io_buffer_fixture, buffer_append_span_dynamic) {
     ace::io::buffer buffer;
     EXPECT_TRUE(buffer.append(span));
     EXPECT_EQ(values.size() * sizeof(int), buffer.len());
+}
+
+// Verifies zero, exact limits and overflow without constructing an invalid span.
+TEST_F(io_buffer_fixture, checked_typed_byte_count_boundaries) {
+    using ace::io::detail::checked_byte_count;
+    constexpr auto max_bytes = std::numeric_limits<std::size_t>::max();
+    constexpr auto max_words = max_bytes / sizeof(std::uint64_t);
+
+    // One-byte elements use the entire size_t range. A wider element type
+    // reaches its last representable count before the first wrapping product.
+    EXPECT_EQ(0u, checked_byte_count<std::uint64_t>(0));
+    EXPECT_EQ(max_bytes, checked_byte_count<std::byte>(max_bytes));
+    EXPECT_EQ(max_words * sizeof(std::uint64_t), checked_byte_count<std::uint64_t>(max_words));
+    EXPECT_FALSE(checked_byte_count<std::uint64_t>(max_words + 1).has_value());
+
+    // The configured limit must reject the first count whose full byte range
+    // cannot fit the SQE, even when that product still fits in size_t.
+    constexpr auto sqe_max = ace::services::kernel_controller::max_io_length;
+    constexpr auto sqe_words = sqe_max / sizeof(std::uint32_t);
+    EXPECT_EQ(sqe_max, checked_byte_count<std::byte>(sqe_max, sqe_max));
+    EXPECT_EQ(sqe_words * sizeof(std::uint32_t), checked_byte_count<std::uint32_t>(sqe_words, sqe_max));
+    EXPECT_FALSE(checked_byte_count<std::uint32_t>(sqe_words + 1, sqe_max).has_value());
+}
+
+// Verifies byte content and order for typed append and prepend across container families.
+TEST_F(io_buffer_fixture, buffer_typed_append_and_prepend_copy_bytes) {
+    const std::vector<std::uint16_t> vector {0x1234, 0xABCD};
+    const std::array<std::uint32_t, 2> array {0xABCDEF01, 0xA6543210};
+    const std::span fixed(array);
+    const std::span<const std::uint16_t> dynamic(vector);
+    ace::io::buffer buffer;
+    ASSERT_TRUE(buffer.append(vector));
+    ASSERT_TRUE(buffer.prepend(array));
+    ASSERT_TRUE(buffer.append(fixed));
+    ASSERT_TRUE(buffer.prepend(dynamic));
+
+    // Compare object representations so embedded zero bytes and byte order
+    // never affect the expected data.
+    std::vector<std::byte> expected;
+    const auto vector_bytes = std::as_bytes(dynamic);
+    const auto array_bytes = std::as_bytes(fixed);
+    for (const auto bytes : {vector_bytes, std::span<const std::byte>(array_bytes),
+                            vector_bytes, std::span<const std::byte>(array_bytes)})
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+    EXPECT_EQ(expected, buffer.as<std::vector<std::byte>>());
+}
+
+// Verifies empty typed containers preserve existing payload and contribute zero bytes.
+TEST_F(io_buffer_fixture, buffer_typed_empty_ranges_preserve_payload) {
+    const std::vector<std::uint16_t> vector;
+    const std::array<std::uint32_t, 0> array;
+    const std::span fixed(array);
+    const std::span<const std::uint64_t> dynamic;
+    ace::io::buffer buffer;
+    ASSERT_TRUE(buffer.append("existing"));
+
+    // Empty ranges may have null data pointers, so these calls also exercise
+    // the case in which there is no object representation to copy.
+    EXPECT_TRUE(buffer.append(vector));
+    EXPECT_TRUE(buffer.append(array));
+    EXPECT_TRUE(buffer.append(fixed));
+    EXPECT_TRUE(buffer.append(dynamic));
+    EXPECT_TRUE(buffer.prepend(vector));
+    EXPECT_TRUE(buffer.prepend(array));
+    EXPECT_TRUE(buffer.prepend(fixed));
+    EXPECT_TRUE(buffer.prepend(dynamic));
+    EXPECT_EQ(8u, buffer.len());
+    EXPECT_EQ("existing", buffer.as<std::string>());
+}
+
+// Verifies that typed link writes emit exactly the bytes of each vector and array.
+TEST_F(io_buffer_fixture, link_write_typed_vector_and_array) {
+    recording_output_link link;
+    const std::vector<std::uint16_t> vector {0x1234, 0xAB00};
+    const std::array<std::uint32_t, 2> array {0xABCD0001, 0xA6543210};
+
+    link.write(vector);
+    link.write(array);
+
+    // Object representations account for host byte order and include zero bytes.
+    const auto vector_bytes = std::as_bytes(std::span(vector));
+    const auto array_bytes = std::as_bytes(std::span(array));
+    ASSERT_EQ(2u, link.writes.size());
+    EXPECT_EQ(std::vector<std::byte>(vector_bytes.begin(), vector_bytes.end()), link.writes[0]);
+    EXPECT_EQ(std::vector<std::byte>(array_bytes.begin(), array_bytes.end()), link.writes[1]);
+}
+
+// Verifies that fixed and dynamic spans write only the selected elements.
+TEST_F(io_buffer_fixture, link_write_typed_spans) {
+    recording_output_link link;
+    const std::array<std::uint32_t, 9> storage {0xABCDEF01, 0xA6543210, 0xA0B0C0D0,
+                                                1, 2, 3, 4, 5, 6};
+    const auto fixed = std::span(storage).first<2>();
+    const std::span<const std::uint32_t> dynamic(storage.data() + 1, 2);
+
+    link.write(fixed);
+    link.write(dynamic);
+
+    // The backing array includes bytes past each view, so submitting those
+    // bytes would be observable even if no out-of-bounds access occurred.
+    const auto fixed_bytes = std::as_bytes(fixed);
+    const auto dynamic_bytes = std::as_bytes(dynamic);
+    ASSERT_EQ(2u, link.writes.size());
+    EXPECT_EQ(std::vector<std::byte>(fixed_bytes.begin(), fixed_bytes.end()), link.writes[0]);
+    EXPECT_EQ(std::vector<std::byte>(dynamic_bytes.begin(), dynamic_bytes.end()), link.writes[1]);
+}
+
+// Verifies that an empty typed range never dispatches an output action.
+TEST_F(io_buffer_fixture, link_write_typed_empty_ranges) {
+    recording_output_link link;
+    const std::vector<std::uint16_t> vector;
+    const std::array<std::uint32_t, 0> array;
+    const std::array<std::uint16_t, 1> storage {42};
+    const auto fixed = std::span(storage).first<0>();
+    const std::span<const std::uint32_t> dynamic;
+
+    // Cover both null data and an empty view into live storage.
+    link.write(vector);
+    link.write(array);
+    link.write(fixed);
+    link.write(dynamic);
+    EXPECT_TRUE(link.writes.empty());
+}
+
+// Verifies that a typed write propagates allocation failure before dispatching output.
+TEST_F(io_buffer_fixture, link_write_typed_allocation_failure) {
+    struct configuration_scope {
+        std::size_t limit = ace::cfg::g_config._max_allocation_size;
+        bool breach = ace::cfg::g_config._breach_memory_limit;
+        ~configuration_scope() {
+            ace::cfg::g_config._max_allocation_size = limit;
+            ace::cfg::g_config._breach_memory_limit = breach;
+        }
+    } restore;
+    recording_output_link link;
+    const std::vector<std::uint16_t> vector {0x1234};
+    const std::array<std::uint32_t, 1> array {0xABCDEF01};
+    const std::span span(array);
+
+    // Reject the buffer arena allocation without changing the source containers.
+    ace::cfg::g_config._max_allocation_size = 1;
+    ace::cfg::g_config._breach_memory_limit = false;
+    EXPECT_THROW(link.write(vector), std::bad_alloc);
+    EXPECT_THROW(link.write(array), std::bad_alloc);
+    EXPECT_THROW(link.write(span), std::bad_alloc);
+    EXPECT_TRUE(link.writes.empty());
 }
 
 // Verifies that formatted prepend inserts a chunk before existing payload.

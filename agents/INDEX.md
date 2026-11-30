@@ -336,9 +336,15 @@ UDP socket -> socket_entity -> bind -> net_interface
                                       -> connect -> connection
 ```
 
-После каждого перехода исходная entity недействительна. Ошибочное потребление при
-`bind`/`listen` и API retry отдельно отслеживается в
-[B26](ISSUES.md#b26-ошибки-bindlisten-потребляют-исходную-entity).
+Валидные запросы `bind`, `connect` и `listen` потребляют source при создании,
+копируют входной адрес и владеют FD до завершения. Ошибка ядра возвращает
+invalid entity с errno и закрывает FD. Неверный текст адреса возвращает EINVAL
+до submission, source можно использовать повторно. Запросы `fs::file::open*`
+забирают путь при создании; успешный FD остаётся во владении запроса до resume.
+Для отменённых переходов исходный CQE и отдельно отправленный cancel CQE
+дренируются до освобождения адреса запроса. Отправка отмены выполняется
+на потоке, которому принадлежит ring. Для in-frame запроса coroutine frame
+удерживается до дренирования CQE, включая discard eager результата.
 
 Основные aliases и API:
 
@@ -352,11 +358,12 @@ UDP socket -> socket_entity -> bind -> net_interface
 | `listener` | IPv4 listener с `accept`. |
 | `connection_link` | Высокоуровневый `io::link` для connection. |
 
-Aliases `socket_tcp_v6`, `socket_udp_v6` и `socket_raw_v6` существуют, но
-**сейчас сломаны и не поддерживаются**: address storage, parsing и размеры всё ещё
-IPv4-specific. IPv6 исправление явно отложено в
-[B23](ISSUES.md#b23-ipv6-aliases-используют-ipv4-storage-и-размеры); до его
-решения aliases нельзя считать рабочим API.
+Фабрики `socket_tcp_v6`, `socket_udp_v6`, `socket_raw_v6` используют
+`sockaddr_in6`; IPv4 фабрики используют `sockaddr_in`. Перегрузки с `in_addr_t`
+доступны для IPv4. Текстовые перегрузки разбирают ровно переданный диапазон.
+`accept(addr, port)` валидирует текст и принимает следующее соединение.
+Typed `send/recv/sendto` проверяют длину до умножения и возвращают
+`-EOVERFLOW` без submission для длины за пределами SQE.
 
 `connection::recv_buf()` возвращает eager `promise<io::input_t>` и требует
 `co_await`. Оба buffer-read пути сохраняют накопленные bytes при EOF;
@@ -448,10 +455,18 @@ push/pop, поскольку pipe читают несколько service runner
 каждого runner. Он готовит и отправляет socket, bind, connect, listen, accept,
 send/receive, read/write, open/close, cancel и nop operations через `io_uring`.
 Overflow SQEs буферизуются как `kernel_entity` и применяются после появления места
-в ring. Overflow branch не вызывает `io_uring_get_sqe()`: получение SQE само
-резервирует slot, поэтому свежий slot запрашивается только непосредственно перед
-подготовкой direct или deferred operation. `kernel_observer` принимает CQE и
-возвращает waiter его runner.
+в ring с сохранением FIFO. Получение SQE само резервирует slot, поэтому свежий
+slot запрашивается непосредственно перед подготовкой операции. Занятые SQE
+и ожидающие terminal CQE учитываются независимо. Отмена запроса, который
+ещё в очереди, освобождает аргументы и через `ping()` доставляет подтверждение
+и `-ECANCELED` без отправки SQE. `kernel_observer` принимает CQE и возвращает
+waiter его runner.
+
+Awaited queries держат coroutine frame до исходного CQE и, при принятой
+отмене, отдельного CQE подтверждения. Принятие результата и освобождение
+ресурсов разделены: фабрика socket закрывает FD при уничтожении запроса
+без `await_resume()`. Отмена отправляется потоком владельца ring, внешние
+buffers и query objects сохраняют стабильный адрес до completion.
 
 `kernel_controller::available()` создаёт controller текущего потока при первом
 вызове, привязывает polling service к текущему runner и сообщает доступность

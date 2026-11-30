@@ -10,7 +10,18 @@
  *
  * ### Entity state machine
  *
- * @mermaid{ graph LR; Socket[\"socket\"]-->Mapping[\"socket_entity\"]; Mapping-->|bind()|Stream[\"stream_mode_entity\"]; Mapping-->|bind()|Interface[\"net_interface\"]; Mapping-->|connect()|Connection[\"connection\"]; Stream-->|listen()|Listener[\"listener_entity\"]; Stream-->|connect()|Connection; Listener-->|accept()|Connection; }
+ * @htmlonly
+ * <div class="mermaid">
+ * graph LR
+ *     Socket --> Mapping["socket_entity"]
+ *     Mapping -->|bind| Stream["stream_mode_entity"]
+ *     Mapping -->|bind| Interface["net_interface"]
+ *     Mapping -->|connect| Connection
+ *     Stream -->|listen| Listener["listener_entity"]
+ *     Stream -->|connect| Connection
+ *     Listener -->|accept| Connection
+ * </div>
+ * @endhtmlonly
  *
  * ### Key types (from creation to data transfer)
  *
@@ -41,6 +52,8 @@
 
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <cstring>
 #include <vector>
 #include <string>
@@ -55,15 +68,90 @@ namespace ace::net {
 // ================================- META -================================
 
 
+    namespace detail {
+
+        /// @brief Address metadata for IPv4, IPv6, or a socket using a raw address.
+        template <int domain_v>
+        using address_type = std::conditional_t<domain_v == AF_INET6, sockaddr_in6,
+            std::conditional_t<domain_v == AF_INET, sockaddr_in, sockaddr_storage>>;
+
+        /// @brief Builds an IPv4 address from host-order address and port.
+        inline sockaddr_in ipv4_address(in_addr_t address, uint16_t port) noexcept {
+            sockaddr_in result{};
+            result.sin_family = AF_INET;
+            result.sin_port = htons(port);
+            result.sin_addr.s_addr = htonl(address);
+            return result;
+        }
+
+        /**
+         * @brief Parses exactly the supplied numeric address and host-order port.
+         * @return Typed address, or an empty result for malformed input.
+         */
+        template <int domain_v>
+        auto parse_address(std::string_view text, uint16_t port) noexcept
+            -> std::optional<address_type<domain_v>> {
+            constexpr auto capacity = domain_v == AF_INET6 ? INET6_ADDRSTRLEN : INET_ADDRSTRLEN;
+            if (text.empty() or text.size() >= capacity or text.find('\0') != text.npos)
+                return std::nullopt;
+            std::array<char, capacity> terminated{};
+            std::memcpy(terminated.data(), text.data(), text.size());
+
+            address_type<domain_v> address{};
+            if constexpr (domain_v == AF_INET6) {
+                address.sin6_family = AF_INET6;
+                address.sin6_port = htons(port);
+                if (inet_pton(AF_INET6, terminated.data(), &address.sin6_addr) == 1)
+                    return address;
+            } else {
+                address.sin_family = AF_INET;
+                address.sin_port = htons(port);
+                if (inet_pton(AF_INET, terminated.data(), &address.sin_addr) == 1)
+                    return address;
+            }
+            return std::nullopt;
+        }
+
+        /// @brief Keeps raw address bytes valid until a bind or connect completes.
+        struct transition_address {
+            sockaddr_storage storage{};
+            socklen_t length = 0;
+            bool present = false;
+
+            transition_address() = default;
+            transition_address(const sockaddr* address, socklen_t size)
+                : length(size), present(address != nullptr) {
+                if (present and size <= sizeof(storage) and size != 0)
+                    std::memcpy(&storage, address, size);
+            }
+
+            [[nodiscard]] bool valid() const noexcept { return length <= sizeof(storage); }
+            [[nodiscard]] const sockaddr* data() const noexcept {
+                return present ? reinterpret_cast<const sockaddr*>(&storage) : nullptr;
+            }
+
+            template <typename address_t>
+            [[nodiscard]] address_t as() const noexcept {
+                address_t result{};
+                if (present)
+                    std::memcpy(&result, &storage, std::min<std::size_t>(length, sizeof(result)));
+                return result;
+            }
+        };
+
+    }
+
     /**
      * @brief Traits class for io net entity definition
      * @tparam derived_t Derived net entity
+     * @tparam domain_v Socket address family.
      */
-    template <typename derived_t>
+    template <typename derived_t, int domain_v = AF_INET>
     struct net_entity : io::entity<derived_t> {
 
-        mutable sockaddr_in _self_sin {};  ///< Address the socket is bound to.
-        mutable sockaddr_in _peer_sin {};  ///< Address of the remote peer.
+        using address_t = detail::address_type<domain_v>; ///< Address metadata type.
+        mutable address_t _self_sin {};  ///< Local address supplied at bind.
+        mutable address_t _peer_sin {};  ///< Remote address supplied at connect or returned by accept.
 
         /** @brief Default constructor. */
         net_entity() = default;
@@ -84,7 +172,7 @@ namespace ace::net {
         }
 
         /** @brief Constructs an entity from a raw fd and addresses. */
-        net_entity(int fd, bool is_closed, const sockaddr_in self_sin, const sockaddr_in peer_sin) {
+        net_entity(int fd, bool is_closed, const address_t self_sin, const address_t peer_sin) {
             io::entity<derived_t>::_fd = fd;
             io::entity<derived_t>::_is_closed = is_closed;
             _self_sin = self_sin;
@@ -112,7 +200,7 @@ namespace ace::net {
 /** @brief Imports the @c net_entity environment: base aliases, peer and self addresses. */
 #define IMPORT_IO_NET_ENTITY_ENV(class)                                         \
     IMPORT_IO_ENTITY_ENV(class)                                                 \
-    using io_net_entity_t = net_entity<class>;                                  \
+    using io_net_entity_t = net_entity<class, domain_v>;                         \
     using io_net_entity_t::_peer_sin;                                           \
     using io_net_entity_t::_self_sin;
 
@@ -165,7 +253,7 @@ namespace ace::net {
 
     /**
      * @brief Awaitable query for connecting a socket to a remote address.
-     * @tparam entity_t  The source entity type (consumed on resume).
+     * @tparam entity_t  The source entity type (consumed on query construction).
      * @tparam domain_v  Address family (AF_INET, AF_INET6, etc.).
      */
     template <typename, int>
@@ -259,56 +347,51 @@ namespace ace::net {
 }
 
     /**
-     * @brief Awaitable that connects a socket entity to a remote address.
-     *
-     * @details Consumes the source entity on success and produces a
-     * @c transport_entity in the connected state.
-     *
-     * @tparam entity_t  Source entity type.
-     * @tparam domain_v  Address family.
+     * @brief Owns the source socket and peer address until a connect completes.
+     * @tparam entity_t Source entity type.
+     * @tparam domain_v Address family.
      */
     template <typename entity_t, int domain_v>
-    struct ace::net::connect_query : io::query<connect_query<entity_t, domain_v>> {
+    struct ace::net::connect_query : io::detail::transition_query<connect_query<entity_t, domain_v>> {
 
-        IMPORT_IO_QUERY_ENV(connect_query)
-
-        /** @brief Deleted: a connect query requires an entity and an address. */
-        connect_query() = delete;
-
-        /// @brief Resulting connected transport entity type.
-        typedef transport_entity<domain_v, e_connected> io_transport_entity_t;
+        using base_t = io::detail::transition_query<connect_query>;
+        using io_transport_entity_t = transport_entity<domain_v, e_connected>;
+        using address_t = detail::address_type<domain_v>;
 
         /**
-         * @brief Constructs a connect query from a source entity.
-         * @param entity   Source entity (consumed on resume).
-         * @param addr     Remote address to connect to.
-         * @param addrlen  Length of @p addr.
+         * @brief Copies the address and takes the source FD.
+         * @param entity Source socket.
+         * @param addr Address readable for @p addrlen bytes at construction.
+         * @param addrlen Length of the address.
          */
-        explicit connect_query(entity_t&& entity, const sockaddr* addr, const socklen_t addrlen)
-            : io_query_t(entity._fd)
-            , _entity(entity)
-            , _addr(addr)
-            , _addrlen(addrlen) {}
+        explicit connect_query(entity_t&& entity, const sockaddr* addr, socklen_t addrlen)
+            : base_t(entity._fd), _address(addr, addrlen), _local(entity._self_sin) {
+            if (_address.valid())
+                _descriptor.take(entity);
+            else
+                this->fail_before_submission(EINVAL);
+        }
 
-        /** @brief Submits the connect operation to the kernel controller. */
+        /// @brief Completes with EINVAL without consuming a socket.
+        explicit connect_query() : base_t(0) { this->fail_before_submission(EINVAL); }
+
+        /// @brief Submits the connect operation using the owned address.
         bool setup_query(services::kernel_observer* kwp) const {
-            return services::kernel_controller::connect(kwp, _fd, _addr, _addrlen);
+            return services::kernel_controller::connect(kwp, this->_fd, _address.data(), _address.length);
         }
 
-        /**
-         * @brief Returns the connected transport entity on success.
-         * @return Connected entity, or a failed entity carrying the error code.
-         */
-        [[nodiscard]] io_transport_entity_t await_resume() const {
-            if (_res > -1) {
-                return io_transport_entity_t::consume(_entity);
-            }
-            return io_transport_entity_t {_res, true};
+        /// @brief Transfers the connected FD on success or closes it and reports the error.
+        [[nodiscard]] io_transport_entity_t await_resume() {
+            if (this->_res >= 0)
+                return {_descriptor.release(), false, _local, _address.template as<address_t>()};
+            _descriptor.reset();
+            return {this->_res, true};
         }
 
-        entity_t& _entity;      ///< Reference to the source entity being consumed.
-        const sockaddr* _addr;  ///< Remote address to connect to.
-        const socklen_t _addrlen;  ///< Length of @c _addr.
+    private:
+        detail::transition_address _address;
+        address_t _local{};
+        io::detail::transition_descriptor _descriptor;
     };
 
     /**
@@ -333,17 +416,11 @@ namespace ace::net {
          * @param flags  Send flags (default 0).
          */
         explicit send_query(const int fd, const void *buf, const size_t len, const int flags = 0)
-            : io_query_t(fd)
-            , _buf(buf)
-            , _len(len)
-            , _flags(flags) {
-            if (not services::kernel_controller::is_io_length_supported(len))
-                fail_before_submission(EOVERFLOW);
-        }
+            : send_query(fd, buf, len, flags, services::kernel_controller::is_io_length_supported(len)) {}
 
         /** @brief Submits the send operation to the kernel controller. */
         bool setup_query(services::kernel_observer* kwp) const {
-            return services::kernel_controller::send(kwp, _fd, _buf, _len, _flags);
+            return _res != -EOVERFLOW and services::kernel_controller::send(kwp, _fd, _buf, _len, _flags);
         }
 
         /** @brief Returns the number of bytes sent (or a negative error code). */
@@ -352,6 +429,21 @@ namespace ace::net {
         const void *_buf;   ///< Data buffer to send.
         const size_t _len;  ///< Buffer length.
         const int _flags;   ///< Send flags.
+
+    private:
+
+        /// @brief Constructs a query using the result of typed or raw byte-length validation.
+        explicit send_query(const int fd, const void *buf, const size_t len, const int flags, const bool length_supported)
+            : io_query_t(fd)
+            , _buf(buf)
+            , _len(len)
+            , _flags(flags) {
+            if (not length_supported)
+                fail_before_submission(EOVERFLOW);
+        }
+
+        template <int, transport_entity_state>
+        friend struct transport_entity;
     };
 
 
@@ -378,17 +470,11 @@ namespace ace::net {
          * @param flags Receive flags (default 0).
          */
         explicit recv_query(const int fd, void *buf, const size_t len, const int flags = 0)
-            : io_query_t(fd)
-            , _buf(buf)
-            , _len(len)
-            , _flags(flags) {
-            if (not services::kernel_controller::is_io_length_supported(len))
-                fail_before_submission(EOVERFLOW);
-        }
+            : recv_query(fd, buf, len, flags, services::kernel_controller::is_io_length_supported(len)) {}
 
         /** @brief Submits the receive operation to the kernel controller. */
         bool setup_query(services::kernel_observer* kwp) const {
-            return services::kernel_controller::recv(kwp, _fd, _buf, _len, _flags);
+            return _res != -EOVERFLOW and services::kernel_controller::recv(kwp, _fd, _buf, _len, _flags);
         }
 
         /** @brief Returns the number of bytes received or a negative errno. */
@@ -397,6 +483,21 @@ namespace ace::net {
         void *_buf;          ///< Destination buffer.
         const size_t _len;   ///< Writable buffer size in bytes.
         const int _flags;    ///< Receive flags.
+
+    private:
+
+        /// @brief Constructs a query using the result of typed or raw byte-length validation.
+        explicit recv_query(const int fd, void *buf, const size_t len, const int flags, const bool length_supported)
+            : io_query_t(fd)
+            , _buf(buf)
+            , _len(len)
+            , _flags(flags) {
+            if (not length_supported)
+                fail_before_submission(EOVERFLOW);
+        }
+
+        template <int, transport_entity_state>
+        friend struct transport_entity;
     };
 
 
@@ -524,7 +625,7 @@ namespace ace::net {
 
 
     template <int domain_v, ace::net::transport_entity_state connection_state_v>
-    struct ace::net::transport_entity : net_entity<transport_entity<domain_v, connection_state_v>> {
+    struct ace::net::transport_entity : net_entity<transport_entity<domain_v, connection_state_v>, domain_v> {
 
         IMPORT_IO_NET_ENTITY_ENV(transport_entity)
         IMPORT_IO_NET_ENTITY_FABRICATION
@@ -535,6 +636,26 @@ namespace ace::net {
         /// @brief Query type used to connect this entity to a peer.
         using connect_query_t = connect_query<transport_entity, domain_v>;
         friend connect_query_t;
+
+    private:
+        /**
+         * @brief Constructs a query using the full byte length of a typed range.
+         * @tparam query_t Resulting network query type.
+         * @tparam data_t Element type.
+         * @tparam args_t Types of the remaining query arguments.
+         * @param data Source or destination storage for @p count elements.
+         * @param count Number of elements.
+         * @param args Flags and any destination address arguments.
+         * @return Query completing with @c -EOVERFLOW if the byte count cannot fit one SQE.
+         */
+        template <typename query_t, typename data_t, typename... args_t>
+        [[nodiscard]] query_t make_typed_query(data_t* data, const std::size_t count, args_t... args) const {
+            const bool supported = io::detail::is_byte_count_supported<data_t>(
+                count, services::kernel_controller::max_io_length);
+            return query_t{_fd, data, supported ? count * sizeof(data_t) : 0, args..., supported};
+        }
+
+    public:
 
         /**
          * @brief Awaitable query for sending a datagram to a specific address.
@@ -559,19 +680,11 @@ namespace ace::net {
              */
             explicit sendto_query(const int fd, const void *buf, const size_t len, const int flags,
                 const sockaddr *addr, const socklen_t addrlen)
-                : io_query_t(fd)
-                , _buf(buf)
-                , _len(len)
-                , _flags(flags)
-                , _addr(addr)
-                , _addrlen(addrlen) {
-                if (not services::kernel_controller::is_io_length_supported(len))
-                    this->fail_before_submission(EOVERFLOW);
-            }
+                : sendto_query(fd, buf, len, flags, addr, addrlen, services::kernel_controller::is_io_length_supported(len)) {}
 
             /** @brief Submits the sendto operation to the kernel controller. */
             bool setup_query(services::kernel_observer* kwp) const {
-                return services::kernel_controller::sendto(kwp, _fd, _buf, _len, _flags, _addr, _addrlen);
+                return this->_res != -EOVERFLOW and services::kernel_controller::sendto(kwp, _fd, _buf, _len, _flags, _addr, _addrlen);
             }
 
             /** @brief Returns the number of bytes sent (or a negative error code). */
@@ -582,6 +695,23 @@ namespace ace::net {
             const int _flags;      ///< Send flags.
             const sockaddr* _addr; ///< Destination address.
             const socklen_t _addrlen; ///< Length of @c _addr.
+
+        private:
+
+            /// @brief Constructs a query using the result of typed or raw byte-length validation.
+            explicit sendto_query(const int fd, const void *buf, const size_t len, const int flags,
+                const sockaddr *addr, const socklen_t addrlen, const bool length_supported)
+                : io_query_t(fd)
+                , _buf(buf)
+                , _len(len)
+                , _flags(flags)
+                , _addr(addr)
+                , _addrlen(addrlen) {
+                if (not length_supported)
+                    this->fail_before_submission(EOVERFLOW);
+            }
+
+            friend struct transport_entity;
         };
 
 
@@ -663,26 +793,52 @@ namespace ace::net {
         -> send_query requires (connection_state_v == e_connected)
         { return send_query{_fd, buf.data(), buf.size(), flags}; }
 
-        /** @brief Sends a POD vector over the connected socket. */
+        /**
+         * @brief Sends a POD vector over the connected socket.
+         * @tparam data_t POD element type.
+         * @param buf Element range to send.
+         * @param flags Socket operation flags.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage must remain valid until completion or cancellation.
+         */
         template <typename data_t>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto send(const std::vector<data_t>& buf, const int flags = 0) const
         -> send_query requires (connection_state_v == e_connected)
-        { return send_query{_fd, buf.data(), buf.size() * (sizeof(data_t) / sizeof(char)), flags}; }
+        { return make_typed_query<send_query>(buf.data(), buf.size(), flags); }
 
-        /** @brief Sends a POD array over the connected socket. */
+        /**
+         * @brief Sends a POD array over the connected socket.
+         * @tparam data_t POD element type.
+         * @tparam len_v Array length.
+         * @param buf Element range to send.
+         * @param flags Socket operation flags.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage must remain valid until completion or cancellation.
+         */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto send(const std::array<data_t, len_v>& buf, const int flags = 0) const
         -> send_query requires (connection_state_v == e_connected)
-        { return send_query{_fd, buf.data(), len_v * (sizeof(data_t) / sizeof(char)), flags}; }
+        { return make_typed_query<send_query>(buf.data(), buf.size(), flags); }
 
-        /** @brief Sends a POD span over the connected socket. */
+        /**
+         * @brief Sends a POD span over the connected socket.
+         * @tparam data_t POD element type.
+         * @tparam len_v Span length or @c std::dynamic_extent.
+         * @param buf Element range to send.
+         * @param flags Socket operation flags.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage must remain valid until completion or cancellation.
+         */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto send(const std::span<data_t, len_v>& buf, const int flags = 0) const
         -> send_query requires (connection_state_v == e_connected)
-        { return send_query{_fd, buf.data(), buf.size_bytes(), flags}; }
+        { return make_typed_query<send_query>(buf.data(), buf.size(), flags); }
 
         /** @brief Sends a scatter-gather message over the connected socket. */
         [[nodiscard]] auto send(msghdr* msg, const int flags = 0) const
@@ -703,27 +859,25 @@ namespace ace::net {
         { return connect_query_t{ std::move(*this), addr, addrlen}; }
 
         /**
-         * @brief Connects the entity to an IPv4 address.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Connects to an IPv4 host-order address and port.
+         * @warning Creating the query consumes the source.
          */
         [[nodiscard]] auto connect(const in_addr_t addr, const uint16_t port)
-        -> connect_query_t requires (is_inet_domain<domain_v> and connection_state_v == e_indirect) {
-            _peer_sin.sin_family = domain_v;
-            _peer_sin.sin_port = htons(port);
-            _peer_sin.sin_addr.s_addr = htonl(addr);
-            return connect_query_t { std::move(*this), reinterpret_cast<sockaddr*>(&_peer_sin), sizeof(sockaddr_in)};
+        -> connect_query_t requires (domain_v == AF_INET and connection_state_v == e_indirect) {
+            const auto address = detail::ipv4_address(addr, port);
+            return connect(reinterpret_cast<const sockaddr*>(&address), sizeof(address));
         }
 
         /**
-         * @brief Connects the entity to a string address.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Connects to a numeric IPv4 or IPv6 address.
+         * @return A consuming query on valid input, or EINVAL with the source intact.
          */
         [[nodiscard]] auto connect(const std::string_view addr, const uint16_t port)
         -> connect_query_t requires (is_inet_domain<domain_v> and connection_state_v == e_indirect) {
-            _peer_sin.sin_family = domain_v;
-            _peer_sin.sin_port = htons(port);
-            inet_pton(domain_v, addr.data(), &(_peer_sin.sin_addr));
-            return connect_query_t { std::move(*this), reinterpret_cast<sockaddr*>(&_peer_sin), sizeof(sockaddr_in)};
+            const auto address = detail::parse_address<domain_v>(addr, port);
+            if (not address)
+                return connect_query_t{};
+            return connect(reinterpret_cast<const sockaddr*>(&*address), sizeof(*address));
         }
 
         /** @brief Sends a byte range to a specific address. */
@@ -740,13 +894,23 @@ namespace ace::net {
         -> sendto_query requires (connection_state_v == e_indirect)
         { return sendto_query{_fd, buf.data(), buf.size(), flags, addr, addrlen}; }
 
-        /** @brief Sends a POD vector to a specific address. */
+        /**
+         * @brief Sends a POD vector to a specific address.
+         * @tparam data_t POD element type.
+         * @param buf Element range to send.
+         * @param flags Socket operation flags.
+         * @param addr Destination address.
+         * @param addrlen Length of the destination address.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage and destination address must remain valid until completion or cancellation.
+         */
         template <typename data_t>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto sendto(const std::vector<data_t>& buf, const int flags,
                 const sockaddr *addr, const socklen_t addrlen) const
         -> sendto_query requires (connection_state_v == e_indirect)
-        { return sendto_query{_fd, buf.data(), buf.size() * (sizeof(data_t) / sizeof(char)), flags, addr, addrlen}; }
+        { return make_typed_query<sendto_query>(buf.data(), buf.size(), flags, addr, addrlen); }
 
         /** @brief Sends a string to a specific address. */
         [[nodiscard]] auto sendto(const std::string& buf, const int flags,
@@ -754,21 +918,43 @@ namespace ace::net {
         -> sendto_query requires (connection_state_v == e_indirect)
         { return sendto_query{_fd, buf.data(), buf.size(), flags, addr, addrlen}; }
 
-        /** @brief Sends a POD array to a specific address. */
+        /**
+         * @brief Sends a POD array to a specific address.
+         * @tparam data_t POD element type.
+         * @tparam len_v Array length.
+         * @param buf Element range to send.
+         * @param flags Socket operation flags.
+         * @param addr Destination address.
+         * @param addrlen Length of the destination address.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage and destination address must remain valid until completion or cancellation.
+         */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto sendto(const std::array<data_t, len_v>& buf, const int flags,
                 const sockaddr *addr, const socklen_t addrlen) const
         -> sendto_query requires (connection_state_v == e_indirect)
-        { return sendto_query{_fd, buf.data(), len_v * (sizeof(data_t) / sizeof(char)), flags, addr, addrlen}; }
+        { return make_typed_query<sendto_query>(buf.data(), buf.size(), flags, addr, addrlen); }
 
-        /** @brief Sends a POD span to a specific address. */
+        /**
+         * @brief Sends a POD span to a specific address.
+         * @tparam data_t POD element type.
+         * @tparam len_v Span length or @c std::dynamic_extent.
+         * @param buf Element range to send.
+         * @param flags Socket operation flags.
+         * @param addr Destination address.
+         * @param addrlen Length of the destination address.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage and destination address must remain valid until completion or cancellation.
+         */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto sendto(const std::span<data_t, len_v>& buf, const int flags,
                 const sockaddr *addr, const socklen_t addrlen) const
         -> sendto_query requires (connection_state_v == e_indirect)
-        { return sendto_query{_fd, buf.data(), buf.size_bytes(), flags, addr, addrlen}; }
+        { return make_typed_query<sendto_query>(buf.data(), buf.size(), flags, addr, addrlen); }
 
         /** @brief Receives data into a raw buffer. */
         [[nodiscard]] auto recv(void *buf, const size_t len, const int flags = 0) const
@@ -780,11 +966,17 @@ namespace ace::net {
          * calling this function; unused capacity is never written. Awaiting the
          * returned query yields the number of bytes received and does not resize
          * the vector.
+         * @tparam data_t POD element type.
+         * @param buf Existing elements to receive into.
+         * @param flags Socket operation flags.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage must remain writable until completion or cancellation.
          */
         template <typename data_t>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto recv(std::vector<data_t>& buf, const int flags = 0) const
-        -> recv_query { return recv_query{_fd, buf.data(), buf.size() * sizeof(data_t), flags}; }
+        -> recv_query { return make_typed_query<recv_query>(buf.data(), buf.size(), flags); }
 
         /**
          * @brief Receives data into the string's existing characters.
@@ -796,17 +988,35 @@ namespace ace::net {
         [[nodiscard]] auto recv(std::string& buf, const int flags = 0) const
         -> recv_query { return recv_query{_fd, buf.data(), buf.size(), flags}; }
 
-        /** @brief Receives data into a POD array. */
+        /**
+         * @brief Receives data into a POD array.
+         * @tparam data_t POD element type.
+         * @tparam len_v Array length.
+         * @param buf Element range to receive.
+         * @param flags Socket operation flags.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage must remain valid until completion or cancellation.
+         */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto recv(std::array<data_t, len_v>& buf, const int flags = 0) const
-        -> recv_query { return recv_query{_fd, buf.data(), len_v * (sizeof(data_t) / sizeof(char)), flags}; }
+        -> recv_query { return make_typed_query<recv_query>(buf.data(), buf.size(), flags); }
 
-        /** @brief Receives data into a POD span. */
+        /**
+         * @brief Receives data into a POD span.
+         * @tparam data_t POD element type.
+         * @tparam len_v Span length or @c std::dynamic_extent.
+         * @param buf Element range to receive.
+         * @param flags Socket operation flags.
+         * @return Awaitable that returns @c -EOVERFLOW without submission if the byte
+         * length cannot fit one SQE. The entity retains ownership of the descriptor.
+         * @warning Buffer storage must remain valid until completion or cancellation.
+         */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         [[nodiscard]] auto recv(std::span<data_t, len_v>& buf, const int flags = 0) const
-        -> recv_query { return recv_query{_fd, buf.data(), buf.size_bytes(), flags}; }
+        -> recv_query { return make_typed_query<recv_query>(buf.data(), buf.size(), flags); }
 
         /** @brief Receives a scatter-gather message. */
         [[nodiscard]] auto recv(msghdr* msg, const int flags = 0) const
@@ -855,7 +1065,7 @@ namespace ace::net {
      * @tparam domain_v  Address family.
      */
     template <int domain_v>
-    struct ace::net::listener_entity : net_entity<listener_entity<domain_v>> {
+    struct ace::net::listener_entity : net_entity<listener_entity<domain_v>, domain_v> {
 
         IMPORT_IO_NET_ENTITY_ENV(listener_entity);
         IMPORT_IO_NET_ENTITY_FABRICATION
@@ -868,77 +1078,84 @@ namespace ace::net {
         /**
          * @brief Awaitable query for accepting a new connection.
          */
-        struct accept_query : io::query<accept_query> {
+        struct accept_query : io::detail::transition_query<accept_query> {
 
-            IMPORT_IO_QUERY_ENV(accept_query)
-
-            /** @brief Deleted: an accept query requires a listener entity. */
-            accept_query() = delete;
-
-            /// @brief Resulting connected transport entity type.
-            typedef transport_entity<domain_v, e_connected> io_transport_entity_t;
+            using address_t = detail::address_type<domain_v>;
+            using io_transport_entity_t = transport_entity<domain_v, e_connected>;
 
             /**
-             * @brief Constructs an accept query.
-             * @param entity   Listener entity to accept from.
-             * @param[out] addr Peer address storage, or nullptr to omit address output.
-             * @param[in,out] addrlen Storage capacity, replaced with actual length;
-             * ignored when addr is nullptr.
-             * @param flags    Accept flags (default 0).
+             * @brief Borrows a listener and caller-owned peer output.
+             * @param entity Listener, which must stay alive through completion.
+             * @param addr Optional peer address output.
+             * @param addrlen Output capacity, replaced with actual length.
+             * @param flags Accept flags passed to the kernel.
              */
-            explicit accept_query(const listener_entity* entity, sockaddr* addr, socklen_t* addrlen, const int flags = 0)
-                : io_query_t(entity->_fd)
-                , _entity(entity)
-                , _addr(addr)
-                , _addrlen(addrlen)
-                , _flags(flags) {}
+            explicit accept_query(const listener_entity* entity, sockaddr* addr,
+                                  socklen_t* addrlen, int flags = 0)
+                : io::detail::transition_query<accept_query>(entity->_fd)
+                , _entity(entity), _addr(addr), _addrlen(addrlen), _flags(flags) {}
 
-            /**
-             * @brief Saves output capacity and submits the accept operation.
-             * @param kwp Observer receiving the completion result.
-             * @return Whether the kernel controller accepted the request.
-             * @details Capacity is sampled at submission because the kernel replaces
-             * addrlen with the actual length, which may exceed the provided storage.
-             */
-            bool setup_query(services::kernel_observer* kwp) const {
-                _addr_capacity = 0;
-                if (_addr) {
-                    if (_addrlen) _addr_capacity = *_addrlen;
-                }
-                return services::kernel_controller::accept(kwp, _fd, _addr, _addrlen, _flags);
+            /// @brief Borrows a listener and provides its own peer output.
+            explicit accept_query(const listener_entity* entity)
+                : io::detail::transition_query<accept_query>(entity->_fd)
+                , _entity(entity), _internal_output(true)
+                , _peer_length(std::min<socklen_t>(entity->_self_sin_size, sizeof(address_t))) {}
+
+            /// @brief Completes with EINVAL before submission.
+            explicit accept_query() : io::detail::transition_query<accept_query>(0) {
+                this->fail_before_submission(EINVAL);
+            }
+
+            /// @brief Saves output capacity and submits the accept operation.
+            bool setup_query(services::kernel_observer* kwp) {
+                auto* addr = _internal_output ? reinterpret_cast<sockaddr*>(&_peer_output) : _addr;
+                auto* length = _internal_output ? &_peer_length : _addrlen;
+                _addr_capacity = addr and length ? *length : 0;
+                return services::kernel_controller::accept(kwp, this->_fd, addr, length, _flags);
+            }
+
+            /// @brief Adopts the accepted FD before waking the awaiting coroutine.
+            void on_result(int res) override {
+                if (res >= 0)
+                    _descriptor.reset(res);
+                io::detail::transition_query<accept_query>::on_result(res);
             }
 
             /**
-             * @brief Returns the accepted connection on success.
-             * @return Connected entity, or a failed entity carrying the error code.
-             * @details Peer metadata contains only the bytes actually returned into
-             * caller storage; the remaining bytes are zero. Omitted or zero-capacity
-             * output produces zeroed peer metadata. Failure does not change metadata.
+             * @brief Transfers the accepted FD or returns its error.
+             * @details The peer contains the returned prefix, with the rest zeroed.
+             * Omitted or zero-capacity output yields zeroed peer metadata.
              */
-            [[nodiscard]] io_transport_entity_t await_resume() const {
-                if (_res > -1) {
-                    sockaddr_in peer{};
+            [[nodiscard]] io_transport_entity_t await_resume() {
+                if (this->_res >= 0) {
+                    address_t peer{};
                     if (_addr_capacity != 0) {
-                        const auto copied = std::min<std::size_t>(
-                            std::min(_addr_capacity, *_addrlen), sizeof(peer));
-                        std::memcpy(&peer, _addr, copied);
+                        const auto length = _internal_output ? _peer_length : *_addrlen;
+                        const auto* addr = _internal_output ? static_cast<const void*>(&_peer_output) : _addr;
+                        const auto copied = std::min<std::size_t>(std::min(_addr_capacity, length), sizeof(peer));
+                        std::memcpy(&peer, addr, copied);
                     }
                     _entity->_peer_sin = peer;
-                    return io::caster<io_transport_entity_t>::from_entity(_res, false, std::move(*_entity));
+                    return {_descriptor.release(), false, _entity->_self_sin, peer};
                 }
-                return io_transport_entity_t {_res, true};
+                return {this->_res, true};
             }
 
-            const listener_entity* _entity;  ///< Listener entity being accepted from.
-            sockaddr* _addr;                 ///< Storage for the peer address.
-            socklen_t* _addrlen;             ///< In/out length of @c _addr.
-            mutable socklen_t _addr_capacity = 0; ///< Capacity before the kernel overwrites addrlen.
-            const int _flags;                ///< Accept flags.
+        private:
+            const listener_entity* _entity = nullptr;
+            sockaddr* _addr = nullptr;
+            socklen_t* _addrlen = nullptr;
+            int _flags = 0;
+            bool _internal_output = false;
+            socklen_t _addr_capacity = 0;
+            address_t _peer_output{};
+            socklen_t _peer_length = sizeof(address_t);
+            io::detail::transition_descriptor _descriptor;
         };
 
-        /** @brief Accepts a new connection, filling @c _self_sin with the peer address. */
+        /// @brief Accepts the next connection and records its peer address.
         [[nodiscard]] auto accept()
-        -> accept_query { return accept_query { this, reinterpret_cast<sockaddr*>(&_self_sin), &_self_sin_size}; }
+        -> accept_query { return accept_query { this }; }
 
         /**
          * @brief Accepts a connection into caller-owned address storage.
@@ -947,35 +1164,40 @@ namespace ace::net {
          * Ignored when addr is nullptr; otherwise must point to writable length storage.
          * @param flags Accept flags passed to the kernel.
          * @return Awaitable yielding a connection or a failed entity with the error.
-         * @details A short buffer receives only its capacity in bytes; addrlen can
-         * report a larger required size. Peer metadata keeps the returned prefix and
-         * zeroes the remainder. Null or zero-capacity output gives zeroed metadata.
-         * @warning The listener, address and length storage must remain alive and
-         * at stable addresses until completion or cancellation of the query.
-         * Do not change the output storage or length while the query is pending.
+         * @details The connection records only the returned peer-address prefix.
+         * @warning Keep the listener, address and length storage stable until
+         * the original request completes, including when canceling the await.
          */
         [[nodiscard]] auto accept(sockaddr* addr, socklen_t* addrlen, const int flags = 0)
         -> accept_query { return accept_query{this, addr, addrlen, flags}; }
 
-        /** @brief Accepts a new connection for a specific IPv4 address and port. */
+        /**
+         * @brief Accepts the next queued connection on an IPv4 listener.
+         * @param addr IPv4 compatibility argument.
+         * @param port Compatibility argument. The kernel selects the next queued peer.
+         */
         [[nodiscard]] auto accept(const in_addr_t addr, const uint16_t port)
-        -> accept_query requires is_inet_domain<domain_v> {
-            _self_sin.sin_family = domain_v;
-            _self_sin.sin_port = htons(port);
-            _self_sin.sin_addr.s_addr = htonl(addr);
-            return accept_query { this, reinterpret_cast<sockaddr*>(&_self_sin), &_self_sin_size};
+        -> accept_query requires (domain_v == AF_INET) {
+            (void)addr;
+            (void)port;
+            return accept();
         }
 
-        /** @brief Accepts a new connection for a specific string address and port. */
+        /**
+         * @brief Validates a numeric address and accepts the next queued connection.
+         * @param addr Numeric address in the listener's family.
+         * @param port Compatibility argument. The kernel selects the next queued peer.
+         * @return Accept query, or EINVAL before submission for malformed input.
+         */
         [[nodiscard]] auto accept(const std::string_view addr, const uint16_t port)
         -> accept_query requires is_inet_domain<domain_v> {
-            _self_sin.sin_family = domain_v;
-            _self_sin.sin_port = htons(port);
-            inet_pton(domain_v, addr.data(), &(_self_sin.sin_addr));
-            return accept_query { this, reinterpret_cast<sockaddr*>(&_self_sin), &_self_sin_size};
+            if (not detail::parse_address<domain_v>(addr, port))
+                return accept_query{};
+            return accept();
         }
 
-        socklen_t _self_sin_size = sizeof(sockaddr_in);  ///< Size of @c sockaddr_in used as accept address length.
+        /// @brief Capacity for internally stored peer output, capped at the family's address size.
+        socklen_t _self_sin_size = sizeof(detail::address_type<domain_v>);
 
     };
 
@@ -987,7 +1209,7 @@ namespace ace::net {
      * @tparam type_v    Socket type (SOCK_STREAM / SOCK_DGRAM).
      */
     template <int domain_v, int type_v>
-    struct ace::net::stream_mode_entity : net_entity<stream_mode_entity<domain_v, type_v>> {
+    struct ace::net::stream_mode_entity : net_entity<stream_mode_entity<domain_v, type_v>, domain_v> {
 
         IMPORT_IO_NET_ENTITY_ENV(stream_mode_entity)
         IMPORT_IO_NET_ENTITY_FABRICATION
@@ -1001,35 +1223,39 @@ namespace ace::net {
         /**
          * @brief Awaitable query for turning the stream into a listening socket.
          */
-        struct listen_query : io::query<listen_query> {
+        struct listen_query : io::detail::transition_query<listen_query> {
 
-            IMPORT_IO_QUERY_ENV(listen_query)
-
-            /** @brief Deleted: a listen query requires a stream mode entity. */
-            listen_query() = delete;
+            using address_t = detail::address_type<domain_v>;
 
             /**
-             * @brief Constructs a listen query.
-             * @param entity   Stream mode entity (consumed on resume).
-             * @param backlog  Listen backlog size.
+             * @brief Takes the source FD and preserves its address metadata.
+             * @param entity Source stream, invalidated on construction.
+             * @param backlog Listen backlog size.
              */
             explicit listen_query(stream_mode_entity&& entity, const int backlog)
-                : io_query_t(entity._fd)
-                , _entity(entity)
-                , _backlog(backlog) {}
+                : io::detail::transition_query<listen_query>(entity._fd)
+                , _local(entity._self_sin), _peer(entity._peer_sin), _backlog(backlog) {
+                _descriptor.take(entity);
+            }
 
-            /** @brief Submits the listen operation to the kernel controller. */
+            /// @brief Submits the listen operation.
             bool setup_query(services::kernel_observer* kwp) const {
-                return services::kernel_controller::listen(kwp, _fd, _backlog);
+                return services::kernel_controller::listen(kwp, this->_fd, _backlog);
             }
 
-            /** @brief Returns the listener entity on success. */
-            [[nodiscard]] io_listener_entity_t await_resume() const {
-                return io_listener_entity_t::consume(_entity);
+            /// @brief Transfers the listener FD on success or closes it and reports the error.
+            [[nodiscard]] io_listener_entity_t await_resume() {
+                if (this->_res >= 0)
+                    return {_descriptor.release(), false, _local, _peer};
+                _descriptor.reset();
+                return {this->_res, true};
             }
 
-            stream_mode_entity& _entity;  ///< Reference to the source entity being consumed.
-            const int _backlog;           ///< Listen backlog size.
+        private:
+            io::detail::transition_descriptor _descriptor;
+            address_t _local;
+            address_t _peer;
+            const int _backlog;
         };
 
 
@@ -1054,27 +1280,25 @@ namespace ace::net {
         -> connect_query_t { return connect_query_t{ std::move(*this), addr, addrlen}; }
 
         /**
-         * @brief Connects the entity to an IPv4 address.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Connects to an IPv4 host-order address and port.
+         * @warning Creating the query consumes the source.
          */
         [[nodiscard]] auto connect(const in_addr_t addr, const uint16_t port)
-        -> connect_query_t requires is_inet_domain<domain_v> {
-            _peer_sin.sin_family = domain_v;
-            _peer_sin.sin_port = htons(port);
-            _peer_sin.sin_addr.s_addr = htonl(addr);
-            return connect_query_t { std::move(*this), reinterpret_cast<sockaddr*>(&_peer_sin), sizeof(sockaddr_in)};
+        -> connect_query_t requires (domain_v == AF_INET) {
+            const auto address = detail::ipv4_address(addr, port);
+            return connect(reinterpret_cast<const sockaddr*>(&address), sizeof(address));
         }
 
         /**
-         * @brief Connects the entity to a string address.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Connects to a numeric IPv4 or IPv6 address.
+         * @return A consuming query on valid input, or EINVAL with the source intact.
          */
         [[nodiscard]] auto connect(const std::string_view addr, const uint16_t port)
-        -> connect_query_t requires is_inet_domain<domain_v> {
-            _peer_sin.sin_family = domain_v;
-            _peer_sin.sin_port = htons(port);
-            inet_pton(domain_v, addr.data(), &(_peer_sin.sin_addr));
-            return connect_query_t { std::move(*this), reinterpret_cast<sockaddr*>(&_peer_sin), sizeof(sockaddr_in)};
+        -> connect_query_t requires (is_inet_domain<domain_v>) {
+            const auto address = detail::parse_address<domain_v>(addr, port);
+            if (not address)
+                return connect_query_t{};
+            return connect(reinterpret_cast<const sockaddr*>(&*address), sizeof(*address));
         }
 
     };
@@ -1087,7 +1311,7 @@ namespace ace::net {
      * @tparam type_v    Socket type (SOCK_STREAM / SOCK_DGRAM).
      */
     template <int domain_v, int type_v>
-    struct ace::net::socket_entity : net_entity<socket_entity<domain_v, type_v>> {
+    struct ace::net::socket_entity : net_entity<socket_entity<domain_v, type_v>, domain_v> {
 
         IMPORT_IO_NET_ENTITY_ENV(socket_entity)
         IMPORT_IO_NET_ENTITY_FABRICATION
@@ -1104,88 +1328,87 @@ namespace ace::net {
         /**
          * @brief Awaitable query for binding the socket to a local address.
          */
-        struct bind_query : io::query<bind_query> {
+        struct bind_query : io::detail::transition_query<bind_query> {
 
-            IMPORT_IO_QUERY_ENV(bind_query)
-
-            /** @brief Deleted: a bind query requires a socket entity. */
-            bind_query() = delete;
-
-            /// @brief Resulting datagram transport entity type (non-stream sockets).
-            typedef transport_entity<domain_v, e_indirect> io_transport_entity_t;
-
-            /// @brief Resulting stream mode entity type (SOCK_STREAM sockets).
-            typedef stream_mode_entity<domain_v, type_v> io_stream_mode_entity_t;
+            using address_t = detail::address_type<domain_v>;
+            using io_stream_mode_entity_t = stream_mode_entity<domain_v, type_v>;
+            using io_transport_entity_t = transport_entity<domain_v, e_indirect>;
+            using result_t = std::conditional_t<is_stream_type<type_v>,
+                io_stream_mode_entity_t, io_transport_entity_t>;
 
             /**
-             * @brief Constructs a bind query.
-             * @param entity   Socket entity (consumed on resume).
-             * @param addr     Local address to bind to.
-             * @param addrlen  Length of @p addr.
+             * @brief Copies the local address and takes the source FD.
+             * @param entity Source socket.
+             * @param addr Address readable for @p addrlen bytes at construction.
+             * @param addrlen Length of the address.
              */
-            explicit bind_query(socket_entity&& entity, sockaddr* addr, const socklen_t addrlen)
-                : io_query_t(entity._fd)
-                , _entity(entity)
-                , _addr(addr)
-                , _addrlen(addrlen) {}
+            explicit bind_query(socket_entity&& entity, const sockaddr* addr, socklen_t addrlen)
+                : io::detail::transition_query<bind_query>(entity._fd)
+                , _address(addr, addrlen), _peer(entity._peer_sin) {
+                if (_address.valid())
+                    _descriptor.take(entity);
+                else
+                    this->fail_before_submission(EINVAL);
+            }
 
-            /** @brief Submits the bind operation to the kernel controller. */
+            /// @brief Completes with EINVAL without consuming a socket.
+            explicit bind_query() : io::detail::transition_query<bind_query>(0) {
+                this->fail_before_submission(EINVAL);
+            }
+
+            /// @brief Submits the bind operation using the owned address.
             bool setup_query(services::kernel_observer* kwp) const {
-                return services::kernel_controller::bind(kwp, _fd, _addr, _addrlen);
+                return services::kernel_controller::bind(kwp, this->_fd, _address.data(), _address.length);
             }
 
-            /**
-             * @brief Returns the stream mode entity (SOCK_STREAM) or the
-             *        datagram transport entity otherwise.
-             * @details A successful bind consumes the source entity exactly once,
-             * preserving its stored local and peer addresses in the result.
-             */
-            [[nodiscard]] auto await_resume() {
-                if constexpr (is_stream_type<type_v>)
-                    return io_stream_mode_entity_t::consume(_entity);
-                else {
-                    if (_res > -1) {
-                        _entity._peer_sin = *reinterpret_cast<sockaddr_in*>(_addr);
-                        return io_transport_entity_t::consume(_entity);
-                    }
-                    return io_transport_entity_t {_res, true};
+            /// @brief Transfers the bound FD on success or closes it and reports the error.
+            [[nodiscard]] result_t await_resume() {
+                if (this->_res >= 0) {
+                    const auto local = _address.template as<address_t>();
+                    if constexpr (is_stream_type<type_v>)
+                        return {_descriptor.release(), false, local, _peer};
+                    else
+                        return {_descriptor.release(), false, local, local};
                 }
+                _descriptor.reset();
+                return {this->_res, true};
             }
 
-            socket_entity& _entity;     ///< Reference to the source entity being consumed.
-            sockaddr* _addr;            ///< Local address to bind to.
-            const socklen_t _addrlen;   ///< Length of @c _addr.
+        private:
+            detail::transition_address _address;
+            address_t _peer{};
+            io::detail::transition_descriptor _descriptor;
         };
 
         /**
-         * @brief Binds the socket to a local address.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Binds to a local address copied into the query.
+         * @param addr Address readable for @p addrlen bytes, or nullptr.
+         * @param addrlen Address length, at most sizeof(sockaddr_storage).
+         * @return A consuming query, or EINVAL with the source intact if too large.
          */
         [[nodiscard]] auto bind(const sockaddr* addr, const socklen_t addrlen)
         -> bind_query { return bind_query { std::move(*this), addr, addrlen}; }
 
         /**
-         * @brief Binds the socket to an IPv4 address and port.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Binds to an IPv4 host-order address and port.
+         * @warning Creating the query consumes the source.
          */
         [[nodiscard]] auto bind(const in_addr_t addr, const uint16_t port)
-        -> bind_query requires is_inet_domain<domain_v> {
-            _self_sin.sin_family = domain_v;
-            _self_sin.sin_port = htons(port);
-            _self_sin.sin_addr.s_addr = htonl(addr);
-            return bind_query { std::move(*this), reinterpret_cast<sockaddr*>(&_self_sin), sizeof(sockaddr_in)};
+        -> bind_query requires (domain_v == AF_INET) {
+            const auto address = detail::ipv4_address(addr, port);
+            return bind(reinterpret_cast<const sockaddr*>(&address), sizeof(address));
         }
 
         /**
-         * @brief Binds the socket to a string address and port.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Binds to a numeric IPv4 or IPv6 address.
+         * @return A consuming query on valid input, or EINVAL with the source intact.
          */
         [[nodiscard]] auto bind(const std::string_view addr, const uint16_t port)
         -> bind_query requires is_inet_domain<domain_v> {
-            _self_sin.sin_family = domain_v;
-            _self_sin.sin_port = htons(port);
-            inet_pton(domain_v, addr.data(), &(_self_sin.sin_addr));
-            return bind_query { std::move(*this), reinterpret_cast<sockaddr*>(&_self_sin), sizeof(sockaddr_in)};
+            const auto address = detail::parse_address<domain_v>(addr, port);
+            if (not address)
+                return bind_query{};
+            return bind(reinterpret_cast<const sockaddr*>(&*address), sizeof(*address));
         }
 
         /// @brief Query type used to connect this entity to a peer.
@@ -1200,27 +1423,25 @@ namespace ace::net {
         -> connect_query_t { return connect_query_t{ std::move(*this), addr, addrlen}; }
 
         /**
-         * @brief Connects the entity to an IPv4 address.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Connects to an IPv4 host-order address and port.
+         * @warning Creating the query consumes the source.
          */
         [[nodiscard]] auto connect(const in_addr_t addr, const uint16_t port)
-        -> connect_query_t requires is_inet_domain<domain_v> {
-            _peer_sin.sin_family = domain_v;
-            _peer_sin.sin_port = htons(port);
-            _peer_sin.sin_addr.s_addr = htonl(addr);
-            return connect_query_t { std::move(*this), reinterpret_cast<sockaddr*>(&_peer_sin), sizeof(sockaddr_in)};
+        -> connect_query_t requires (domain_v == AF_INET) {
+            const auto address = detail::ipv4_address(addr, port);
+            return connect(reinterpret_cast<const sockaddr*>(&address), sizeof(address));
         }
 
         /**
-         * @brief Connects the entity to a string address.
-         * @warning This member operation causes @b consumption and will turn entire object into the invalid state
+         * @brief Connects to a numeric IPv4 or IPv6 address.
+         * @return A consuming query on valid input, or EINVAL with the source intact.
          */
         [[nodiscard]] auto connect(const std::string_view addr, const uint16_t port)
-        -> connect_query_t requires is_inet_domain<domain_v> {
-            _peer_sin.sin_family = domain_v;
-            _peer_sin.sin_port = htons(port);
-            inet_pton(domain_v, addr.data(), &(_peer_sin.sin_addr));
-            return connect_query_t { std::move(*this), reinterpret_cast<sockaddr*>(&_peer_sin), sizeof(sockaddr_in)};
+        -> connect_query_t requires (is_inet_domain<domain_v>) {
+            const auto address = detail::parse_address<domain_v>(addr, port);
+            if (not address)
+                return connect_query_t{};
+            return connect(reinterpret_cast<const sockaddr*>(&*address), sizeof(*address));
         }
 
     };
@@ -1236,17 +1457,23 @@ namespace ace::net {
      * @tparam protocol_v  IP protocol (IPPROTO_TCP / IPPROTO_UDP / IPPROTO_RAW).
      */
     template <int domain_v, int type_v, int protocol_v>
-    struct ace::net::socket : io::query<socket<domain_v, type_v, protocol_v>> {
+    struct ace::net::socket : io::detail::transition_query<socket<domain_v, type_v, protocol_v>> {
 
+        using base_t = io::detail::transition_query<socket>;
         IMPORT_IO_QUERY_ENV(socket)
+
+        /// @brief Copies the flags into a fresh, unsubmitted socket request.
+        socket(const socket& other) : socket(other._flags) {}
+
+        /// @brief Moves a request before submission.
+        socket(socket&&) noexcept = default;
 
         /**
          * @brief Constructs a socket query.
-         * @param [in] flags currently unused
+         * @param flags Flags passed to the kernel socket operation.
          */
         explicit socket(const int flags = 0)
-            // NOTE: There is no socket but need supress defaulted '-1' errcode
-            : io_query_t(0)
+            : base_t(0)
             , _flags(flags) {}
 
         /**
@@ -1258,12 +1485,46 @@ namespace ace::net {
             return services::kernel_controller::socket(kwp, domain_v, type_v, protocol_v, _flags);
         }
 
-        /** @brief Returns the created socket entity on success. */
-        [[nodiscard]] socket_entity<domain_v, type_v> await_resume() const {
-            return socket_entity<domain_v, type_v>{_res};
+        /**
+         * @brief Adopts the successful descriptor before publishing the completion.
+         * @param result Descriptor on success or a negative errno.
+         */
+        void on_result(int result) override {
+            if (result >= 0)
+                _descriptor.reset(result);
+            base_t::on_result(result);
         }
 
-        const int _flags;  ///< Socket creation flags (currently unused).
+        /// @brief Discards any successful result once the operation has drained.
+        void cancel_query() noexcept {
+            if (not this->on_submission_thread())
+                return;
+            _abandoned = true;
+            if (this->completion_is_drained())
+                _descriptor.reset();
+            this->request_cancel();
+        }
+
+        /** @brief Transfers the descriptor to the unbound entity or reports the socket error. */
+        [[nodiscard]] socket_entity<domain_v, type_v> await_resume() const {
+            if (this->_res >= 0)
+                return socket_entity<domain_v, type_v>{_descriptor.release()};
+            return socket_entity<domain_v, type_v>{this->_res};
+        }
+
+        const int _flags; ///< Socket creation flags.
+
+    private:
+        friend io_query_t;
+
+        void on_completion_drained() noexcept {
+            if (_abandoned)
+                _descriptor.reset();
+        }
+
+        mutable io::detail::transition_descriptor _descriptor; ///< Successful FD until claimed by await_resume.
+        bool _abandoned = false; ///< The coroutine no longer needs the socket result.
+
     };
 
 

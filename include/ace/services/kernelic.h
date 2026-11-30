@@ -14,7 +14,7 @@
  *    associated observer.
  *  - <b>@c kernel_entity </b> — deferred SQE storage.  When the submission
  *    queue is full (4096 entries), new operations are buffered in a
- *    thread-local queue and submitted on the next @c ping().
+ *    thread-local queue and submitted by @c ping() when an SQE becomes free.
  *
  * ### How it fits into ACE
  *
@@ -82,9 +82,9 @@ namespace ace::services {
      * @brief Polymorphic completion handler for @c io_uring operations.
      *
      * @details An instance of @c kernel_observer is passed as @c user_data
-     * in each SQE.  When the CQE arrives, @c kernel_controller::ping() calls
-     * @c on_result(res) which typically stores the result and re-attaches
-     * the waiting coroutine.
+     * in each SQE. @c kernel_controller::ping() calls @c on_result(res) for
+     * a kernel completion or a locally canceled deferred request. The
+     * observer typically stores the result and re-attaches the waiting coroutine.
      *
      * Derived types include @c io_query (coroutine awaitable) and
      * @c io::outcast::command (fire-and-forget).
@@ -104,10 +104,14 @@ namespace ace::services {
 
         runner_pool_t* _runner_identity = nullptr;
         int _submission_error = 0; ///< Last submit failure, negative errno; no CQE follows rejection.
-        bool _on_cancel = false; ///< Next response will indicate count of canceled operations
+        bool _on_cancel = false; ///< Legacy flag recording whether a shared-observer cancellation was accepted.
         bool _multishot = false; ///< Mark if multishot is enabled
 
         virtual ~kernel_observer() = default;
+
+    private:
+        friend struct kernel_controller;
+        void* _deferred_node = nullptr; ///< Request in the controller's software queue, if any.
     };
 
     /**
@@ -122,8 +126,9 @@ namespace ace::services {
      *     SQEs, drains CQEs, and calls @c observer->on_result() for each
      *     completion.
      *
-     * The ring supports up to 4096 concurrent operations; overflow is
-     * buffered in @c _submission_buffer (a queue of @c kernel_entity).
+     * The submission ring has 4096 entries. When all SQEs are reserved,
+     * further operations wait in @c _submission_buffer. The kernel can
+     * free SQEs by consuming submissions while those operations are still active.
      */
     struct kernel_controller : core::traits::service_traits<kernel_controller, core::service_spawn_mode::e_thread_local>,
                                kernel_controller_testing::debug_tools {
@@ -140,8 +145,8 @@ namespace ace::services {
         static thread_local io_uring _ring;               ///< The io_uring ring itself.
         static thread_local bool _init_attempted;         ///< Whether this thread attempted ring initialization.
         static thread_local int _init_error;              ///< Zero on success, otherwise the negative liburing init error.
-        static thread_local int _queries;                 ///< Number of in-flight operations.
-        static thread_local bool _need_submission;        ///< Whether a submit is required on the next ping.
+        static thread_local std::size_t _queries;         ///< Accepted operations awaiting terminal completion.
+        static thread_local core::tools::queue<kernel_entity> _local_completions; ///< Locally canceled deferred operations.
 
         /// @brief Initializes this thread's ring once and records its result.
         static void initialize() noexcept;
@@ -154,7 +159,7 @@ namespace ace::services {
 
     public:
 
-        /// @brief Maximum number of concurrent operations (ring capacity).
+        /// @brief Number of entries requested for the submission ring.
         static constexpr unsigned max_entries = 4096;
 
         /**
@@ -290,6 +295,21 @@ namespace ace::services {
         static bool cancel(kernel_observer* observer, const int flags) {
             return observer->_on_cancel = submit(io_uring_prep_cancel, observer, observer, flags);
         }
+
+        /**
+         * @brief Requests cancellation with a distinct acknowledgement observer.
+         * @details A request still in the software queue is removed immediately.
+         * The next @c ping() delivers acknowledgement @c 0 followed by the
+         * original result @c -ECANCELED, without submitting either operation.
+         * For a request assigned an SQE, the kernel completes both operations.
+         * @param target Observer identifying one outstanding original request.
+         * @param completion Distinct observer for the cancellation acknowledgement.
+         * @return Whether cancellation was accepted. A rejected cancellation publishes no acknowledgement.
+         * @warning Call on the thread owning the original request's ring. Each
+         * observer must remain alive until its own completion, and the
+         * acknowledgement must not destroy the original observer while it is pending.
+         */
+        static bool cancel_transition(kernel_observer* target, kernel_observer* completion);
 
         /// @brief Submits an @c io_uring_prep_cancel_fd operation; marks the observer as canceling.
         static bool cancel_fd(kernel_observer* observer, const int fd, const int flags) {
@@ -434,7 +454,7 @@ namespace ace::services {
      * typed tuple in eight uintptr_t words, with compile-time size/alignment and noexcept checks.
      * Entities are move-only: relocation constructs a new typed tuple and destroys
      * the old one. Destruction releases the active tuple exactly once. No SQE is
-     * retained; @c apply() obtains a fresh slot and reconstructs the original call.
+     * retained; @c apply() reconstructs the call in a slot supplied by the controller.
      */
     struct kernel_controller::kernel_entity {
 
@@ -472,13 +492,11 @@ namespace ace::services {
         template <typename io_uring_foo_t, typename ... Args>
         static void action_templ(void* io_uring_foo, io_uring_sqe* sqe, std::byte* params);
 
-        // NOTE: Applies the buffered request.  Returns @c false when the ring
-        // has no free SQE slot at the moment (the caller should re-queue).
         /**
-         * @brief Submits the buffered request with a freshly fetched SQE.
-         * @return @c false when no SQE slot is free (caller must re-queue).
+         * @brief Prepares the buffered request in a freshly reserved SQE.
+         * @param sqe The available submission slot.
          */
-        bool apply();
+        void apply(io_uring_sqe* sqe);
 
         ACE_CACHE_LINE(0)
 
@@ -488,6 +506,7 @@ namespace ace::services {
 
         void (*_action)(void*, io_uring_sqe*, std::byte*) = nullptr; ///< Type-erased action handler.
         kernel_observer* _observer = nullptr;                             ///< Completion observer.
+        kernel_observer* _cancel_completion = nullptr;                    ///< Acknowledgement observer for local cancellation.
         void* _io_uring_foo = nullptr;                                    ///< Type-erased io_uring function pointer.
         void (*_move)(std::byte*, std::byte*) noexcept = nullptr; ///< Constructs destination tuple and destroys source.
         void (*_destroy)(std::byte*) noexcept = nullptr; ///< Destroys the active tuple; null after moving.
@@ -504,13 +523,16 @@ namespace ace::services {
         kernel_entity::_kernelic_entity_mempool
     };
 
+    inline thread_local core::tools::queue<kernel_controller::kernel_entity> kernel_controller::_local_completions {
+        kernel_entity::_kernelic_entity_mempool
+    };
+
     inline thread_local io_uring_params kernel_controller::_ring_params {};
     inline thread_local io_uring kernel_controller::_ring {};
     inline thread_local bool kernel_controller::_init_attempted {false};
     inline thread_local int kernel_controller::_init_error {-EAGAIN};
 
-    inline thread_local int kernel_controller::_queries {};
-    inline thread_local bool kernel_controller::_need_submission {false};
+    inline thread_local std::size_t kernel_controller::_queries {};
 
 }
 
@@ -570,7 +592,6 @@ inline void ace::services::kernel_controller_testing::set_queue_init_for_testing
     memset(&kernel_controller::_ring_params, 0, sizeof(kernel_controller::_ring_params));
     memset(&kernel_controller::_ring, 0, sizeof(kernel_controller::_ring));
     kernel_controller::_queries = 0;
-    kernel_controller::_need_submission = false;
     kernel_controller::_init_attempted = false;
     kernel_controller::_init_error = -EAGAIN;
     _ring_init_cb = initializer ? initializer : io_uring_queue_init_params;
@@ -581,69 +602,63 @@ inline void ace::services::kernel_controller_testing::set_queue_init_for_testing
 }
 
 ACE_SERVICES_KERNEL_CONTROLLER_MEMBER(bool)
+cancel_transition(kernel_observer* target, kernel_observer* completion) {
+    completion->_runner_identity = target->_runner_identity;
+    auto* node = static_cast<core::tools::q_node<kernel_entity>*>(target->_deferred_node);
+    if (node and node->owning_queue == &_submission_buffer) {
+        _submission_buffer.unlink(node);
+        target->_deferred_node = nullptr;
+        completion->_submission_error = 0;
+        auto& entity = *node->data();
+        // Reuse the detached node so local cancellation cannot fail allocating
+        // a completion. Release the submitted arguments before notification.
+        entity._cancel_completion = completion;
+        std::exchange(entity._destroy, nullptr)(entity._params);
+        _local_completions.enqueue(std::move(*node));
+        return true;
+    }
+    return submit(io_uring_prep_cancel, completion, target, 0);
+}
+
+ACE_SERVICES_KERNEL_CONTROLLER_MEMBER(bool)
 ping() {
     if (_init_error not_eq 0) return false;
-    // NOTE: Setting requests to the io_uring
-    _need_submission = _need_submission or not _submission_buffer.empty();
-    // NOTE: The bound must stay signed — when _queries exceeds the ring
-    // capacity, max_entries - _queries would underflow to a huge unsigned
-    // value and drain the whole buffer while the ring is full, losing
-    // every deferred request (no CQE ever arrives for them).
-    for (int i = 0; i < static_cast<int>(max_entries) - _queries and not _submission_buffer.empty(); ++i) {
-        auto entity = _submission_buffer.dequeue();
-        if (not entity.apply()) [[unlikely]] {
-            // NOTE: No free SQE slot yet — return the request to the buffer
-            _submission_buffer.enqueue(std::move(entity));
-            break;
-        }
+
+    while (not _local_completions.empty()) {
+        auto entity = _local_completions.dequeue();
+        --_queries;
+        entity._cancel_completion->on_result(0);
+        entity._observer->on_result(-ECANCELED);
     }
 
-    // NOTE: Requesting submission if it's needed
-    if (std::exchange(_need_submission, false))
+    while (not _submission_buffer.empty()) {
+        auto* sqe = io_uring_get_sqe(&_ring);
+        if (not sqe) break;
+        auto&& node = _submission_buffer.pop();
+        auto& entity = *node.data();
+        if (entity._observer->_deferred_node == &node)
+            entity._observer->_deferred_node = nullptr;
+        entity.apply(sqe);
+        node.destruct();
+        kernel_entity::_kernelic_entity_mempool.free(&node);
+    }
+
+    if (io_uring_sq_ready(&_ring) != 0)
         io_uring_submit(&_ring);
 
-    // NOTE: Receiving responses from the io_uring
     io_uring_cqe* cqe_s[max_entries] {};
-    const unsigned int cqe_count = io_uring_peek_batch_cqe(&_ring, cqe_s, max_entries);
-    for (unsigned int i = 0; i < cqe_count; ++i) {
-
+    const auto cqe_count = io_uring_peek_batch_cqe(&_ring, cqe_s, max_entries);
+    for (unsigned i = 0; i < cqe_count; ++i) {
         const auto cqe = cqe_s[i];
-        const auto identity = io_uring_cqe_get_data(cqe);
-        const auto observer = static_cast<kernel_observer*>(identity);
-        if (observer == nullptr) {
-            --_queries;
-            continue;
-        }
-
-        // NOTE: CQE flow operations tracking
-        const bool cqe_flow = IORING_CQE_F_MORE & cqe->flags;
-        const bool multishot_active = cqe_flow and observer->_multishot;
-
-        if (cqe_flow)
-            ++_queries;
-        else {
-            observer->on_result(cqe->res);
-        }
-
-        // NOTE: Awaking observer on multishot CQE
-        if (multishot_active)
-            observer->on_result(cqe->res);
-
-        if (multishot_active and observer->_on_cancel) {
-            _queries -= cqe->res;
-        } else
-            --_queries;
-
-        // if (cqe_flow) ++_queries;
-        //
-        // if (multishot_active and observer->_on_cancel) {
-        //     _queries -= cqe->res;
-        // } else if (multishot_active or not cqe_flow) {
-        //     observer->on_result(cqe->res);
-        //     --_queries;
-        // }
-
+        const auto observer = static_cast<kernel_observer*>(io_uring_cqe_get_data(cqe));
+        const bool terminal = (cqe->flags & IORING_CQE_F_MORE) == 0;
+        const int result = cqe->res;
         io_uring_cqe_seen(&_ring, cqe);
+        if (terminal) --_queries;
+        if (observer) {
+            if (terminal or observer->_multishot)
+                observer->on_result(result);
+        }
     }
 
     return _queries not_eq 0;
@@ -670,22 +685,17 @@ submit(foo_t io_uring_foo, kernel_observer* observer, Params... params) noexcept
         if (not observer->_runner_identity)
             observer->_runner_identity = core::runner::get().as<runner_pool_t>();
         touch(observer->_runner_identity);
-        if (_queries < static_cast<int>(max_entries)) [[likely]] {
+        if (_submission_buffer.empty()) [[likely]] {
             io_uring_sqe* const sqe = io_uring_get_sqe(&_ring);
             if (sqe) [[likely]] {
                 ++_queries;
                 io_uring_foo(sqe, params...);
                 io_uring_sqe_set_data(sqe, observer);
-                _need_submission = true;
                 return true;
             }
         }
-        // NOTE: The ring has no free SQE slots (more than 4096 pending
-        // requests). Defer the request WITHOUT fetching or holding an SQE —
-        // apply() will fetch a fresh slot after the CQ drains. Even calling
-        // io_uring_get_sqe() here would reserve a slot; a later submit would then
-        // emit that unprepared SQE with stale user_data.
-        _submission_buffer.enqueue(kernel_entity{io_uring_foo, observer, params...});
+        // Preserve arrival order whenever the software queue already has work.
+        observer->_deferred_node = _submission_buffer.enqueue(kernel_entity{io_uring_foo, observer, params...});
         ++_queries;
         return true;
     } catch (const std::bad_alloc&) {
@@ -724,7 +734,8 @@ kernel_entity(io_uring_foo_t foo, kernel_observer* observer, Args... args) noexc
 
 ACE_SERVICES_KERNEL_ENTITY_MEMBER()
 kernel_entity(kernel_entity&& other) noexcept
-    : _action(other._action), _observer(other._observer), _io_uring_foo(other._io_uring_foo),
+    : _action(other._action), _observer(other._observer), _cancel_completion(other._cancel_completion),
+      _io_uring_foo(other._io_uring_foo),
       _move(other._move), _destroy(std::exchange(other._destroy, nullptr)) {
     if (_destroy) _move(_params, other._params);
     other._observer = nullptr;
@@ -740,18 +751,10 @@ action_templ(void* io_uring_foo, io_uring_sqe* sqe, std::byte* params) {
     }(std::make_index_sequence<sizeof...(Args)>{});
 }
 
-ACE_SERVICES_KERNEL_ENTITY_MEMBER(bool)
-apply() {
-    // NOTE: Fetching a fresh SQE slot — the buffered request must not
-    // hold a pre-fetched slot across submissions (it may already be
-    // consumed by io_uring_submit as an unprepared entry).
-    if (_init_error not_eq 0) return false;
-    if (not _observer) [[unlikely]] return false;
-    io_uring_sqe* sqe = io_uring_get_sqe(&_ring);
-    if (not sqe) [[unlikely]] return false;
+ACE_SERVICES_KERNEL_ENTITY_MEMBER(void)
+apply(io_uring_sqe* sqe) {
     _action(_io_uring_foo, sqe, _params);
     io_uring_sqe_set_data(sqe, _observer);
-    return true;
 }
 
 #undef ACE_SERVICES_KERNEL_CONTROLLER_SPACE

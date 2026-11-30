@@ -61,7 +61,7 @@ release-путь: `debug=false`, `optimization=3` и `b_ndebug=true`; поэто
 |------|-----------|
 | `benchmarks/main.cpp` | Google Benchmark entry point. |
 | `benchmarks/environment.h` | 4 helpers: `configure_runners`, `reset_runners`, `fetch_into`, `fetch`. |
-| `benchmarks/benchmarks.cpp` | 27 numbered benchmark scenarios (BM1-BM27). |
+| `benchmarks/benchmarks.cpp` | 28 numbered benchmark scenarios (BM1-BM28). |
 
 ## Инвентарь
 
@@ -94,6 +94,7 @@ release-путь: `debug=false`, `optimization=3` и `b_ndebug=true`; поэто
 | BM25 | `bm_dynamic_mpsc_queue`, `bm_dynamic_mpmc_queue` | Direct concurrent queue/reclamation throughput: MPSC 1P/1C и 4P/1C, MPMC 1P/1C и 4P/4C по 16384 сообщений на producer. |
 | BM27 | `bm_kernel_deferred_submission` | 6000 pending NOPs, one runner, overflow queue relocation and exact-once completion. |
 | BM26 | `bm_intrusive_queue_move` | Move construction intrusive queue для 0/1/64/1024/16384 nodes; 256 moves за timed iteration, allocation и FIFO cleanup вне измерения. |
+| BM28 | `bm_io_buffer_append_typed`, `bm_net_typed_query_construction` | Типизированный append и создание send/recv/sendto для динамического span из 16/64 элементов. |
 
 ## B60: deferred parameter storage (BM27)
 
@@ -589,3 +590,19 @@ runners, BM18 5000automatons ×10yields, BM27 6000NOP/ring4096. Остальны
 до01.11. Цена allocation по структуре восстановлена: frame+16 без slack/cookie;
 проверка metadata overflow сохранена. Реальные timings зависят от нагрузки host.
 Сырые JSON/logs: `/tmp/ace-b87-external/perf-{1-baseline,2-current,3-current,4-baseline}.{json,log}`.
+
+## BM28: checked typed byte counts (B44)
+
+`bm_io_buffer_append_typed` и `bm_net_typed_query_construction` измеряют
+типизированный append и создание send/recv/sendto соответственно. Динамический
+span содержит 16 или 64 элемента `uint32_t`. Один поток, без runners и
+submission, GCC 16.2.1 release. Для одинаковой нагрузки baseline и B44
+разница CPU-медиан укладывается в межсерийный разброс. Параметры и 80 измерений
+описаны в [BM28](../board/Tasks/benchmarks/BM28.md).
+
+## Проверка B89/B90 — 2026-11-14
+
+Для очереди используется существующий BM27 с 6000 NOP на одном runner,
+для отмены — BM21 с 1/10/100 ожидающими чтениями. Реальный io_uring в
+текущей среде возвращает EPERM. Benchmark-runner сообщает ошибки этих
+сценариев, поэтому сопоставимых результатов времени здесь нет.

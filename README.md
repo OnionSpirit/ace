@@ -100,6 +100,17 @@ destruction; unsupported signatures are rejected at compile time. Moving a queue
 request preserves typed parameter lifetime. Pointer arguments remain non-owning
 and their pointees must remain valid until the operation completes.
 
+For awaited I/O, the operation result and the cancellation acknowledgement
+are separate. If cancellation is accepted, ACE retains the awaiting coroutine
+frame until both complete. Request cancellation on the thread that owns the
+ring. Keep externally stored queries and borrowed buffers alive through
+completion. A canceled socket creation releases a successful descriptor if
+the coroutine never takes ownership of it.
+When an awaited request is still in ACE's deferred queue, cancellation
+completes it locally with `-ECANCELED`. Requests submitted to the kernel can
+be canceled as soon as a submission slot is free, even while earlier
+operations are still pending.
+
 ## Include Order
 
 Start with `ace/ace.h`, then include extension headers:
@@ -358,6 +369,12 @@ allowed; an unassembled buffer with no chunks is unchanged.
 payload into the requested container. Unsupported target types are compile-time
 errors.
 
+Typed `buffer::append()` and `prepend()` throw `std::length_error` if the byte
+count exceeds `size_t`. The buffer is unchanged.
+
+Typed `io::link::write()` copies the bytes of a vector, array, or span into
+its output buffer. Empty typed ranges return without dispatching a write.
+
 `io::link::read_buf()` and `connection::recv_buf()` return accumulated bytes
 when a short read or EOF follows data. An empty EOF remains `std::unexpected(0)`.
 A read error takes precedence over accumulated bytes and returns a **positive**
@@ -367,12 +384,28 @@ errno in `io::input_t`; raw read/recv queries still return negative errno values
 Low-level `io::read_query` retains positional semantics: its default offset is
 zero, and explicit offsets do not advance the descriptor's current position.
 
+An `fs::file` open query owns the pathname from creation. The source can go
+out of scope before the query is awaited. If cancellation wins before the
+awaiter takes a successful result, the query closes the opened descriptor.
+
 ## Networking
 
-Socket APIs form move-consuming state machines. Awaiting `bind()`, `connect()`,
-or `listen()` transfers the file descriptor into the next entity. Do not use the
-previous entity after the transition. Socket entities are movable, not copyable;
-store them as movable members or in `std::optional` when needed.
+Creating a valid `bind()`, `connect()`, or `listen()` query transfers the file
+descriptor to the query and invalidates the source. Bind and connect copy their
+address at creation. Awaiting a successful query transfers the FD to the next
+entity. A failed kernel operation returns an invalid entity with its error and
+closes the FD. Create a fresh socket to retry after a kernel error.
+
+`socket_tcp` and `socket_udp` select IPv4. Their `_v6` variants select IPv6
+and carry `sockaddr_in6` address metadata. Raw socket factories are available
+for both families and require OS permissions. Text overloads accept numeric
+addresses from a bounded `string_view`. Malformed text, including embedded
+NUL bytes, gives `EINVAL` without submitting I/O and leaves the source usable.
+Use the binary address overload when an IPv6 scope ID is needed.
+
+`accept(address, port)` validates the text address and accepts the next queued
+client. Typed `send()`, `sendto()`, and `recv()` return `-EOVERFLOW` without
+submitting when the byte count exceeds the limit of one kernel request.
 
 The external-address overload `listener.accept(sockaddr*, socklen_t*, flags)`
 uses a writable length: supply the address storage capacity before awaiting it;

@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <cstdint>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <thread>
 
 #include <ace/futures/spawn.h>
@@ -1239,3 +1241,55 @@ static void bm_kernel_deferred_submission(benchmark::State& state) {
     reset_runners();
 }
 BENCHMARK(bm_kernel_deferred_submission)->Unit(benchmark::kMillisecond);
+
+// BM28 - Typed I/O on one thread without a runner or kernel submission.
+// Vary a dynamic span's element count from the benchmark arguments so each
+// build measures the same data and the byte length is not a template constant.
+static void bm_io_buffer_append_typed(benchmark::State& state) {
+    const std::vector<std::uint32_t> payload(static_cast<std::size_t>(state.range(0)), 0x12345678);
+    std::span<const std::uint32_t> data(payload);
+    {
+        ace::io::buffer buffer;
+        if (not buffer.append(data) or buffer.len() != data.size_bytes()) {
+            state.SkipWithError("typed append returned the wrong byte length");
+            return;
+        }
+    }
+    for (auto _ : state) {
+        benchmark::DoNotOptimize(data);
+        ace::io::buffer buffer;
+        const bool appended = buffer.append(data);
+        benchmark::DoNotOptimize(appended);
+        benchmark::DoNotOptimize(buffer);
+    }
+    state.SetBytesProcessed(state.iterations() * static_cast<std::int64_t>(data.size_bytes()));
+}
+BENCHMARK(bm_io_buffer_append_typed)->Arg(16)->Arg(64)->Unit(benchmark::kNanosecond);
+
+static void bm_net_typed_query_construction(benchmark::State& state) {
+    std::vector<std::uint32_t> payload(static_cast<std::size_t>(state.range(0)), 0x12345678);
+    std::span<std::uint32_t> data(payload);
+    const ace::net::connection connection(-1, true);
+    const ace::net::net_interface interface(-1, true);
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    const auto* destination = reinterpret_cast<const sockaddr*>(&address);
+
+    if (connection.send(data)._len != data.size_bytes()
+        or connection.recv(data)._len != data.size_bytes()
+        or interface.sendto(data, 0, destination, sizeof(address))._len != data.size_bytes()) {
+        state.SkipWithError("typed query returned the wrong byte length");
+        return;
+    }
+    for (auto _ : state) {
+        benchmark::DoNotOptimize(data);
+        auto send = connection.send(data);
+        auto recv = connection.recv(data);
+        auto sendto = interface.sendto(data, 0, destination, sizeof(address));
+        benchmark::DoNotOptimize(&send);
+        benchmark::DoNotOptimize(&recv);
+        benchmark::DoNotOptimize(&sendto);
+    }
+    state.SetItemsProcessed(state.iterations() * 3);
+}
+BENCHMARK(bm_net_typed_query_construction)->Arg(16)->Arg(64)->Unit(benchmark::kNanosecond);

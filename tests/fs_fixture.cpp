@@ -1,5 +1,8 @@
 #include <fcntl.h>
 
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -11,6 +14,7 @@
 
 #include <ace/console.h>
 #include <ace/fs.h>
+#include <ace/futures/spawn.h>
 
 namespace {
 
@@ -75,6 +79,143 @@ struct fs_fixture : base_fixture {
         std::filesystem::remove(self_move_path, error);
     }
 };
+
+// Verifies that an open query takes its pathname when created.
+TEST_F(fs_fixture, open_query_owns_path_before_await) {
+    ace::fs::file source("ace-open-original.txt");
+    auto request = source.open_rdonly();
+    auto moved = std::move(source);
+    // Moving the source cannot transfer the pathname already owned by request.
+    EXPECT_TRUE(moved._path.empty());
+    (void)request;
+}
+
+ace::task open_after_source_destruction(std::filesystem::path path) {
+    auto request = ace::fs::file(std::move(path)).open_rdonly();
+    auto file = co_await request;
+    EXPECT_TRUE(static_cast<bool>(file));
+    if (not file) co_return;
+    char byte = 0;
+    EXPECT_EQ(1, co_await file.read(&byte, 1));
+    EXPECT_EQ('x', byte);
+}
+
+ace::promise<void> eager_open_until_canceled(bool& destroyed, bool& resumed) {
+    struct lifetime {
+        bool& destroyed;
+        ~lifetime() { destroyed = true; }
+    } marker{destroyed};
+    (void)co_await ace::fs::file("/dev/null").open_rdonly();
+    resumed = true;
+}
+
+ace::task discard_pending_eager_open(bool& destroyed, bool& resumed) {
+    {
+        auto pending = eager_open_until_canceled(destroyed, resumed);
+        EXPECT_FALSE(resumed);
+        (void)pending;
+    }
+    // The eager result is gone, but the kernel still borrows its pathname
+    // and observer until both completion events have been processed.
+    EXPECT_FALSE(destroyed);
+    co_return;
+}
+
+ace::promise<bool> eager_open_for_late_waiter() {
+    auto opened = co_await ace::fs::file("/dev/null").open_rdonly();
+    co_return static_cast<bool>(opened);
+}
+
+ace::task await_completed_eager_open(bool& completed) {
+    auto pending = eager_open_for_late_waiter();
+    // Drive the owning ring until the original CQE arrives, before installing
+    // a waiter for the eager coroutine.
+    while (ace::services::kernel_controller::inspect().ping())
+        co_await ace::suspend();
+    completed = co_await pending;
+}
+
+ace::task drop_completed_open(ace::fs::file& file, int fd, bool& ran) {
+    auto request = file.open_rdonly();
+    // A real FD models a successful CQE followed by cancellation before resume.
+    request.on_result(fd);
+    ran = true;
+    co_await std::suspend_always{};
+}
+
+ace::task cancel_completed_open(ace::fs::file& file, int fd, bool& ran) {
+    auto handle = co_await ace::spawn(drop_completed_open(file, fd, ran));
+    while (not ran)
+        co_await ace::suspend();
+    handle.cancel();
+    (void)co_await handle.join();
+}
+// Verifies cancellation after the successful open CQE releases the unclaimed FD.
+TEST_F(fs_fixture, open_query_closes_unclaimed_completion_after_cancellation) {
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    ace::fs::file source("/dev/null");
+    bool ran = false;
+    ace::schedule(cancel_completed_open(source, fd, ran));
+    ace::run();
+    ASSERT_TRUE(ran);
+    ASSERT_TRUE(ace::empty());
+    // A successful CQE owns the FD even when await_resume never returned it.
+    const auto result = ::fcntl(fd, F_GETFD);
+    EXPECT_EQ(-1, result);
+    if (result != -1)
+        (void)::close(fd);
+}
+
+// Verifies a query created from a temporary can open and read the original path.
+TEST_F(fs_fixture, open_query_survives_source_destruction) {
+    const int error = -ace::services::kernel_controller::initialization_error();
+    if (error == EPERM or error == EACCES or error == ENOSYS or error == EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable: " << std::strerror(error);
+    ASSERT_EQ(0, error);
+
+    std::string path = (std::filesystem::temp_directory_path() / "ace-open-XXXXXX").string();
+    const int fd = ::mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    struct temporary_file {
+        const std::string& path;
+        ~temporary_file() { (void)::unlink(path.c_str()); }
+    } cleanup{path};
+    const auto written = ::write(fd, "x", 1);
+    ASSERT_EQ(0, ::close(fd));
+    ASSERT_EQ(1, written);
+    ace::schedule(open_after_source_destruction(path));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies dropping a pending eager open defers frame destruction until its CQEs.
+TEST_F(fs_fixture, open_query_pins_discarded_eager_frame) {
+    const int error = -ace::services::kernel_controller::initialization_error();
+    if (error == EPERM or error == EACCES or error == ENOSYS or error == EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable: " << std::strerror(error);
+    ASSERT_EQ(0, error);
+    bool destroyed = false;
+    bool resumed = false;
+    ace::schedule(discard_pending_eager_open(destroyed, resumed));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+    EXPECT_TRUE(destroyed);
+    EXPECT_FALSE(resumed);
+}
+
+// Verifies that a waiter can attach after an eager open's CQE has been drained.
+TEST_F(fs_fixture, open_query_resumes_late_eager_waiter) {
+    const int error = -ace::services::kernel_controller::initialization_error();
+    if (error == EPERM or error == EACCES or error == ENOSYS or error == EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable: " << std::strerror(error);
+    ASSERT_EQ(0, error);
+    bool completed = false;
+    ace::schedule(await_completed_eager_open(completed));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+    EXPECT_TRUE(completed);
+}
 
 // Verifies that a scheduled filesystem task opens and writes a new file.
 TEST_F(fs_fixture, do_fs_tests) {

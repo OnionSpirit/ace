@@ -153,8 +153,8 @@ tests, отклоняет parameterized macros и дубликаты. Семь u
 
 Review также выявил открытые пробелы B32/B33: не проверена cancellation для
 owning/direct `close_query`, а прямые move-assignment и self-move сценарии
-`io::link` и net entities не покрыты. Transition-move риск B30 остаётся открытым:
-outstanding fs/net query может ссылаться на перемещённую source entity. B31
+`io::link` и net entities не покрыты. B30 дополнен проверками владения
+pathname/FD при создании запроса, перемещения, discard и отмены. B31
 закрыт четырьмя `fs_fixture` проверками path, FD ownership и open после self-move, а также
 обычного move assignment; тест open требует доступного `io_uring`.
 
@@ -1677,3 +1677,28 @@ GCC/Clang **ASan+UBSan 408/408 каждый**, alignment включён. Targete
 ×10 shuffle repeats с LSan —210/210 каждый. Число тестов не изменилось;
 7 frame tests теперь проверяют ограниченный alignment16 и внешние aligned
 объекты, а не поддержку over-aligned locals. Команды/логи: карточка B87.
+
+## Регрессии B23/B26/B30/B44/B55 — 2026-11-14
+
+| Fixture | Добавленное покрытие |
+|---|---|
+| `fs_fixture` | Владение путём до await, открытие после уничтожения source, отмена после успешного completion, освобождение невостребованного FD, discard eager до CQE и ожидание eager после CQE. |
+| `io_entity_fixture` | Move и discard bind/connect/listen до отправки, освобождение невостребованного accept FD, байтовые размеры typed send/recv/sendto. |
+| `socket_echo_fixture` | Offline IPv4/IPv6 malformed address и ошибки bind/listen. Интеграционные TCP/UDP loopback, оба размера IPv6 accept output, errno от ядра и compile check raw IPv6. |
+| `io_buffer_fixture` | Границы checked byte count, точные байты typed append/prepend и пустые диапазоны. |
+
+Реальный open и сетевые интеграции требуют доступного io_uring, для loopback
+нужен также соответствующий socket family. Logic tests без io_uring проверяют
+валидатор, владение, обработку результата и арифметику.
+
+## Регрессии B88/B89/B90 — 2026-11-14
+
+| Fixture | Добавленное покрытие |
+|---|---|
+| `io_buffer_fixture` | Typed link write копирует точные байты vector, array и span; пустые диапазоны и отказ allocation не вызывают output. |
+| `kernel_storage_fixture` | Продвижение deferred SQE после освобождения места, отмена локально отложенной операции и учёт terminal CQE. |
+| `io_submission_fixture` | Оба порядка CQE, отказ отправки отмены, поздний eager waiter, уничтожение eager frame после завершения, владение socket FD и сохранение owning close. |
+
+`kernel_ring_fixture.h` даёт детерминированные SQ/CQ индексы и CQE для
+проверки controller и query routing. Интеграционные проверки дополнительно
+используют настоящие блокирующие операции и требуют доступного io_uring.

@@ -22,7 +22,15 @@
  *
  * ### Entity state machine
  *
- * @mermaid{ graph LR; Idle[\"invalid (fd=-1)\"]-->Open[\"entity owns FD\"]; Open--close()-->Closing[\"close query owns FD\"]; Closing-->Closed[\"closed\"]; Open--move/extract-->Idle; }
+ * @htmlonly
+ * <div class="mermaid">
+ * graph LR
+ *     Idle["invalid (fd=-1)"] --> Open["entity owns FD"]
+ *     Open -->|close| Closing["close query owns FD"]
+ *     Closing --> Closed
+ *     Open -->|move or extract| Idle
+ * </div>
+ * @endhtmlonly
  *
  * @see ace::services::kernel_controller, ace::io::entity,
  *      ace::io::link
@@ -35,11 +43,45 @@
 #include <cerrno>
 #include <format>
 #include <limits>
+#include <optional>
+#include <stdexcept>
 #include <utility>
+#include <unistd.h>
 
 #include "ace/services/kernelic.h"
 
 namespace ace::io {
+
+    namespace detail {
+        /**
+         * @brief Checks that a typed range's complete byte length fits the caller's limit.
+         * @tparam T Element type.
+         * @param count Number of elements.
+         * @param limit Largest supported byte length.
+         * @return Whether all elements fit within @p limit bytes.
+         */
+        template <typename T>
+        [[nodiscard]] constexpr bool is_byte_count_supported(
+            const std::size_t count, const std::size_t limit) noexcept {
+            return count <= limit / sizeof(T);
+        }
+
+        /**
+         * @brief Computes the byte length of a typed range within the caller's limit.
+         * @tparam T Element type.
+         * @param count Number of elements.
+         * @param limit Largest supported byte length.
+         * @return The byte length, or @c std::nullopt if it would exceed @p limit.
+         */
+        template <typename T>
+        [[nodiscard]] constexpr std::optional<std::size_t> checked_byte_count(
+            const std::size_t count,
+            const std::size_t limit = std::numeric_limits<std::size_t>::max()) noexcept {
+            if (not is_byte_count_supported<T>(count, limit))
+                return std::nullopt;
+            return count * sizeof(T);
+        }
+    }
     /**
      * @brief Concept that checks whether a type implements the I/O query interface.
      *
@@ -314,6 +356,14 @@ public:                                                                         
         }
 
         /**
+         * @brief Copies an unsubmitted query's parameters.
+         * @param other Source query.
+         * @warning A published query and its observers must keep stable addresses.
+         */
+        query(const query& other) noexcept
+            : _res(other._res), _fd(other._fd), _is_silent(other._is_silent) {}
+
+        /**
          * @brief Router that stores the waiting task until the I/O operation completes.
          *
          * @details Installed into the awaiting coroutine's promise by
@@ -335,8 +385,11 @@ public:                                                                         
             /**
              * @brief Stores the awaiting task node for later re-attachment.
              * @param node Task node of the suspended coroutine.
+             * @return False if completion already arrived before this waiter.
              */
             bool redirect(omni_node node) override {
+                if (_query->completion_is_drained())
+                    return false;
                 _query->_waiter = node;
                 return true;
             }
@@ -347,11 +400,12 @@ public:                                                                         
              * cancellation policy; all other queries use kernel cancellation.
              */
             void cancel() override {
-                // TODO: Improve cancel with pop from local submission queue
+                if (not _query->on_submission_thread())
+                    return;
                 if constexpr (requires(query_core_t& query_) { query_.cancel_query(); })
                     static_cast<query_core_t*>(_query)->cancel_query();
                 else
-                    services::kernel_controller::cancel(_query, 0);
+                    _query->request_cancel();
             }
 
             ~query_router() override = default;
@@ -377,7 +431,12 @@ public:                                                                         
          *                  and the router slot to install the @c query_router into).
          * @return @c true when the operation was submitted and the caller must suspend,
          *         @c false when the query is silent (@c _is_silent) or submission failed.
-         * Allocation failure completes with -ENOMEM without suspending.
+         * @details Allocation failure completes with @c -ENOMEM without suspending.
+         * A submitted await retains its coroutine frame until the operation and
+         * any submitted cancellation have completed.
+         * @warning Externally stored query objects and borrowed buffers must
+         * remain stable until operation completion. A silent query is borrowed
+         * by the kernel and its caller must retain it.
          */
         bool await_suspend(auto coroutine) {
             _runner_identity = coroutine.promise()._runner.template as<runner_pool_t>();
@@ -403,6 +462,8 @@ public:                                                                         
                 return false;
             }
             if (submitted and not _is_silent) {
+                _submission_thread = &_ring_thread;
+                _submission_owner = core::control_block_handle{coroutine};
                 coroutine.promise()._runner_router = query_router{this};
                 return true;
             }
@@ -410,16 +471,30 @@ public:                                                                         
         }
 
         /**
-         * @brief Stores the I/O result and re-attaches the waiting task.
+         * @brief Stores the I/O result and reattaches after cancellation drains.
          * @param res Completion result from @c kernel_controller (negative errno on failure).
          */
         void on_result(const int res) override {
             _res = res;
-            if (_waiter)
-                core::runner::reattach(_waiter);
+            resume_when_complete();
         }
 
     protected:
+
+        /**
+         * @brief Requests cancellation on the submission thread.
+         * @details A rejected cancellation leaves the operation responsible for
+         * completion. If accepted, its acknowledgement is distinct from the
+         * operation result and both must drain before releasing the waiter.
+         */
+        void request_cancel() noexcept {
+            if (not on_submission_thread() or _cancel_pending or _res != INT_MIN)
+                return;
+            _cancel_pending = true;
+            // Arm the acknowledgement before publishing the cancel request.
+            if (not services::kernel_controller::cancel_transition(this, &_cancel))
+                _cancel_pending = false;
+        }
 
         /**
          * @brief Completes this query without submission using a negative errno.
@@ -434,10 +509,115 @@ public:                                                                         
             _res = -error;
         }
 
+        /// @brief Checks whether the current thread owns the submitted request.
+        [[nodiscard]] bool on_submission_thread() const noexcept {
+            return _submission_thread == &_ring_thread;
+        }
+
+        /// @brief Reports whether the operation and any cancellation have finished.
+        [[nodiscard]] bool completion_is_drained() const noexcept {
+            return _res != INT_MIN and not _cancel_pending;
+        }
+
     public:
         /** @brief Virtual destructor (defaulted). */
         ~query() override = default;
+
+    private:
+        void resume_when_complete() {
+            if (not completion_is_drained())
+                return;
+            if constexpr (requires(query_core_t& request) { request.on_completion_drained(); })
+                static_cast<query_core_t*>(this)->on_completion_drained();
+            if (_waiter) {
+                // The parked task owns the frame. Drop our reference before
+                // publishing the task, which may continue on another runner.
+                auto waiter = std::exchange(_waiter, {});
+                _submission_owner = {};
+                core::runner::reattach(waiter);
+                return;
+            }
+            // A discarded eager coroutine can be destroyed as this local
+            // reference goes out of scope, together with its query observers.
+            auto submission_owner = std::exchange(_submission_owner, {});
+        }
+
+        struct cancel_completion final : services::kernel_observer {
+            explicit cancel_completion(query& query_owner) : owner(query_owner) {}
+
+            void on_result(int) override {
+                owner._cancel_pending = false;
+                owner.resume_when_complete();
+            }
+
+            query& owner;
+        };
+
+        cancel_completion _cancel{*this};
+        core::control_block_handle _submission_owner;
+        inline static thread_local const char _ring_thread = 0;
+        const char* _submission_thread = nullptr;
+        bool _cancel_pending = false;
     };
+
+
+namespace ace::io::detail {
+
+    /**
+     * @brief Sole ownership of a descriptor held by a transition query.
+     * @details Releases an untransferred descriptor even when the ring cannot
+     * accept another request. A query retaining the FD must survive its CQE.
+     */
+    class transition_descriptor {
+    public:
+        transition_descriptor() = default;
+        transition_descriptor(const transition_descriptor&) = delete;
+        transition_descriptor& operator=(const transition_descriptor&) = delete;
+        transition_descriptor(transition_descriptor&& other) noexcept : _fd(other.release()) {}
+        ~transition_descriptor() { reset(); }
+
+        /// @brief Takes ownership from an entity, leaving it invalid.
+        void take(auto& source) noexcept {
+            const auto [fd, closed] = source.extract();
+            if (not closed)
+                _fd = fd;
+        }
+
+        /// @brief Releases ownership to the successful result.
+        [[nodiscard]] int release() noexcept { return std::exchange(_fd, -1); }
+
+        /// @brief Closes the owned descriptor once, including when close reports EINTR on Linux.
+        void reset(int fd = -1) noexcept {
+            if (const auto previous = std::exchange(_fd, fd); previous >= 0)
+                (void)::close(previous);
+        }
+
+    private:
+        int _fd = -1;
+    };
+
+    /**
+     * @brief Move-only I/O query that owns a descriptor or transition input.
+     * @tparam query_t Concrete transition query.
+     */
+    template <typename query_t>
+    struct transition_query : io::query<query_t> {
+        explicit transition_query(int fd) : io::query<query_t>(fd) {}
+        transition_query(const transition_query&) = delete;
+
+        /**
+         * @brief Relocates a query before submission.
+         * @warning The kernel holds the query's address once submitted.
+         */
+        transition_query(transition_query&& other) noexcept : io::query<query_t>(other._fd) {
+            this->_res = std::exchange(other._res, -EINVAL);
+        }
+
+        /// @brief Uses the stored result for pre-submission failures.
+        bool await_ready() override { return this->completion_is_drained(); }
+    };
+
+}
 
 
     /**
@@ -613,7 +793,7 @@ public:                                                                         
          */
         void cancel_query() noexcept {
             if (not _owns_fd)
-                services::kernel_controller::cancel(this, 0);
+                this->request_cancel();
         }
 
         /**
@@ -936,6 +1116,28 @@ public:                                                                         
         }
 
         /**
+         * @brief Copies a typed range after checking the byte length before changing the buffer.
+         * @tparam mem_selector Member function selecting memory location.
+         * @tparam data_t Element type.
+         * @param data Source storage for @p count elements.
+         * @param count Number of elements.
+         * @return @c true on success, @c false if allocation failed or the buffer was already assembled.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         */
+        template <void* (buffer::*mem_selector)(std::size_t), typename data_t>
+        bool emplace_typed(const data_t* data, const std::size_t count) {
+            const auto len = detail::checked_byte_count<data_t>(count);
+            if (not len)
+                throw std::length_error("io::buffer typed byte length exceeds size_t");
+            if (const auto mem = (this->*mem_selector)(*len)) {
+                if (*len != 0)
+                    std::memcpy(mem, data, *len);
+                return true;
+            }
+            return false;
+        }
+
+        /**
          * @brief Copies a POD vector into memory obtained from @p mem_selector.
          * @tparam mem_selector Member function selecting memory location.
          * @tparam data_t POD element type.
@@ -945,12 +1147,7 @@ public:                                                                         
         template <void* (buffer::*mem_selector)(std::size_t), typename data_t>
         requires std::is_pod_v<data_t>
         bool emplace(const std::vector<data_t>& buf) {
-            const size_t len = buf.size() * (sizeof(data_t) / sizeof(char));
-            if (const auto mem = (this->*mem_selector)(len)) {
-                std::memcpy(mem, buf.data(), len);
-                return true;
-            }
-            return false;
+            return emplace_typed<mem_selector>(buf.data(), buf.size());
         }
 
         /**
@@ -964,12 +1161,7 @@ public:                                                                         
         template <void* (buffer::*mem_selector)(std::size_t), typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         bool emplace(const std::array<data_t, len_v>& buf) {
-            constexpr size_t len = len_v * (sizeof(data_t) / sizeof(char));
-            if (const auto mem = (this->*mem_selector)(len)) {
-                std::memcpy(mem, buf.data(), len);
-                return true;
-            }
-            return false;
+            return emplace_typed<mem_selector>(buf.data(), buf.size());
         }
 
         /**
@@ -983,17 +1175,7 @@ public:                                                                         
         template <void* (buffer::*mem_selector)(std::size_t), typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         bool emplace(const std::span<data_t, len_v>& buf) {
-            const size_t len = [&] {
-                if constexpr (len_v == std::dynamic_extent)
-                    return buf.size() * sizeof(data_t);
-                else
-                    return len_v * sizeof(data_t);
-            }();
-            if (const auto mem = (this->*mem_selector)(len)) {
-                std::memcpy(mem, buf.data(), len);
-                return true;
-            }
-            return false;
+            return emplace_typed<mem_selector>(buf.data(), buf.size());
         }
 
     public:
@@ -1086,6 +1268,8 @@ public:                                                                         
          * @tparam data_t POD element type.
          * @param buf Vector to append.
          * @return @c true on success.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * The buffer remains unchanged.
          */
         template <typename data_t>
         requires std::is_pod_v<data_t>
@@ -1099,6 +1283,8 @@ public:                                                                         
          * @tparam len_v Array length.
          * @param buf Array to append.
          * @return @c true on success.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * The buffer remains unchanged.
          */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
@@ -1112,6 +1298,8 @@ public:                                                                         
          * @tparam len_v Span length (or @c std::dynamic_extent).
          * @param buf Span to append.
          * @return @c true on success.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * The buffer remains unchanged.
          */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
@@ -1167,6 +1355,8 @@ public:                                                                         
          * @tparam data_t POD element type.
          * @param buf Vector to prepend.
          * @return @c true on success.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * The buffer remains unchanged.
          */
         template <typename data_t>
         requires std::is_pod_v<data_t>
@@ -1180,6 +1370,8 @@ public:                                                                         
          * @tparam len_v Array length.
          * @param buf Array to prepend.
          * @return @c true on success.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * The buffer remains unchanged.
          */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
@@ -1193,6 +1385,8 @@ public:                                                                         
          * @tparam len_v Span length (or @c std::dynamic_extent).
          * @param buf Span to prepend.
          * @return @c true on success.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * The buffer remains unchanged.
          */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
@@ -1835,44 +2029,56 @@ public:                                                                         
         }
 
         /**
-         * @brief Writes a POD vector to the link.
+         * @brief Copies the object representation of a POD vector to the link's output action.
+         * @details An empty vector returns without dispatching output.
          * @tparam data_t POD element type.
          * @param buf Vector to write.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * @throws std::bad_alloc If the buffer cannot be allocated.
          */
         template <typename data_t>
         requires std::is_pod_v<data_t>
         auto write(const std::vector<data_t>& buf) {
+            if (buf.empty()) return;
             buffer buff {};
-            buff.append(buf.data(), buf.size() * (sizeof(data_t) / sizeof(char)));
-            output_action(std::forward<buffer>(buff));
+            if (buff.append(buf))
+                output_action(std::move(buff));
         }
 
         /**
-         * @brief Writes a POD array to the link.
+         * @brief Copies the object representation of a POD array to the link's output action.
+         * @details An empty array returns without dispatching output.
          * @tparam data_t POD element type.
          * @tparam len_v Array length.
          * @param buf Array to write.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * @throws std::bad_alloc If the buffer cannot be allocated.
          */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         auto write(const std::array<data_t, len_v>& buf) {
+            if (buf.empty()) return;
             buffer buff {};
-            buff.append(buf.data(), buf.size() * (sizeof(data_t) / sizeof(char)));
-            output_action(std::forward<buffer>(buff));
+            if (buff.append(buf))
+                output_action(std::move(buff));
         }
 
         /**
-         * @brief Writes a POD span to the link.
+         * @brief Copies the object representation of a POD span to the link's output action.
+         * @details An empty span returns without dispatching output.
          * @tparam data_t POD element type.
          * @tparam len_v Span length (or @c std::dynamic_extent).
          * @param buf Span to write.
+         * @throws std::length_error If the byte length overflows @c std::size_t.
+         * @throws std::bad_alloc If the buffer cannot be allocated.
          */
         template <typename data_t, size_t len_v>
         requires std::is_pod_v<data_t>
         auto write(const std::span<data_t, len_v>& buf) {
+            if (buf.empty()) return;
             buffer buff {};
-            buff.append(buf.data(), buf.data() + buf.size_bytes());
-            output_action(std::forward<buffer>(buff));
+            if (buff.append(buf))
+                output_action(std::move(buff));
         }
 
         /**

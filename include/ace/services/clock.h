@@ -28,7 +28,7 @@
  * 5. When 500ms elapses, @c clock::ping() → @c hierarchical_time_wheel::advance()
  *    pops the timer and calls @c runner::reattach().
  *
- * @mermaid{ graph LR; Timeout[\"timeout(dur)\"]-->Router[\"timeout_router\"]; Router-->Subscribe[\"clock::subscribe\"]; Subscribe-->Wheel[\"hierarchical_time_wheel\"]; Wheel-->Slot[\"time_slot\"]; clock_ping[\"clock::ping()\"]-->Advance[\"wheel::advance\"]; Advance-->Reattach[\"runner::reattach\"]; }
+ * @htmlonly <div class="mermaid">graph LR; Timeout["timeout(dur)"]-->Router["timeout_router"]; Router-->Subscribe["clock::subscribe"]; Subscribe-->Wheel["hierarchical_time_wheel"]; Wheel-->Slot["time_slot"]; clock_ping["clock::ping()"]-->Advance["wheel::advance"]; Advance-->Reattach["runner::reattach"];</div> @endhtmlonly
  *
  * @see ace::futures::timeout, ace::core::traits::service_traits
  */

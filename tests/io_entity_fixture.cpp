@@ -1606,3 +1606,103 @@ TEST_F(io_entity_fixture, read_query_preserves_explicit_and_default_offsets) {
     // Both explicit offsets and the existing default zero are independent of current position.
     EXPECT_EQ(5, ::lseek(descriptor.fd, 0, SEEK_CUR));
 }
+
+namespace {
+struct ownership_payload {
+    int* live;
+    explicit ownership_payload(int& count) : live(&count) { ++*live; }
+    ownership_payload(ownership_payload&& other) noexcept : live(other.live) { ++*live; }
+    ~ownership_payload() { --*live; }
+};
+struct movable_test_link final : ace::io::link {
+    using ace::io::link::link;
+    movable_test_link& operator=(movable_test_link&& other) noexcept {
+        ace::io::link::operator=(std::move(other));
+        return *this;
+    }
+    void output_action(ace::io::buffer&&) override {}
+    ace::promise<int> input_action(void*, std::size_t) override { co_return 0; }
+};
+}
+
+// Verifies link assignment transfers its payload and binds cleanup to the destination.
+TEST_F(io_entity_fixture, link_move_assignment_transfers_payload_and_guard) {
+    const int old_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int new_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(old_fd, 0);
+    ASSERT_GE(new_fd, 0);
+    int live = 0;
+    {
+        movable_test_link source(new_fd, false, ace::io::any(ownership_payload(live)));
+        {
+            movable_test_link destination(old_fd, false, ace::io::any(ownership_payload(live)));
+            ASSERT_EQ(2, live);
+            destination = std::move(source);
+            EXPECT_EQ(1, live);
+            auto* self = &destination;
+            destination = std::move(*self);
+            EXPECT_EQ(1, live);
+            run_dispatcher();
+            expect_fd_closed(old_fd);
+            expect_fd_open(new_fd);
+        }
+        run_dispatcher();
+        EXPECT_EQ(0, live);
+        expect_fd_closed(new_fd);
+        // Force reuse of precisely the transferred FD before source destruction.
+        // A stale source guard would close this unrelated replacement descriptor.
+        const int replacement = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        ASSERT_GE(replacement, 0);
+        ASSERT_EQ(new_fd, ::dup2(replacement, new_fd));
+        if (replacement != new_fd) {
+            EXPECT_EQ(0, ::close(replacement));
+        }
+        expect_fd_open(new_fd);
+    }
+    run_dispatcher();
+    EXPECT_EQ(0, live);
+    expect_fd_open(new_fd);
+    EXPECT_EQ(0, ::close(new_fd));
+}
+
+// Verifies network move assignment preserves addresses and sole descriptor ownership.
+TEST_F(io_entity_fixture, net_move_assignment_transfers_addresses_and_guard) {
+    const int old_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int new_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(old_fd, 0);
+    ASSERT_GE(new_fd, 0);
+    {
+        ace::net::connection source(new_fd, false);
+        source._self_sin.sin_family = AF_INET;
+        source._self_sin.sin_port = htons(1234);
+        source._peer_sin.sin_family = AF_INET;
+        source._peer_sin.sin_port = htons(5678);
+        {
+            ace::net::connection destination(old_fd, false);
+            destination = std::move(source);
+            EXPECT_TRUE(source.is_closed());
+            EXPECT_EQ(htons(1234), destination._self_sin.sin_port);
+            EXPECT_EQ(htons(5678), destination._peer_sin.sin_port);
+            auto* self = &destination;
+            destination = std::move(*self);
+            EXPECT_EQ(htons(1234), destination._self_sin.sin_port);
+            EXPECT_EQ(htons(5678), destination._peer_sin.sin_port);
+            run_dispatcher();
+            expect_fd_closed(old_fd);
+            expect_fd_open(new_fd);
+        }
+        run_dispatcher();
+        expect_fd_closed(new_fd);
+        // Keep the moved-from source alive across exact descriptor reuse.
+        const int replacement = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        ASSERT_GE(replacement, 0);
+        ASSERT_EQ(new_fd, ::dup2(replacement, new_fd));
+        if (replacement != new_fd) {
+            EXPECT_EQ(0, ::close(replacement));
+        }
+        expect_fd_open(new_fd);
+    }
+    run_dispatcher();
+    expect_fd_open(new_fd);
+    EXPECT_EQ(0, ::close(new_fd));
+}

@@ -52,7 +52,7 @@ an I/O service and are reattached when they can continue.
 
 - Linux with `io_uring` support.
 - A C++23 compiler.
-- Meson and Ninja. CMake is also used by Meson to consume the Nukes subproject.
+- Meson (1.6 or newer for tests) and Ninja. CMake is also used by Meson to consume the Nukes subproject.
 - `liburing` and the Nukes queue library. Meson wrap files are included.
 - GoogleTest and mimalloc for tests only.
 - Google Benchmark for benchmarks only.
@@ -99,6 +99,12 @@ tuple must fit and have non-throwing construction from its arguments, move and
 destruction; unsupported signatures are rejected at compile time. Moving a queued
 request preserves typed parameter lifetime. Pointer arguments remain non-owning
 and their pointees must remain valid until the operation completes.
+
+For zero-copy sends, keep the observer and any borrowed payload alive and
+the payload unchanged through the release notification. ACE then reports
+the original send result. Handle short writes by sending the remaining bytes.
+Buffer conversions reserve space for all chunks and preserve embedded zero
+bytes. A clone owns its own chunks.
 
 For awaited I/O, the operation result and the cancellation acknowledgement
 are separate. If cancellation is accepted, ACE retains the awaiting coroutine
@@ -174,6 +180,25 @@ int main() {
 
 Workers start executing only after all worker threads have been created. If
 startup throws, scheduled tasks remain untouched and `ace::run()` can be retried.
+
+### Waiting for channel capacity
+
+Use `ace::bus<T, N>` for multiple producers and consumers, `funnel` for one
+consumer, `bridge` for a single producer and consumer, or `local` on one thread.
+A full bounded queue rejects `push` without moving the value. To wait for space,
+use `co_await channel.pending_push(std::move(value))`. The operation owns the
+payload from the call onward. On a dynamic channel, `pending_push` delivers
+eagerly and throws `std::bad_alloc` if it cannot allocate a node. Keep the channel alive through
+completion or cancellation. A named pull can be reused after completion.
+Parked channel operations prevent changes to the runner count via `reload()`
+even when no work is runnable.
+
+### Service affinity
+
+A thread-local service must run on its registering thread. Pass its current
+runner to `touch` or pass `nullptr` to select the current runner (runner zero
+before `run()`). In the latter case drive `run()` on that same thread.
+Shared services serialize startup. Callers still synchronize payload access.
 
 ## Debug Instrumentation
 
@@ -501,6 +526,12 @@ simplest choice when closure lifetime would otherwise be difficult to see.
   the coroutine returned by that closure.
 
 ## Build and Use
+
+Use Meson 0.63 or newer for wrap patches. A fresh setup applies
+`subprojects/packagefiles/nukes-brainstorm.patch` to the pinned Nukes revision.
+For an existing checkout, use the matching Nukes `brainstorm` branch or apply
+the patch once to the pinned revision before rebuilding. Meson can reuse an
+existing source directory without applying a changed wrap.
 
 Configure the project and resolve its runtime dependencies:
 

@@ -579,3 +579,32 @@ TEST_F(io_buffer_fixture, buffer_shape_allocation_failure_is_transactional) {
     buffer.shape(2);
     EXPECT_EQ("head:ta", buffer.as<std::string>());
 }
+
+// Verifies binary conversions and independent clones before and after assembly.
+TEST_F(io_buffer_fixture, binary_conversions_and_clone_across_chunks) {
+    for (int count : {0, 1, 64}) {
+        ace::io::buffer buffer;
+        std::string expected;
+        for (int i = 0; i < count; ++i) {
+            const std::string part {char(i), '\0', char(255)};
+            buffer.append(std::string_view(part));
+            expected += part;
+        }
+        if (count > 1) {
+            buffer.prepend("prefix");
+            expected.insert(0, "prefix");
+            auto* tail = static_cast<char*>(buffer.expand(8));
+            tail[0] = '!';
+            buffer.shape(1);
+            expected += '!';
+            buffer.assemble();
+        }
+        auto copy = buffer.clone();
+        EXPECT_EQ(expected, buffer.as<std::string>());
+        const auto* begin = reinterpret_cast<const std::byte*>(expected.data());
+        EXPECT_EQ(std::vector<std::byte>(begin, begin + expected.size()),
+                  buffer.as<std::vector<std::byte>>());
+        buffer = ace::io::buffer{};
+        EXPECT_EQ(expected, copy.as<std::string>());
+    }
+}

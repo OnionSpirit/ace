@@ -64,18 +64,13 @@ ace::task overflow_writer(int write_fd, int readers) {
         (void)::write(write_fd, "x", 1);
 }
 
-ace::task register_files_worker() {
-    int fds[2] = {-1, -1};
-    if (::pipe(fds) == 0) {
-        const int nop_result = co_await ace_nop_query{};
-        EXPECT_GE(nop_result, 0);
-        int registered_fds[2] = {fds[0], fds[1]};
-        EXPECT_EQ(0, ace::services::kernel_controller::register_files(registered_fds, 2));
-        EXPECT_EQ(1, ace::services::kernel_controller::register_files_update(0, fds[0]));
-        EXPECT_EQ(0, ace::services::kernel_controller::unregister_files());
-        ::close(fds[0]);
-        ::close(fds[1]);
-    }
+ace::task register_files_worker(int* fds, bool& completed) {
+    const int nop_result = co_await ace_nop_query{};
+    EXPECT_GE(nop_result, 0);
+    EXPECT_EQ(0, ace::services::kernel_controller::register_files(fds, 2));
+    EXPECT_EQ(1, ace::services::kernel_controller::register_files_update(0, fds[0]));
+    EXPECT_EQ(0, ace::services::kernel_controller::unregister_files());
+    completed = true;
 }
 
 template <typename Channel>
@@ -360,8 +355,14 @@ TEST_F(base_fixture, kernel_iovec_arena_api) {
 
 // Verifies registration, update, and removal of fixed files on an initialized ring.
 TEST_F(base_fixture, kernel_register_files) {
-    ace::schedule(register_files_worker());
+    int fds[2];
+    ASSERT_EQ(0, ::pipe(fds));
+    bool completed = false;
+    ace::schedule(register_files_worker(fds, completed));
     ace::run();
+    EXPECT_EQ(0, ::close(fds[0]));
+    EXPECT_EQ(0, ::close(fds[1]));
+    EXPECT_TRUE(completed);
     EXPECT_TRUE(ace::empty());
 }
 
@@ -531,3 +532,13 @@ TEST_F(base_fixture, tcp_sendmsg_recvmsg_echo) {
 }
 
 } // namespace
+
+// Verifies dynamic allocation failure reaches the sender before any delivery.
+TEST_F(base_fixture, dynamic_pending_push_failure_is_observable) {
+    ace::bus<int> channel;
+    ace::core::nukes_node_arena::fail_next_node_for_testing();
+    EXPECT_THROW(static_cast<void>(channel.pending_push(42)), std::bad_alloc);
+    EXPECT_TRUE(channel.empty());
+    EXPECT_TRUE(channel.push(43));
+    EXPECT_EQ((std::vector<int>{43}), fetch(channel));
+}

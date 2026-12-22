@@ -3,26 +3,46 @@
 #include <ace/ace.h>
 #include <ace/console.h>
 
-struct console_fixture : ::testing::Test {};
+namespace {
+struct console_sink final : ace::io::link {
+    std::string bytes;
+    void output_action(ace::io::buffer&& buffer) override {
+        bytes += buffer.as<std::string>();
+    }
+    ace::promise<int> input_action(void*, std::size_t) override { co_return 0; }
+};
+}
 
-// Verifies that the short println(string_view) alias accepts ordinary text.
+struct console_fixture : ::testing::Test {
+    std::shared_ptr<console_sink> sink = std::make_shared<console_sink>();
+    ace::io::slink previous;
+    void SetUp() override {
+        previous = ace::console::output_link();
+        ace::console::output_link(sink);
+    }
+    void TearDown() override { ace::console::output_link(std::move(previous)); }
+};
+
+// Verifies the short println alias appends exactly one newline.
 TEST_F(console_fixture, println_string_view) {
-    // ace.h precedes console.h so this exercises the same implementation via
-    // the intentionally exported ace::println alias.
-    EXPECT_NO_THROW(ace::println("test println"));
+    ace::println("test println");
+    EXPECT_EQ("test println\n", sink->bytes);
 }
 
-// Verifies that the zero-argument println overload emits an empty line safely.
+// Verifies zero-argument println writes one empty line.
 TEST_F(console_fixture, println_empty) {
-    EXPECT_NO_THROW(ace::println());
+    ace::println();
+    EXPECT_EQ("\n", sink->bytes);
 }
 
-// Verifies that the short print(string_view) alias accepts text without a newline.
+// Verifies print preserves text without appending a newline.
 TEST_F(console_fixture, print_string_view) {
-    EXPECT_NO_THROW(ace::print("test print"));
+    ace::print("test print");
+    EXPECT_EQ("test print", sink->bytes);
 }
 
-// Verifies that the formatted print overload accepts and substitutes an integer.
+// Verifies formatted print substitutes arguments into the captured output.
 TEST_F(console_fixture, print_format) {
-    EXPECT_NO_THROW(ace::print("value = {}", 42));
+    ace::print("value = {}", 42);
+    EXPECT_EQ("value = 42", sink->bytes);
 }

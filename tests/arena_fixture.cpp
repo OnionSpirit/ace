@@ -201,9 +201,30 @@ TEST_F(arena_fixture, cross_thread_free_returns_to_owner) {
     foreign.join();
 }
 
+// Verifies owner operation accounting and PMR retention without assuming a library-specific overhead.
+TEST_F(arena_fixture, owner_operation_and_upstream_accounting) {
+    for (auto limit : {0u, 65536u}) {
+        ace::cfg::g_config._max_allocation_size = limit;
+        on_fresh_arena([] {
+            auto& owner = ace::core::arena::get_instance();
+            const auto initial = owner.stats();
+            auto* p = owner.allocate(128);
+            const auto allocated = owner.stats();
+            EXPECT_EQ(initial.op_counter + 1, allocated.op_counter);
+            EXPECT_GE(allocated.pool_held_bytes, allocated.in_use_bytes);
+            owner.deallocate(p, 128);
+            const auto released = owner.stats();
+            EXPECT_EQ(initial.op_counter + 2, released.op_counter);
+            EXPECT_EQ(initial.in_use_bytes, released.in_use_bytes);
+            EXPECT_EQ(allocated.pool_held_bytes, released.pool_held_bytes);
+            EXPECT_EQ(allocated.live_system_chunks, released.live_system_chunks);
+        });
+    }
+}
+
 // Verifies the max/occupied release-channel drain cadence at utilization N=2.
 TEST_F(arena_fixture, channel_drain_cadence) {
-    ace::cfg::g_config._max_allocation_size = 65536;
+    ace::cfg::g_config._max_allocation_size = 20 * 4096;
     ace::cfg::g_config._runners_amount = 1;
     std::promise<void*> chunk_ready;
     std::promise<void> freed;
@@ -214,8 +235,11 @@ TEST_F(arena_fixture, channel_drain_cadence) {
         auto& arena = ace::core::arena::get_instance();
         constexpr auto size = 4080u;
         std::vector<void*> chunks;
-        for (int i = 0; i < 7; ++i)
+        for (int i = 0; i < 8; ++i)
             chunks.push_back(arena.allocate(size));
+        // The first allocation counts even when occupancy was zero. Keep N=2
+        // through operations 9..11 by choosing a 20-chunk limit.
+        EXPECT_EQ(8u, arena.stats().op_counter);
         const auto initial_drains = arena.stats().drain_count;
 
         void* foreign_chunk = arena.allocate(size);
@@ -258,6 +282,7 @@ TEST_F(arena_fixture, limit_zero_drains_every_alloc) {
         chunk_ready.set_value(first);
         freed_future.wait();
         void* reused = arena.allocate(size);
+        EXPECT_EQ(2u, arena.stats().op_counter);
         EXPECT_EQ(2u, arena.stats().drain_count);
         EXPECT_EQ(first, reused);
         arena.deallocate(reused, size);

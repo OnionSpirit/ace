@@ -149,11 +149,11 @@ tests, отклоняет parameterized macros и дубликаты. Семь u
 
 **Не покрыто (остаточные пробелы):** multishot CQE-пути kernelic (accept-multishot не
 используется в тестах), error-пути compose (несовместимые типы — compile-time),
-`channel::channel_st` (e_regular режим), `kernelic` null-observer CQE.
+`kernelic` null-observer CQE.
 
-Review также выявил открытые пробелы B32/B33: не проверена cancellation для
-owning/direct `close_query`, а прямые move-assignment и self-move сценарии
-`io::link` и net entities не покрыты. B30 дополнен проверками владения
+B32/B33 проверяют отмену owning/direct `close_query`, move-assignment и self-move
+для `io::link` и net entities. В тесте повторно используется номер закрытого FD.
+B30 дополнен проверками владения
 pathname/FD при создании запроса, перемещения, discard и отмены. B31
 закрыт четырьмя `fs_fixture` проверками path, FD ownership и open после self-move, а также
 обычного move assignment; тест open требует доступного `io_uring`.
@@ -196,9 +196,9 @@ GoogleTest автоматически увеличивал seed между ит�
 перехода clock на fresh registration timestamp и внешние `steady_clock`
 assertions целевой набор из 15 timer/runner/cancellation tests прошёл 10
 shuffled повторов, **150/150**, seeds 82821..82830. Это закрывает
-преждевременное completion B34;
-исключение B29 по-прежнему не устраняет остаточные пробелы review B32/B33 и
-transition-move риск B30. B31 закрыт отдельными fs regressions 2026-09-23.
+преждевременное завершение B34.
+B30/B32/B33 впоследствии проверены отдельно.
+B31 закрыт отдельными fs regressions 2026-09-23.
 
 ### Regression coverage
 
@@ -329,7 +329,7 @@ transition-move риск B30. B31 закрыт отдельными fs regressio
 | P9 | `observe_preserves_named_coroutine_arguments` | `observe()` сохраняет value/reference arguments named coroutine | ✅ |
 | P10 | `observe_preserves_lambda_coroutine_captures` | Lambda-coroutine с живым closure сохраняет value/reference captures | ✅ |
 | P11 | `observed_lambda_coroutine_cancels_safely` | Captures сохраняются через suspend, observe и cancel | ✅ |
-| P12 | `setup_trace` | setup_trace() возвращает уникальный возрастающий ID | ✅ |
+| P12 | `setup_trace` | Уникальность активных ID, рост новых и повторное использование освобождённых ID | ✅ |
 
 #### `routing.h` — `router_slot_fixture`
 
@@ -608,7 +608,7 @@ transition-move риск B30. B31 закрыт отдельными fs regressio
 | IH2 | `hanged_fail_handler_positive` | Прямой basic_fail_handler бросает и для nonnegative result; условие вызова принадлежит command::on_result | ✅ |
 | IH3 | `hanged_command_pool_exists` | command_pool thread_local доступен | ✅ |
 | IH4 | `hanged_command_pool_capture` | capture() из пула возвращает команду | ✅ |
-| IH5 | `hanged_command_defaults` | Captured command безопасно возвращается в pool; очистка payload этим тестом не проверяется | ✅ |
+| IH5 | `hanged_command_defaults` | Defaults новой команды и очистка payload при on_result перед возвратом в pool | ✅ |
 
 #### `io_entity_fixture`
 
@@ -701,12 +701,12 @@ transition-move риск B30. B31 закрыт отдельными fs regressio
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
 | T1 | `timeout_zero` | timeout(0ms) → почти мгновенное завершение | ✅ |
-| T2 | `timeout_negative` | Отрицательный timeout → поведение | ⬜ |
+| T2 | `timeout_negative` | Отрицательный timeout → поведение | ✅ |
 | T3 | `expire_past_deadline_beats_new_relative_timeout` | Просроченный absolute expire выигрывает у нового relative timeout | ✅ |
 | T4 | `do_expire_on_runner_test` | Future expire просыпается не раньше каждого deadline | ✅ |
-| T5 | `timeout_cancel_before_clock` | cancel до того как clock обработал | ⬜ |
-| T6 | `timeout_cancel_after_clock` | cancel после того как таймер истёк | ⬜ |
-| T7 | `timeout_router_cancel_reattach` | cancel() возвращает ноду в runner | ⬜ |
+| T5 | `timeout_cancel_before_clock` | cancel до того как clock обработал | ✅ |
+| T6 | `timeout_cancel_after_clock` | cancel после того как таймер истёк | ✅ |
+| T7 | `timeout_router_cancel_reattach` | cancel() возвращает ноду в runner | ✅ |
 | T8 | `timeout_multiple_concurrent` | 20 одновременных таймеров → все завершаются | ✅ |
 | T9 | `timeout_short` | timeout(10ms) → допустимая погрешность | ✅ (добавлен) |
 | T10 | `timeout_uses_registration_timestamp` | Блокировка до регистрации не сокращает timeout | ✅ |
@@ -732,21 +732,21 @@ transition-move риск B30. B31 закрыт отдельными fs regressio
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
 | CH1 | `push_pull_single` | push → pull возвращает то же значение | ✅ |
-| CH2 | `push_full` | push на полный канал → false | ⬜ |
-| CH3 | `pending_push` | pending_push ждёт освобождения | ⬜ |
-| CH4 | `pending_push_rvalue` | pending_push(T&&) | ⬜ |
+| CH2 | `push_full` | push на полный канал → false | ✅ |
+| CH3 | `pending_push` | pending_push ждёт освобождения | ✅ |
+| CH4 | `pending_push_rvalue` | pending_push владеет временным аргументом | ✅ |
 | CH5 | `operator_left_shift` | ch << val → push | ✅ |
 | CH6 | `channel_empty` | empty() на пустом/непустом | ✅ |
-| CH7 | `pull_suspends` | pull на пустом канале → корутина суспендится | ⬜ |
+| CH7 | `pull_suspends` | pull на пустом канале → корутина суспендится | ✅ |
 | CH8 | `mpsc_channel` | Несколько producer-ов, один consumer | ✅ |
 | CH9 | `channel_mpmc` | 4 producer-а и 4 consumer-а: exact-once delivery и отсутствие stale waiters | ✅ |
-| CH10 | `channel_st` | channel_st (single-thread) вариант | ⬜ |
-| CH11 | `channel_bounded` | bounded шина: push блокируется при заполнении | ⬜ |
+| CH10 | `channel_st` | local<T,N> на одном потоке | ✅ |
+| CH11 | `channel_bounded` | полный канал отклоняет push, pending_push ожидает | ✅ |
 | CH12 | `channel_dyn` | dyn шина: динамическое расширение | ⬜ |
-| CH13 | `channel_router_cancel` | cancel во время ожидания pull | ⬜ |
-| CH14 | `channel_notify` | notify пробуждает ожидающих | ⬜ |
-| CH15 | `channel_router_redirect` | redirect сохраняет waiter | ⬜ |
-| CH16 | `channel_sp_sc` | SPSC режим | ⬜ |
+| CH13 | `channel_router_cancel` | cancel во время ожидания pull | ✅ |
+| CH14 | `channel_notify` | notify пробуждает ожидающих | ✅ |
+| CH15 | `channel_router_redirect` | redirect сохраняет waiter | ✅ |
+| CH16 | `channel_sp_sc` | SPSC режим | ✅ |
 | CH17 | `do_dynamic_channel_on_runner_test` | sender-first bidirectional delivery, FIFO progress и пустая waiter queue | ✅ |
 
 #### `nukes_concurrency_fixture`
@@ -1056,55 +1056,55 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 
 | Fixture source | Fixture | GTests |
 |----------------|---------|-------:|
-| `tests/arena_fixture.cpp` | `arena_fixture` | 21 |
+| `tests/arena_fixture.cpp` | `arena_fixture` | 22 |
 | `tests/backup_fixture.cpp` | `backup_fixture` | 20 |
-| `tests/base_fixture.cpp` | `base_fixture` | 18 |
-| `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 5 |
+| `tests/base_fixture.cpp` | `base_fixture` | 19 |
+| `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 27 |
 | `tests/channel_fixture.cpp` | `channel_fixture` | 1 |
 | `tests/clock_initialization_fixture.cpp` | `clock_initialization_fixture` | 2 |
 | `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 3 |
 | `tests/console_fixture.cpp` | `console_fixture` | 4 |
 | `tests/context_fixture.cpp` | `context_fixture` | 17 |
 | `tests/control_block_fixture.cpp` | `control_block_fixture` | 14 |
-| `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 14 |
+| `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 15 |
 | `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 5 |
 | `tests/cutex_fixture.cpp` | `cutex_fixture` | 5 |
 | `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 17 |
-| `tests/fs_fixture.cpp` | `fs_fixture` | 8 |
+| `tests/fs_fixture.cpp` | `fs_fixture` | 13 |
 | `tests/future_traits_fixture.cpp` | `future_traits_fixture` | 8 |
 | `tests/get_runner_fixture.cpp` | `get_runner_fixture` | 1 |
 | `tests/id_alloc_fixture.cpp` | `id_alloc_fixture` | 3 |
-| `tests/io_any_fixture.cpp` | `io_any_fixture` | 6 |
-| `tests/io_buffer_fixture.cpp` | `io_buffer_fixture` | 32 |
-| `tests/io_entity_fixture.cpp` | `io_entity_fixture` | 46 |
+| `tests/io_any_fixture.cpp` | `io_any_fixture` | 4 |
+| `tests/io_buffer_fixture.cpp` | `io_buffer_fixture` | 40 |
+| `tests/io_entity_fixture.cpp` | `io_entity_fixture` | 51 |
 | `tests/frame_alignment_fixture.cpp` | `frame_alignment_fixture` | 7 |
-| `tests/io_submission_fixture.cpp` | `io_submission_fixture` | 6 |
-| `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 3 |
+| `tests/io_submission_fixture.cpp` | `io_submission_fixture` | 18 |
+| `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 9 |
 | `tests/io_hanged_fixture.cpp` | `io_hanged_fixture` | 5 |
 | `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 12 |
-| `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 12 |
+| `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 13 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 20 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 9 |
-| `tests/runner_fixture.cpp` | `runner_fixture` | 10 |
-| `tests/service_fixture.cpp` | `service_fixture` | 3 |
+| `tests/runner_fixture.cpp` | `runner_fixture` | 11 |
+| `tests/service_fixture.cpp` | `service_fixture` | 8 |
 | `tests/signal_fixture.cpp` | `signal_fixture` | 4 |
-| `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 2 |
+| `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 12 |
 | `tests/spawn_extra_fixture.cpp` | `spawn_extra_fixture` | 9 |
 | `tests/spawn_fixture.cpp` | `spawn_fixture` | 10 |
-| `tests/timer_fixture.cpp` | `timer_fixture` | 16 |
+| `tests/timer_fixture.cpp` | `timer_fixture` | 20 |
 | `tests/yield_fixture.cpp` | `yield_fixture` | 10 |
-| `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 5 |
-| `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 5 |
+| `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
+| `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 37 файлов** | | **377** |
+| **Итого: 40 файлов** | | **487** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **384 ACE** tests:
-377 GTests, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **495 ACE** tests:
+487 GTests, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 365 tests. `ace_entry=true` добавляет fallback test.
+capability и содержит 494 tests. `ace_entry=true` добавляет fallback test.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -1215,14 +1215,14 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 
 ### Индексация split tests
 
-Тесты и fixture-specific helpers расположены в 37 файлах
+Тесты и fixture-specific helpers расположены в 40 файлах
 `tests/*_fixture.cpp`; точные counts приведены в карте выше. Source discovery:
 
 ```bash
 python3 discover_tests.py discover tests/*_fixture.cpp
 ```
 
-Команда возвращает 360 уникальных active GTest name. Meson выполняет эту же
+Команда возвращает 487 уникальных имён GTest. Meson выполняет эту же
 команду при setup, регистрирует каждый name отдельным `--gtest_filter`, а
 `ace_tests.discovery_consistency` через `verify` подтверждает совпадение списка
 source declarations с `ace_tests --gtest_list_tests`.
@@ -1702,3 +1702,30 @@ GCC/Clang **ASan+UBSan 408/408 каждый**, alignment включён. Targete
 `kernel_ring_fixture.h` даёт детерминированные SQ/CQ индексы и CQE для
 проверки controller и query routing. Интеграционные проверки дополнительно
 используют настоящие блокирующие операции и требуют доступного io_uring.
+
+## Регрессии brainstorm
+
+- channel_extra и channel проверяют временный move-only payload, отмену до и
+  после уведомления, повторный pull, перестановку публикаций, конкурирующий
+  pop/push и reload при пустом списке runnable tasks.
+- nukes_concurrency и nukes_alignment проверяют поколения слотов, FIFO,
+  exact-once, capacity 1, runtime capacity, alignment и деструкторы.
+- service проверяет identity, конкурентный запуск, ошибки, повторный touch и
+  привязку к потоку. cross_mechanic учитывает последнее непрочитанное значение
+  завершённого automaton отдельно для каждого источника.
+- kernel_ring_fixture.h позволяет управлять очередями SQ/CQ. io_submission,
+  kernel_storage и socket_echo проверяют отмену, владение FD, фактическое число
+  байтов и F_NOTIF. Реальные проверки требуют io_uring и loopback.
+- fs, timer, compose_extra, cutex_extra, console, io_any, io_hanged, context,
+  promise_traits и runner проверяют результаты операций, время и lifetime.
+  arena и io_buffer покрывают период учёта, бинарные данные и независимость clone.
+
+Финальная проверка brainstorm с GCC 16.2.1, Linux, доступными io_uring и loopback.
+В двух отдельных каталогах выполнены meson setup с -Dtests=true и
+-Dtest_sanitizers=address,undefined или -Dtest_sanitizers=thread, затем
+`meson compile -C <build> -j8` и
+`meson test -C <build> --suite ace --no-rebuild --print-errorlogs --num-processes 6`.
+ASan+UBSan с проверкой LSan прошёл 495/495, TSan прошёл 494/494.
+В одном процессе `ace_tests --gtest_shuffle --gtest_random_seed=527 --gtest_repeat=10`
+прошёл 4870/4870 под ASan+UBSan. Под TSan
+`ace_tests --gtest_shuffle --gtest_repeat=3` прошёл 1461/1461. Пропусков нет.

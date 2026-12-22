@@ -106,7 +106,17 @@ TEST_F(context_fixture, task_wrap_works) {
         std::same_as<decltype(ace::task_wrap(std::declval<ace::async<int>>())), ace::task>,
         "task_wrap must return ace::task"
     );
-    SUCCEED();
+    bool ran = false;
+    auto typed = [](bool& ran) -> ace::async<int> {
+        ran = true;
+        co_return 42;
+    };
+    auto wrapped = ace::task_wrap(typed(ran));
+    EXPECT_FALSE(ran);
+    ace::schedule(std::move(wrapped));
+    ace::run();
+    EXPECT_TRUE(ran);
+    EXPECT_TRUE(ace::empty());
 }
 
 // Verifies that automaton rules are recognized without requiring destructor cancellation.
@@ -115,7 +125,6 @@ TEST_F(context_fixture, automaton_no_cancel_in_dtor) {
         ace::core::is_rule<ace::core::automaton_rule>,
         "automaton must satisfy is_rule"
     );
-    SUCCEED();
 }
 
 // Verifies that an empty task reports no live coroutine through is_exist().
@@ -164,7 +173,7 @@ TEST_F(context_fixture, async_move_assignment_releases_destination) {
                         // Observer ownership deliberately delays frame destruction until its final release.
                         EXPECT_EQ(old_destroyed, destination_state != 0 && !observed ? 1 : 0);
                         EXPECT_EQ(new_destroyed, 0);
-                        if (source_state == 3 && observed) EXPECT_TRUE(new_observer.finished());
+                        if (source_state == 3 and observed) { EXPECT_TRUE(new_observer.finished()); }
                     }
                     EXPECT_EQ(old_destroyed, destination_state != 0 ? 1 : 0);
                     EXPECT_EQ(new_destroyed, 0);
@@ -194,7 +203,7 @@ TEST_F(context_fixture, async_self_move_assignment_preserves_ownership) {
             EXPECT_EQ(operation.track().has_value(), state != 0);
             // Self-move must not run cancellation or drop the only owner reference.
             EXPECT_EQ(destroyed, 0);
-            if (state == 3) EXPECT_TRUE(observer.finished());
+            if (state == 3) { EXPECT_TRUE(observer.finished()); }
         }
         EXPECT_EQ(destroyed, state != 0 ? 1 : 0);
     }

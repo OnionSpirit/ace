@@ -12,17 +12,17 @@
  *
  * | Policy | Data queue | Waiters queue |
  * |---|---|---|
- * | @c e_dynamic (default) | Dynamic (heap-allocating) | Dynamic |
- * | @c e_static | Bounded, fixed at compile time | Dynamic |
+ * | @c e_dynamic (default) | Dynamic (heap-allocating) | Awaitable frame |
+ * | @c e_static | Bounded, fixed at compile time | Awaitable frame |
  *
  * ### Variants
  *
  * | Alias | Description |
  * |---|---|
- * | @c channel<T> | Fully dynamic data and waiters |
- * | @c channel_static<T, N, _> | Static data buffer (N slots) |
- * | @c channel_dyn<T> | Alias for @c channel<T> |
- * | @c channel_st<T> | Uses @c std::queue + @c reg_queue |
+ * | @c bus<T,N> | Multiple producers and consumers |
+ * | @c funnel<T,N> | Multiple producers, one consumer |
+ * | @c bridge<T,N> | One producer and one consumer |
+ * | @c local<T> | Single-threaded queue |
  *
  * @see ace::futures::cutex
  */
@@ -71,9 +71,11 @@ namespace ace::futures {
  * @details Supports async @c pull() (returns awaitable) and non-suspending
  * @c push().  Blocking producers should use @c pending_push() which
  * suspends until a slot is available. Dynamic MPMC consumers and per-channel
- * waiter publication use short queue-local critical sections; unrelated
+ * waiter publication use short channel-local critical sections; unrelated
  * channel instances never contend on a global lock.
  *
+ * @warning The channel must outlive all pending operations, including cancellation.
+ * @tparam access_mode_v        Producer and consumer topology.
  * @tparam data_t               Storable data type.
  * @tparam data_buffer_size_v   Bounded data buffer size (for static policy).
  * @tparam data_allocation_v    Allocation policy: @c e_dynamic, @c e_static, or @c e_on_init.
@@ -114,7 +116,7 @@ class channel {
             if constexpr (access_mode_v == access_mode::e_spsc)
                 return nukes::bounded::spsc_queue<storage_entity_t, buff_len_v>{};
             if constexpr (access_mode_v == access_mode::e_regular)
-                return nukes::dynamic::reg_queue<storage_entity_t>{};
+                return nukes::bounded::spsc_queue<storage_entity_t, buff_len_v>{};
         } else if constexpr (allocation_v == allocation_type::e_on_init) {
             if constexpr (access_mode_v == access_mode::e_mpmc)
                 return nukes::bounded::mpmc_queue<storage_entity_t>{};
@@ -122,8 +124,8 @@ class channel {
                 return nukes::bounded::mpsc_queue<storage_entity_t>{};
             if constexpr (access_mode_v == access_mode::e_spsc)
                 return nukes::bounded::spsc_queue<storage_entity_t>{};
-            // if constexpr (access_mode_v == access_mode::e_regular)
-            //     return nukes::dynamic::reg_queue<storage_entity_t>{};
+            if constexpr (access_mode_v == access_mode::e_regular)
+                return nukes::bounded::spsc_queue<storage_entity_t>{};
         }
     }
 
@@ -135,19 +137,30 @@ class channel {
         return define_storage<data_t, data_allocation_v, data_buffer_size_v>();
     }
 
-    /**
-     * @brief Storage type for the waiting tasks (always dynamic).
-     * @return Representative value whose type becomes @c waiters_storage_t.
-     */
-    static auto consteval define_waiters_storage() {
-        return define_storage<task, allocation_type::e_dynamic, data_buffer_size_v>();
+    using data_storage_t = std::decay_t<decltype(define_data_storage())>;
+
+    struct wait_state {
+        core::traits::router_slot<runner_router>* slot {};
+        wait_state* prev {};
+        wait_state* next {};
+        omni_node node {};
+        bool linked = false;
+        bool notified = false;
+        bool producer = false;
+    };
+    wait_state* _heads[2] {};
+    wait_state* _tails[2] {};
+
+    void unlink(wait_state& state) noexcept {
+        const auto side = state.producer ? 1 : 0;
+        if (state.prev) state.prev->next = state.next;
+        else _heads[side] = state.next;
+        if (state.next) state.next->prev = state.prev;
+        else _tails[side] = state.prev;
+        state.linked = false;
     }
 
-    typedef std::decay_t<decltype(define_data_storage())> data_storage_t;
-    typedef std::decay_t<decltype(define_waiters_storage())> waiters_storage_t;
-
-    typedef waiters_storage_t::node_t waiters_pool_node_t;
-
+    class push_impl;
     class pull_impl;
     friend pull_impl;
 
@@ -168,12 +181,36 @@ class channel {
     /**
      * @brief Wakes up one waiter, if any.
      */
-    void notify();
+    void notify(bool producer = false);
+
+    /// @brief Remove one registration under the gate, retaining the router until dequeue.
+    omni_node take_waiter(bool producer) noexcept {
+        auto* state = _heads[producer ? 1 : 0];
+        if (not state) return {};
+        state->notified = true;
+        unlink(*state);
+        return state->node;
+    }
+
+    /// @brief Wake at most one task on each newly accessible side of a bounded FIFO.
+    void notify_bounded(bool producer) {
+        lock_waiters();
+        auto primary = take_waiter(producer);
+        omni_node secondary {};
+        // A delayed earlier reservation can hide another published or freed
+        // slot. Check only when someone is actually waiting for that slot.
+        if (_heads[producer ? 0 : 1]) {
+            if (producer ? not _container.empty() : not _container.full())
+                secondary = take_waiter(not producer);
+        }
+        unlock_waiters();
+        if (primary) core::runner::wake_channel(primary);
+        if (secondary) core::runner::wake_channel(secondary);
+    }
 
 public:
 
     data_storage_t _container  {}; ///< Storage of transmitting data
-    waiters_storage_t _waiters {}; ///< Storage of waiting contexts
 
     /// @brief Default constructor.
     channel() = default;
@@ -199,22 +236,33 @@ public:
     bool push(data_t&& data);
 
     /**
-     * @brief The function pushes data to the channel with waiting for a vacant spot in the data queue
-     * @param data data to push
+     * @brief Owns the payload while waiting for capacity.
+     * @param data Value transferred into the coroutine frame before suspension.
+     * @return Eager operation that completes after delivery.
+     * @throws std::bad_alloc If the coroutine frame cannot be allocated.
+     * @warning The channel must outlive the operation and its cancellation.
      */
-    promise<> pending_push(data_t data);
+    promise<> pending_push(data_t data) requires (data_allocation_v != allocation_type::e_dynamic);
 
     /**
-     * @brief The function pushes data to the channel with waiting for a vacant spot in the data queue
-     * @param data data to push
+     * @brief Publish immediately on an unbounded channel.
+     * @param data Payload to move into the queue.
+     * @return An already completed operation.
+     * @throws std::bad_alloc Before delivery if frame or queue allocation fails.
      */
-    promise<> pending_push(data_t&& data);
+    promise<> pending_push(data_t data) requires (data_allocation_v == allocation_type::e_dynamic) {
+        // Allocate the completion before committing. A throw inside a coroutine
+        // would be handled by unhandled_exception rather than reaching the caller.
+        auto completed = []() -> promise<> { co_return; }();
+        if (not push(std::move(data))) throw std::bad_alloc();
+        return completed;
+    }
 
     /**
      * @details Checks if channel is empty
      * @return @b True if channel is empty, @b False otherwise
      */
-    [[nodiscard]] bool empty() { return _container.empty(); }
+    [[nodiscard]] bool empty() const { return _container.empty(); }
 
     /**
      * @details Represents async operation of gaining data from the channel.
@@ -345,6 +393,8 @@ ACE_FUTURE_CHANNEL_META
  */
 class ACE_FUTURE_CHANNEL_SPACE pull_impl : public core::traits::busy_future_traits<pull_impl> {
 
+    wait_state _state {};
+    bool _done = false;
     data_t _output_data{}; ///< Storage for the pulled value.
 
 public:
@@ -359,10 +409,9 @@ public:
      * @param owner Owning channel.
      */
     explicit pull_impl(channel* owner)
-        : _owner(owner), _waiters(&owner->_waiters), _container(&owner->_container) {};
+        : _owner(owner), _container(&owner->_container) {};
 
     channel* _owner; ///< Owning channel coordinating waiter registration.
-    waiters_storage_t* _waiters;  ///< Waiter queue of the owning channel.
     data_storage_t* _container;   ///< Data queue of the owning channel.
 
     /**
@@ -381,103 +430,94 @@ public:
      * @brief Returns the pulled value.
      * @return The value moved out of the pull storage.
      */
-    auto await_resume() { return std::forward<data_t>(_output_data); }
+    auto await_resume() {
+        // A named pull can be awaited again, possibly by a different coroutine.
+        _done = false;
+        _state.notified = false;
+        _state.slot = nullptr;
+        return std::move(_output_data);
+    }
 
-    /// @brief Default destructor.
-    ~pull_impl() override = default;
 };
 
 
 ACE_FUTURE_CHANNEL_META
 /**
- * @brief Router that keeps suspended pullers in the channel's waiter queue.
- *
- * @details On @c redirect() the waiting task is enqueued and publication is
- * rechecked to close the gap between @c await_suspend() and runner routing.
- * On @c cancel() all waiters are woken (the Nukes queues do not support
- * single-node ejection).
+ * @brief Addressable registration for a suspended producer or consumer.
+ * @details The channel gate protects list membership. A notification transfers
+ * the task node out of the list before reattaching it, so cancellation never
+ * touches another waiter's task. The owning channel must outlive all operations.
  */
 struct ACE_FUTURE_CHANNEL_SPACE channel_router : runner_router {
+    channel* _owner;
+    wait_state* _state;
 
-    /// @brief Default construction is forbidden — channel storage is required.
-    channel_router() = delete;
+    /** @brief Binds a registration stored in the awaiting coroutine frame. */
+    channel_router(channel* owner, wait_state* state) : _owner(owner), _state(state) {}
 
-    /**
-     * @brief Binds the router to the channel's waiter and data queues.
-     * @param owner Owning channel used for waiter/data coordination.
-     */
-    explicit channel_router(channel* owner)
-        : _owner(owner) {};
-
-    /**
-     * @brief Registers the suspended task in the waiter queue.
-     * @param node Task node of the suspended puller.
-     */
+    /** @brief Publishes the task and rechecks readiness under the gate. */
     bool redirect(omni_node node) override {
-        _self = node.template as<waiters_pool_node_t>();
-        _owner->lock_waiters();
-        _owner->_waiters.push_node(node);
-        waiters_pool_node_t* ready = nullptr;
-        if (not _owner->_container.empty())
-            ready = _owner->_waiters.pop_node();
-        _owner->unlock_waiters();
-
-        if (not ready)
+        auto* owner = _owner;
+        auto* state = _state;
+        owner->lock_waiters();
+        // A notification can race the gap between a failed attempt and
+        // registration. Recheck the next FIFO slot while holding the gate.
+        bool ready;
+        if constexpr (data_allocation_v == allocation_type::e_dynamic)
+            ready = not owner->_container.empty();
+        else
+            ready = state->producer ? not owner->_container.full() : not owner->_container.empty();
+        core::runner::park_channel(node);
+        state->notified = ready;
+        if (ready) {
+            // Keep the router installed through dequeue even if registration
+            // lost the race. Cancellation must still detach a borrowed pull.
+            owner->unlock_waiters();
+            core::runner::wake_channel(node);
             return true;
-        if (node.template as<waiters_pool_node_t>() == ready)
-            return false;
-        core::runner::reattach(ready);
+        }
+        state->node = node;
+        const auto side = state->producer ? 1 : 0;
+        state->prev = owner->_tails[side];
+        state->next = nullptr;
+        if (state->prev) state->prev->next = state;
+        else owner->_heads[side] = state;
+        owner->_tails[side] = state;
+        state->linked = true;
+        owner->unlock_waiters();
         return true;
     }
 
-    /**
-     * @brief Re-attaches all queued waiters to their runners.
-     * @details The nukes queues do not allow ejection of a single node, so on
-     * cancel all waiters are woken; the canceled task drops itself as detached.
-     */
+    /** @brief Removes only this registration and reattaches its task. */
     void cancel() override {
-        // NOTE: Reattaching all tasks because mpmc-queue doesn't allow ejection.
-        // NOTE: Target canceled task will be marked as detached and Runner will drop it
-        auto* const owner = _owner;
-        auto* const self = _self;
-        omni_node self_node {};
+        auto* owner = _owner;
+        auto* state = _state;
+        omni_node node {};
         owner->lock_waiters();
-        auto* node = owner->_waiters.pop_node();
-        owner->unlock_waiters();
-        while (node) {
-            if (node == self)
-                self_node = node;
-            else
-                core::runner::reattach(node);
-            owner->lock_waiters();
-            node = owner->_waiters.pop_node();
-            owner->unlock_waiters();
+        state->slot = nullptr;
+        const bool forward = std::exchange(state->notified, false);
+        const bool producer = state->producer;
+        if (state->linked) {
+            node = state->node;
+            owner->unlink(*state);
         }
-        // Reattaching the owner last may destroy this in-place router. Do not
-        // access members or locals that own resources after this call.
-        if (self_node)
-            core::runner::reattach(self_node);
+        owner->unlock_waiters();
+        if (node) core::runner::wake_channel(node);
+        if (forward) owner->notify(producer);
     }
-
-    ~channel_router() override = default;
-
-    channel* _owner; ///< Channel coupling the waiter and data queues.
-    waiters_pool_node_t* _self {}; ///< Node owning this in-place router after redirect.
 };
 
-
-/*
- * @brief Wakes up one waiter, if any.
- */
 ACE_FUTURE_CHANNEL_MEMBER(void)
-notify() {
+notify(bool producer) {
+    if constexpr (data_allocation_v != allocation_type::e_dynamic) {
+        notify_bounded(producer);
+        return;
+    }
     lock_waiters();
-    auto* const node = _waiters.pop_node();
+    auto node = take_waiter(producer);
     unlock_waiters();
-    if (node) [[likely]]
-        core::runner::reattach(node);
+    if (node) core::runner::wake_channel(node);
 }
-
 
 /*
  * @brief Pushes data to the channel (lvalue overload).
@@ -508,31 +548,42 @@ push(data_t&& data) {
     return false;
 }
 
-/*
- * @brief Pushes data, suspending until a vacant spot appears (lvalue overload).
- * @param data Data to push.
- */
+ACE_FUTURE_CHANNEL_META
+/** @brief Waits for capacity with a frame-owned payload and no scheduler polling. */
+class ACE_FUTURE_CHANNEL_SPACE push_impl : public core::traits::busy_future_traits<push_impl> {
+    channel* _owner;
+    data_t* _data;
+    bool _done = false;
+    wait_state _state {};
+public:
+    IMPORT_BUSY_FUTURE_ENV(push_impl)
+    /** @brief Binds the payload owned by pending_push. */
+    push_impl(channel* owner, data_t* data) : _owner(owner), _data(data) { _state.producer = true; }
+    bool await_ready() override {
+        if (_done) return true;
+        _done = _owner->push(std::move(*_data));
+        if (not _done) {
+            // Reattachment clears the previous router. A failed retry must
+            // register again instead of remaining on the runner's polling path.
+            if (_state.slot) {
+                if (not *_state.slot) *_state.slot = channel_router{_owner, &_state};
+            }
+        }
+        return _done;
+    }
+    bool await_suspend(auto ctx) {
+        _state.slot = &ctx.promise()._runner_router;
+        ctx.promise()._runner_router = channel_router{_owner, &_state};
+        return true;
+    }
+    void await_resume() noexcept {}
+
+};
+
 ACE_FUTURE_CHANNEL_MEMBER(ace::promise<>)
-pending_push(data_t data) {
-    while (not _container.push(std::forward<data_t>(data))) [[unlikely]]
-        co_await suspend();
-    notify();
-    co_return;
+pending_push(data_t data) requires (data_allocation_v != allocation_type::e_dynamic) {
+    co_await push_impl{this, &data};
 }
-
-
-/*
- * @brief Pushes data, suspending until a vacant spot appears (rvalue overload).
- * @param data Data to push.
- */
-ACE_FUTURE_CHANNEL_MEMBER(ace::promise<>)
-pending_push(data_t&& data) {
-    while (not _container.push(std::forward<data_t>(data))) [[unlikely]]
-        co_await suspend();
-    notify();
-    co_return;
-}
-
 
 ACE_FUTURE_CHANNEL_META
 ACE_FUTURE_CHANNEL_SPACE pull_impl
@@ -551,7 +602,18 @@ ACE_FUTURE_CHANNEL_MEMBER(bool)
  * @return @c true when data was popped, @c false when the caller must suspend.
  */
 pull_impl::await_ready() {
-    return _container->pop(_output_data);
+    if (_done) return true;
+    if (not _container->pop(_output_data)) {
+        if (_state.slot) {
+            if (not *_state.slot) *_state.slot = channel_router{_owner, &_state};
+        }
+        return false;
+    }
+    _done = true;
+    if constexpr (data_allocation_v != allocation_type::e_dynamic) {
+        _owner->notify(true);
+    }
+    return true;
 }
 
 ACE_FUTURE_CHANNEL_MEMBER(bool)
@@ -561,10 +623,8 @@ ACE_FUTURE_CHANNEL_MEMBER(bool)
  * @return @c true when suspended, @c false when data was popped.
  */
 pull_impl::await_suspend(auto ctx) {
-    if (not _container->pop(_output_data)) {
-        ctx.promise()._runner_router = channel_router{_owner};
-        return true;
-    }
+    _state.slot = &ctx.promise()._runner_router;
+    if (not await_ready()) return true;
     return false;
 }
 

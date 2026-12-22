@@ -189,6 +189,16 @@ namespace ace::core {
             return get_instance()._sig_pipe;
         }
 
+        /**
+         * @brief Select the current runner or the calling thread's pre-run target.
+         * @return Active runner, or runner zero for work scheduled before run().
+         * @warning Pre-run thread-local services require run() on the same thread.
+         */
+        static runner* local_service_runner() {
+            if (auto* active = runner::get().as<runner>()) return active;
+            return &get_instance()._runners.front();
+        }
+
         friend inline bool ace::reload() noexcept;
 
         friend inline void ace::schedule(task &&new_task, core::runner*);
@@ -362,6 +372,9 @@ namespace ace {
             if (self._run_active.load(std::memory_order_acquire) or not empty())
                 return false;
 
+            // Channel waiters are quiescent but retain their runner address.
+            for (const auto& runner : self._runners)
+                if (runner._parked_channels != 0) return false;
             std::vector<core::runner> new_runners(candidate);
             self.stop_workers();
             self._runners.swap(new_runners);

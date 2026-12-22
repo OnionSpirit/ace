@@ -49,10 +49,7 @@ TEST_F(channel_fixture, do_dynamic_channel_on_runner_test) {
     ASSERT_TRUE(receiver_done);
     ASSERT_EQ("Pong", sender_received);
     ASSERT_EQ("Ping", receiver_received);
-    // Nukes empty() is intentionally weak and may report a false non-empty
-    // snapshot; a failed pop directly proves that no stale waiter node remains.
-    auto* const stale_waiter = _channel._waiters.pop_node();
-    ASSERT_EQ(nullptr, stale_waiter);
+
 }
 
 } // namespace

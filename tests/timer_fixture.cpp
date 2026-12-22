@@ -475,3 +475,94 @@ TEST_F(timer_fixture, uncaught_registration_failure_cleans_up_task) {
     EXPECT_TRUE(destroyed);
     EXPECT_TRUE(ace::empty());
 }
+
+#include <ace/futures/spawn.h>
+#include <ace/futures/get_runner.h>
+
+namespace {
+ace::task timer_boundary_child(ace::bus<int>& ready, std::chrono::milliseconds delay,
+                              int& completions, int& destructions, bool& same_runner) {
+    auto* registered_runner = co_await ace::get_runner{};
+    struct lifetime {
+        int& count;
+        ace::core::runner* registered_runner;
+        bool& same_runner;
+        ~lifetime() {
+            // Observe the child frame's release thread, including cancellation.
+            ace::core::runner* released_runner = ace::core::runner::get();
+            same_runner = registered_runner != nullptr and registered_runner == released_runner;
+            ++count;
+        }
+    } guard{destructions, registered_runner, same_runner};
+    ready << 1;
+    co_await ace::timeout(delay);
+    ++completions;
+}
+
+ace::task cancel_at_boundary(ace::bus<int>& ready, bool after, int& completions,
+                             int& destructions, bool& joined, bool& same_runner) {
+    auto child = co_await ace::spawn(timer_boundary_child(
+        ready, after ? 1ms : 30s, completions, destructions, same_runner));
+    // On one runner the child reaches its timer suspension before this pull returns.
+    static_cast<void>(co_await ready.pull());
+    if (after) {
+        while (not child.done()) co_await ace::suspend{};
+    }
+    child.cancel();
+    joined = co_await child.join();
+}
+
+// Verifies a negative duration wins against a positive timer without wrapping to a distant deadline.
+TEST_F(timer_fixture, timeout_negative) {
+    auto run_race = [](int& winner) -> ace::task {
+        winner = co_await (ace::timeout(-1ms) or ace::timeout(1s));
+    };
+    int winner = -1;
+    ace::schedule(run_race(winner));
+    ace::run();
+    EXPECT_EQ(0, winner);
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies a registered timer is canceled, cleaned up and joined on the original runner.
+TEST_F(timer_fixture, timeout_cancel_before_clock) {
+    ace::bus<int> ready;
+    int completions = 0, destructions = 0;
+    bool joined = true, same_runner = false;
+    ace::schedule(cancel_at_boundary(ready, false, completions, destructions, joined, same_runner));
+    ace::run();
+    EXPECT_FALSE(joined);
+    EXPECT_TRUE(same_runner);
+    EXPECT_EQ(0, completions);
+    EXPECT_EQ(1, destructions);
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies cancellation releases a registered child's timer frame on its registration runner.
+TEST_F(timer_fixture, timeout_cancel_releases_child_on_registration_runner) {
+    ace::bus<int> ready;
+    int completions = 0, destructions = 0;
+    bool joined = true, same_runner = false;
+    ace::schedule(cancel_at_boundary(ready, false, completions, destructions, joined, same_runner));
+    ace::run();
+    EXPECT_FALSE(joined);
+    EXPECT_TRUE(same_runner);
+    EXPECT_EQ(0, completions);
+    EXPECT_EQ(1, destructions);
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies cancellation after expiry cannot undo completion or release the frame twice.
+TEST_F(timer_fixture, timeout_cancel_after_clock) {
+    ace::bus<int> ready;
+    int completions = 0, destructions = 0;
+    bool joined = false, same_runner = false;
+    ace::schedule(cancel_at_boundary(ready, true, completions, destructions, joined, same_runner));
+    ace::run();
+    EXPECT_TRUE(joined);
+    EXPECT_TRUE(same_runner);
+    EXPECT_EQ(1, completions);
+    EXPECT_EQ(1, destructions);
+    EXPECT_TRUE(ace::empty());
+}
+}

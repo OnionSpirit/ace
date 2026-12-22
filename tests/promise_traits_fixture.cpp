@@ -38,7 +38,6 @@ TEST_F(promise_traits_fixture, permanent_tag_action) {
             std::suspend_never
         >
     );
-    SUCCEED();
 }
 
 // Verifies that the lazy async rule suspends before running its body.
@@ -49,7 +48,6 @@ TEST_F(promise_traits_fixture, differed_tag_action) {
             std::suspend_always
         >
     );
-    SUCCEED();
 }
 
 // Verifies that automata are lazy and suspend before their first execution.
@@ -61,7 +59,6 @@ TEST_F(promise_traits_fixture, automaton_tag_action) {
             std::suspend_always
         >
     );
-    SUCCEED();
 }
 
 // Verifies that a default void task is an empty coroutine object.
@@ -70,13 +67,16 @@ TEST_F(promise_traits_fixture, return_traits_void) {
     EXPECT_FALSE(task.is_exist());
 }
 
-// Verifies that a typed co_return completes through task_wrap and the dispatcher.
+// Verifies that a typed co_return delivers its exact value through the dispatcher.
 TEST_F(promise_traits_fixture, return_traits_typed) {
-    // Running the wrapper exercises the compiler-generated return_value path.
-    ace::schedule(ace::task_wrap(simple_valued_coroutine()));
+    int observed = 0;
+    auto consume = [](ace::promise<int> value, int& observed) -> ace::task {
+        observed = co_await value;
+    };
+    ace::schedule(consume(simple_valued_coroutine(), observed));
     ace::run();
+    EXPECT_EQ(42, observed);
     EXPECT_TRUE(ace::empty());
-    SUCCEED();
 }
 
 // Verifies that timeout uses router-based future dispatch, not busy polling.
@@ -88,7 +88,6 @@ TEST_F(promise_traits_fixture, await_transform_future) {
         >,
         "timeout is not a busy future"
     );
-    SUCCEED();
 }
 
 // Verifies that coroutine allocation stores the exact immutable frame size in the prefix block.
@@ -209,13 +208,24 @@ TEST_F(promise_traits_fixture, observed_lambda_coroutine_cancels_safely) {
     EXPECT_EQ(frame_size, block->_frame_size);
 }
 
-// Verifies that the shared trace allocator returns increasing fresh IDs.
+// Verifies fresh ID ordering, recycling, and uniqueness across live trace IDs.
+TEST_F(promise_traits_fixture, fresh_and_recycled_trace_ids) {
+    tool::id_allocator allocator;
+    const auto first = allocator.id_alloc();
+    const auto second = allocator.id_alloc();
+    EXPECT_LT(first, second);
+    allocator.id_free(second);
+    EXPECT_EQ(second, allocator.id_alloc());
+}
+
+// Verifies the process-wide allocator never duplicates a live ID across suite repetitions.
 TEST_F(promise_traits_fixture, setup_trace) {
     auto& allocator = tool::async_id_allocator::get_instance();
     const auto first = allocator.id_alloc();
     const auto second = allocator.id_alloc();
 
-    EXPECT_LT(first, second);
+    // Previous tests (and earlier suite repetitions) can return IDs in any order.
+    EXPECT_NE(first, second);
     allocator.id_free(first);
     allocator.id_free(second);
 }

@@ -22,26 +22,32 @@ struct fs_fixture : base_fixture {
     static constexpr const char* rewrite_path = "test_open_rewrite_truncates.txt";
     static constexpr const char* self_move_path = "test_file_self_move.txt";
 
-    static ace::task fs_testing() {
-        auto f = ace::fs::file("flexing.txt");
-        if (auto f_entity = co_await f.open(O_CREAT | O_WRONLY | O_TRUNC))
-            f_entity.writeln("testing flex {}", 1);
+    static ace::task fs_testing(std::string path, bool& completed) {
+        auto file = co_await ace::fs::file(path).open(O_CREAT | O_WRONLY | O_TRUNC);
+        EXPECT_TRUE(static_cast<bool>(file));
+        if (not file) co_return;
+        file.writeln("testing flex {}", 1);
+        completed = true;
     }
 
-    static ace::task file_write_and_read_task() {
-        auto f1 = ace::fs::file("test_write_read.txt");
-        if (auto f_entity = co_await f1.open(O_CREAT | O_WRONLY | O_TRUNC))
-            f_entity.writeln("hello fs");
-
-        auto f2 = ace::fs::file("test_write_read.txt");
-        if (auto f_entity = co_await f2.open(O_RDONLY)) {
-            auto result = co_await f_entity.read_buf();
-            if (result) {
-                auto content = result.value().as<std::string>();
-                ace::println("read: '{}'", content);
-            }
+    static ace::task file_write_and_read_task(std::string path, bool& completed) {
+        {
+            auto file = co_await ace::fs::file(path).open(O_CREAT | O_WRONLY | O_TRUNC);
+            EXPECT_TRUE(static_cast<bool>(file));
+            if (not file) co_return;
+            file.writeln("hello fs");
         }
-        co_return;
+        // Drain queued writes before reopening the file for the exact readback.
+        while (ace::services::kernel_controller::inspect().ping())
+            co_await ace::suspend();
+        auto file = co_await ace::fs::file(path).open(O_RDONLY);
+        EXPECT_TRUE(static_cast<bool>(file));
+        if (not file) co_return;
+        auto result = co_await file.read_buf();
+        EXPECT_TRUE(static_cast<bool>(result));
+        if (not result) co_return;
+        EXPECT_EQ("hello fs\n", result.value().as<std::string>());
+        completed = true;
     }
 
     static ace::task file_open_fail_task(ace::bus<bool>& result) {
@@ -217,17 +223,45 @@ TEST_F(fs_fixture, open_query_resumes_late_eager_waiter) {
     EXPECT_TRUE(completed);
 }
 
-// Verifies that a scheduled filesystem task opens and writes a new file.
+struct temporary_fs_path {
+    std::string path = (std::filesystem::temp_directory_path() / "ace-fs-XXXXXX").string();
+    temporary_fs_path() {
+        const int fd = ::mkstemp(path.data());
+        EXPECT_GE(fd, 0);
+        if (fd >= 0) { EXPECT_EQ(0, ::close(fd)); }
+    }
+    ~temporary_fs_path() { (void)::unlink(path.c_str()); }
+};
+
+// Verifies an asynchronous write creates the exact expected file contents.
 TEST_F(fs_fixture, do_fs_tests) {
-    ace::schedule(fs_testing());
+    const int error = -ace::services::kernel_controller::initialization_error();
+    if (error == EPERM or error == EACCES or error == ENOSYS or error == EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable: " << std::strerror(error);
+    ASSERT_EQ(0, error);
+    temporary_fs_path temporary;
+    bool completed = false;
+    ace::schedule(fs_testing(temporary.path, completed));
     ace::run();
+    ASSERT_TRUE(completed);
     ASSERT_TRUE(ace::empty());
+    std::ifstream input(temporary.path, std::ios::binary);
+    ASSERT_TRUE(input.is_open());
+    const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+    EXPECT_EQ("testing flex 1\n", bytes);
 }
 
-// Verifies the existing asynchronous file write-and-read workflow completes.
+// Verifies asynchronous write and read return every expected byte.
 TEST_F(fs_fixture, file_write_and_read) {
-    ace::schedule(file_write_and_read_task());
+    const int error = -ace::services::kernel_controller::initialization_error();
+    if (error == EPERM or error == EACCES or error == ENOSYS or error == EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable: " << std::strerror(error);
+    ASSERT_EQ(0, error);
+    temporary_fs_path temporary;
+    bool completed = false;
+    ace::schedule(file_write_and_read_task(temporary.path, completed));
     ace::run();
+    EXPECT_TRUE(completed);
     EXPECT_TRUE(ace::empty());
 }
 

@@ -144,3 +144,41 @@ TEST_F(nukes_alignment_fixture, regular_freelist_preserves_overaligned_nodes) {
 }
 
 } // namespace
+
+namespace {
+struct freelist_move_payload {
+    static inline int live = 0;
+    freelist_move_payload() { ++live; }
+    ~freelist_move_payload() { --live; }
+};
+
+// Verifies freelist moves transfer ownership, destroy the destination and permit source reuse.
+TEST_F(nukes_alignment_fixture, mpmc_freelist_move_ownership) {
+    using pool_t = nukes::dynamic::mpmc_freelist<freelist_move_payload>;
+    ASSERT_EQ(freelist_move_payload::live, 0);
+    {
+        pool_t source;
+        pool_t destination;
+        freelist_move_payload* payload = nullptr;
+        std::array<freelist_move_payload*, 4> owned {};
+        for (auto& item : owned) ASSERT_TRUE(source.capture(item));
+        for (auto& item : owned) ASSERT_TRUE(source.release(item));
+        ASSERT_TRUE(destination.capture(payload));
+        ASSERT_TRUE(destination.release(payload));
+        pool_t moved(std::move(source));
+        EXPECT_TRUE(source.empty());
+        destination = std::move(moved);
+        EXPECT_TRUE(moved.empty());
+        // Destination's former node must be released during assignment.
+        EXPECT_EQ(freelist_move_payload::live, 4);
+        auto* self = &destination;
+        destination = std::move(*self);
+        EXPECT_FALSE(destination.empty());
+        ASSERT_TRUE(source.capture(payload));
+        ASSERT_TRUE(source.release(payload));
+        moved = std::move(destination);
+        EXPECT_TRUE(destination.empty());
+    }
+    EXPECT_EQ(freelist_move_payload::live, 0);
+}
+}

@@ -88,7 +88,7 @@ namespace ace::core {
         : tools::testing_mixin<arena_testing> {
         std::size_t pool_held_bytes = 0; ///< System bytes retained by the PMR pool.
         std::size_t drain_count = 0; ///< Completed incoming release drains.
-        static inline std::atomic<std::size_t> live_system_chunks { 0 }; ///< Process-wide retained system chunks.
+        static inline std::atomic<std::size_t> live_system_chunks { 0 }; ///< Process-wide upstream blocks including PMR bookkeeping and live transient chunks.
 
         /// @brief Adds system bytes acquired by the owner-thread PMR resource.
         void note_pool_allocate(std::size_t bytes) noexcept { pool_held_bytes += bytes; }
@@ -104,11 +104,11 @@ namespace ace::core {
         /** @brief Owner-thread snapshot; foreign-release counters are atomic. */
         struct stats_view {
             std::size_t in_use_bytes; ///< Bytes lent to users.
-            std::size_t pool_held_bytes; ///< System bytes retained by the pool.
+            std::size_t pool_held_bytes; ///< Upstream pool bytes including PMR bookkeeping, excluding transient allocations.
             std::size_t malloc_count; ///< Outstanding transient chunks.
-            std::size_t op_counter; ///< Production drain-cadence counter snapshot.
+            std::size_t op_counter; ///< Calls to the drain decision, including unlimited and empty cases.
             std::size_t drain_count; ///< Completed release-channel drains.
-            std::size_t live_system_chunks; ///< Process-wide retained system chunks.
+            std::size_t live_system_chunks; ///< Process-wide upstream blocks including PMR bookkeeping and live transient chunks.
         };
 
         /**
@@ -359,13 +359,14 @@ namespace ace::core {
          */
         void maybe_drain(const bool is_alloc) {
             const auto max = cfg::g_config._max_allocation_size;
+            ++_op_counter;
             bool drain = false;
             if (max == 0 or _occupied == 0)
                 drain = is_alloc;
             else {
                 auto N = max / _occupied;
                 if (N == 0) N = 1;
-                drain = (++_op_counter % N) == 0;
+                drain = (_op_counter % N) == 0;
             }
             if (drain) drain_channel();
         }
@@ -480,12 +481,16 @@ namespace ace::core {
     /** @brief Debug-only process-wide tracking of live Nukes node storage. */
     struct nukes_node_arena_testing
         : tools::testing_mixin<nukes_node_arena_testing> {
+        /// @brief Reject the next node allocation on this thread for deterministic failure tests.
+        static void fail_next_node_for_testing() noexcept { _reject_next = true; }
+
         /// @brief Bytes currently checked out to live Nukes nodes.
         [[nodiscard]] static std::size_t outstanding_bytes() noexcept {
             return _outstanding_bytes.load(std::memory_order_relaxed);
         }
 
     protected:
+        static inline thread_local bool _reject_next = false;
         static inline std::atomic<std::size_t> _outstanding_bytes { 0 }; ///< Bytes in live nodes across threads.
 
     };
@@ -502,6 +507,11 @@ namespace ace::core {
         [[nodiscard]] static void* allocate(
             const std::size_t bytes, const std::size_t alignment)
         {
+            []<typename toolkit_t = nukes_node_arena_testing::debug_tools> {
+                if constexpr (is_debug) {
+                    if (std::exchange(toolkit_t::_reject_next, false)) throw std::bad_alloc();
+                }
+            }();
             auto* const storage = std::pmr::new_delete_resource()->allocate(bytes, alignment);
             [bytes]<typename toolkit_t = nukes_node_arena_testing::debug_tools> {
                 if constexpr (is_debug)

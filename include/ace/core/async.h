@@ -256,8 +256,10 @@ namespace ace::core {
          * @return @c true if the runner may resume this async.
          */
         bool is_resumable() {
-            return (not _coroutine.promise()._busy_future or _coroutine.promise()._busy_future->await_ready())
-                and not _coroutine.promise()._runner_router;
+            // An eager operation may still hold its initial router when first
+            // awaited. Route it before retrying the operation, never after commit.
+            if (_coroutine.promise()._runner_router) return false;
+            return not _coroutine.promise()._busy_future or _coroutine.promise()._busy_future->await_ready();
         }
 
         /**
@@ -348,6 +350,19 @@ namespace ace::core {
                 if (handle and handle.promise()._runner_router) [[likely]] {
                     handle.promise()._runner_router->cancel();
                     handle.promise()._runner_router.release();
+                }
+                if constexpr (not std::is_void_v<returnT> and is_spawnable_rule<promise_rule_t>) {
+                    if (auto carrier = handle.promise()._carrier) {
+                        // Only channel nodes retain their router until owner dequeue.
+                        // Other routers may retire concurrently on a foreign runner.
+                        if (carrier.promise()._channel_parked) {
+                            auto& slot = carrier.promise()._runner_router;
+                            if (slot) {
+                                slot->cancel();
+                                slot.release();
+                            }
+                        }
+                    }
                 }
                 handle.promise().status(e_canceled);
                 handle.promise().fire_backups();
@@ -476,6 +491,7 @@ namespace ace::core {
             /// @brief Snapshot of @c _insured taken at the previous co_await start.
             ///        Used to defer the insure removal past synchronously completed (ready) operations.
             bool _insured_prev { false };
+            bool _channel_parked { false }; ///< The runner owns a parked channel registration.
         };
 
         /**
@@ -483,7 +499,12 @@ namespace ace::core {
          * @details @c _waiters holds the asyncs waiting for this coroutine to
          * finish; @c release_waiters() drains it on destruction.
          */
-        struct lazy_locals : mandatory_locals { std::shared_ptr<runner_pool_t> _waiters; };
+        struct lazy_locals : mandatory_locals {
+            std::shared_ptr<runner_pool_t> _waiters;
+            // Valued tasks borrow the carrier only for the lifetime of its suspension.
+            [[no_unique_address]] std::conditional_t<std::is_void_v<returnT>,
+                std::monostate, typename async<std::void_t<returnT>>::coroutine_t> _carrier {};
+        };
 
         /**
          * @brief Mandatory promise type fields plus @c _waiters and the @c _yield_waiter node for automaton coroutines.
@@ -717,6 +738,9 @@ namespace ace::core {
                 propagate();
                 return _coroutine.done();
             }
+            // A reattached busy future may have lost the race for its slot.
+            // Forward a newly installed router even when no code resumed.
+            if (_coroutine.promise()._runner_router) propagate();
             return false;
         }
 

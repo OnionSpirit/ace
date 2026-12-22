@@ -11,8 +11,8 @@
  * 1. The first call to @c touch(runner_pool) spawns the service coroutine into
  *    the dispatcher on the given runner (or dispatcher will select runner).
  * 2. On 16th dispatcher iteration the service coroutine resumes and calls
- *    @c ping(). If @c ping() returns @c false, the service suspends and marks
- *    itself as detached.
+ *    @c ping(). If @c ping() returns @c false, the loop retires unless a concurrent
+ *    shared touch requested another poll.
  * 3. The next call to @c touch() re-spawns the service if it was detached.
  *
  * ### Spawn modes (@c service_spawn_mode)
@@ -126,71 +126,60 @@ namespace ace::core::traits {
                 "Derived type is not actually derived from 'service_traits<DerivedT>'");
         };
 
-        static thread_local bool                _unique_detached; ///< Detached flag for thread-local mode
-        alignas(ACE_BUS_SIZE) std::atomic_bool  _shared_detached { true }; ///< Detached flag for thread-shared mode
-
-        void(*detach_set)(bool) = nullptr; ///< Mode-dependent detached flag setter
-        bool(*detach_get)()     = nullptr; ///< Mode-dependent detached flag getter
-
         friend derived_t;
+        static constexpr bool shared = spawn_mode_v == service_spawn_mode::e_thread_shared;
+        enum class phase { detached, starting, queued, polling };
+        inline static thread_local phase _local_phase = phase::detached;
+        inline static std::atomic<phase> _phase {phase::detached};
+
+        service_traits() { crtp_asserter(); }
 
         /**
-         * @brief Sets the shared detached flag (thread-shared mode).
-         * @param b New detached value.
+         * @brief Publish one polling task or propagate the scheduling error.
+         * @param rnr Target runner, or nullptr for dispatcher selection.
          */
-        static void detach_set_shared(bool b) noexcept {
-            inspect()._shared_detached.store(b, std::memory_order_relaxed);
-        }
-
-        /**
-         * @brief Reads the shared detached flag (thread-shared mode).
-         * @return Current detached value.
-         */
-        static bool detach_get_shared() noexcept {
-            return inspect()._shared_detached.load(std::memory_order_relaxed);
-        }
-
-        /**
-         * @brief Sets the unique detached flag (thread-local mode).
-         * @param b New detached value.
-         */
-        static void detach_set_unique(const bool b) noexcept { _unique_detached = b; }
-
-        /**
-         * @brief Reads the unique detached flag (thread-local mode).
-         * @return Current detached value.
-         */
-        static bool detach_get_unique() noexcept { return _unique_detached; }
-
-        /**
-         * @brief Constructs the base, binding the detached flag accessors
-         *        according to the spawn mode.
-         */
-        service_traits() {
-            crtp_asserter();
-            if constexpr (spawn_mode_v == service_spawn_mode::e_thread_local) {
-                detach_set = detach_set_unique;
-                detach_get = detach_get_unique;
-            } else if constexpr (spawn_mode_v == service_spawn_mode::e_thread_shared) {
-                detach_set = detach_set_shared;
-                detach_get = detach_get_shared;
-            } else {
-                static_assert(false, "Unknown spawn mode for service");
-            }
-            // respawn();
-        };
-
-        /**
-         * @brief Schedules the service coroutine and clears the detached flag.
-         * @param rnr Runner to spawn the service on; @c nullptr lets the dispatcher choose.
-         */
-        void respawn(runner* rnr = nullptr) {
+        void respawn(runner* rnr) {
             if constexpr (is_debug) {
-                if (this->_respawn_hook)
-                    this->_respawn_hook();
+                if (this->_respawn_hook) this->_respawn_hook();
             }
-            schedule(service(dispatcher::get_sig_pipe()), rnr);
-            detach_set(false);
+            schedule(service(dispatcher::get_sig_pipe(), std::this_thread::get_id()), rnr);
+        }
+
+        /**
+         * @brief Coalesce concurrent starts and remember a touch during the last ping.
+         * @param rnr Runner used only by the caller that wins the start.
+         * @throws Propagates scheduling failure after allowing other callers to retry.
+         */
+        void touch_shared(runner* rnr) {
+            auto current = _phase.load(std::memory_order_acquire);
+            for (;;) {
+                if (current == phase::queued) {
+                    // Publish work even on coalesced touches. A load alone
+                    // cannot synchronize the request with the next poll.
+                    if (_phase.compare_exchange_weak(current, phase::queued,
+                                                     std::memory_order_acq_rel)) return;
+                    continue;
+                }
+                if (current == phase::starting) {
+                    _phase.wait(current, std::memory_order_acquire);
+                    current = _phase.load(std::memory_order_acquire);
+                } else if (current == phase::polling) {
+                    if (_phase.compare_exchange_weak(current, phase::queued,
+                                                     std::memory_order_acq_rel)) return;
+                } else if (_phase.compare_exchange_weak(current, phase::starting,
+                                                        std::memory_order_acq_rel)) {
+                    try {
+                        respawn(rnr);
+                    } catch (...) {
+                        _phase.store(phase::detached, std::memory_order_release);
+                        _phase.notify_all();
+                        throw;
+                    }
+                    _phase.store(phase::queued, std::memory_order_release);
+                    _phase.notify_all();
+                    return;
+                }
+            }
         }
 
         /**
@@ -199,29 +188,69 @@ namespace ace::core::traits {
          * the derived type), handles dispatcher signals from the signal pipe, and
          * suspends after each iteration until the next resume.
          * @param sig_pipe Dispatcher signal pipe to react to.
+         * @param owner Thread that registered the local service. Shared services can migrate.
          */
-        task service(sig_pipe_t& sig_pipe) {
+        static task service(sig_pipe_t& sig_pipe, std::thread::id owner) {
+            if constexpr (not shared) {
+                // A pre-run caller can exit before run(). Never dereference a
+                // service instance belonging to a different or expired thread.
+                if (owner != std::this_thread::get_id()) co_return;
+            }
+            auto& instance = inspect_impl();
             std::unique_ptr<signal_handler> sig { nullptr };
             co_await futures::polling(true);
-            while (not detach_get()) {
-                if constexpr (is_service_promise<derived_t>)
-                    detach_set(not co_await static_cast<derived_t*>(this)->ping());
-                else if constexpr (is_service_routine<derived_t>)
-                    detach_set(not static_cast<derived_t*>(this)->ping());
-                if (sig_pipe.pop(sig)) [[unlikely]] {
-                    const auto action_result = co_await sig->action();
-                    sig_pipe.push(std::move(sig));
-                    switch (action_result) {
-                        case e_break:
-                            co_await std::suspend_always{};
-                            break;
-                        case e_shutdown: co_return;
-                        case e_idle: break;
-                        default:;
+            if constexpr (shared) _phase.wait(phase::starting, std::memory_order_acquire);
+            try {
+                for (;;) {
+                    if constexpr (shared)
+                        _phase.exchange(phase::polling, std::memory_order_acq_rel);
+                    else
+                        _local_phase = phase::polling;
+                    bool keep;
+                    if constexpr (is_service_promise<derived_t>)
+                        keep = co_await instance.ping();
+                    else
+                        keep = instance.ping();
+                    if (sig_pipe.pop(sig)) [[unlikely]] {
+                        const auto action_result = co_await sig->action();
+                        sig_pipe.push(std::move(sig));
+                        switch (action_result) {
+                            case e_break:
+                                co_await std::suspend_always{};
+                                break;
+                            case e_shutdown:
+                                if constexpr (shared) _phase.store(phase::detached, std::memory_order_release);
+                                else _local_phase = phase::detached;
+                                co_return;
+                            case e_idle: break;
+                            default:;
+                        }
+                        sig.reset();
                     }
-                    sig.reset();
+                    if constexpr (shared) {
+                        // A touch racing this poll requests another iteration. Once
+                        // detached, this generation must never read the new state.
+                        auto expected = phase::polling;
+                        if (not keep) {
+                            if (_phase.compare_exchange_strong(expected, phase::detached,
+                                                                std::memory_order_acq_rel)) co_return;
+                        } else {
+                            _phase.exchange(phase::queued, std::memory_order_acq_rel);
+                        }
+                    } else {
+                        if (not keep and _local_phase == phase::polling) {
+                            _local_phase = phase::detached;
+                            co_return;
+                        }
+                        _local_phase = phase::queued;
+                    }
+                    co_await suspend();
                 }
-                co_await suspend();
+            } catch (...) {
+                // No successor can start until this failing generation releases its claim.
+                if constexpr (shared) _phase.store(phase::detached, std::memory_order_release);
+                else _local_phase = phase::detached;
+                throw;
             }
         }
 
@@ -247,17 +276,40 @@ namespace ace::core::traits {
          */
         static derived_t& touch_impl(omni_runner rnr = nullptr) {
             auto& instance = inspect_impl();
-            if (instance.detach_get()) instance.respawn(rnr.as<runner>());
+            if constexpr (shared) {
+                instance.touch_shared(rnr.as<runner>());
+            } else if (_local_phase == phase::detached) {
+                auto* target = rnr.as<runner>();
+                if (not target) target = dispatcher::local_service_runner();
+                instance.respawn(target);
+                _local_phase = phase::queued;
+            } else if (_local_phase == phase::polling) {
+                _local_phase = phase::queued;
+            }
             return instance;
         }
 
     public:
 
-        // NOTE: Gets service instance and respawns it if needed (thread-shared mode)
+        /**
+         * @brief Start or reuse the thread-shared polling service.
+         * @param rnr Target runner for a new task.
+         * @return The same instance as inspect().
+         * @throws Propagates startup errors. A later call can retry.
+         * @note Shared starts are serialized. Callers synchronize their own payload.
+         */
         static derived_t& touch(const omni_runner rnr = nullptr)
         requires (spawn_mode_v == service_spawn_mode::e_thread_shared) { return touch_impl(rnr); }
 
-        // NOTE: Gets service instance and respawns it if needed (thread-local mode)
+        /**
+         * @brief Start or reuse the thread-local polling service.
+         * @param rnr Target runner for a new task.
+         * @return The same instance as inspect().
+         * @throws Propagates startup errors. A later call can retry.
+         * @warning Pass the calling thread's runner. A null runner selects the
+         * current runner or, before run(), runner zero. The same thread must
+         * drive run() until this service detaches.
+         */
         static derived_t& touch(const omni_runner rnr)
         requires (spawn_mode_v == service_spawn_mode::e_thread_local) { return touch_impl(rnr); }
 
@@ -271,9 +323,6 @@ namespace ace::core::traits {
         }
 
     };
-
-    template <typename derived_t, service_spawn_mode spawn_mode_v>
-    inline thread_local bool service_traits<derived_t, spawn_mode_v>::_unique_detached {true};
 
     /**
      * @brief Concept: type is a service — compatible and derived from @c service_traits.

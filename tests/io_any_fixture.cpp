@@ -7,40 +7,81 @@
 
 struct io_any_fixture : ::testing::Test {};
 
-// Verifies that an empty io::any can be constructed and destroyed safely.
-TEST_F(io_any_fixture, any_default_construction) {
-    ace::io::any value;
-    SUCCEED();
+namespace {
+struct tracked_payload {
+    int* live;
+    int* destroyed;
+    tracked_payload(int& live, int& destroyed) : live(&live), destroyed(&destroyed) { ++live; }
+    tracked_payload(tracked_payload&& other) noexcept
+        : live(other.live), destroyed(other.destroyed) { ++*live; }
+    ~tracked_payload() { --*live; ++*destroyed; }
+};
 }
 
-// Verifies that io::any accepts a trivially destructible integer payload.
-TEST_F(io_any_fixture, any_construct_int) {
-    ace::io::any value(42);
-    SUCCEED();
-}
-
-// Verifies that io::any accepts a non-trivial string payload.
-TEST_F(io_any_fixture, any_construct_string) {
-    ace::io::any value(std::string("test data"));
-    SUCCEED();
-}
-
-// Verifies that release() destroys the payload and leaves the holder reusable for destruction.
+// Verifies release destroys the owned payload once and permits repeated release.
 TEST_F(io_any_fixture, any_release) {
-    ace::io::any value(42);
-    value.release();
-    SUCCEED();
+    int live = 0;
+    int destroyed = 0;
+    {
+        ace::io::any value(tracked_payload(live, destroyed));
+        ASSERT_EQ(1, live);
+        const int before = destroyed;
+        value.release();
+        EXPECT_EQ(0, live);
+        EXPECT_EQ(before + 1, destroyed);
+        value.release();
+        EXPECT_EQ(before + 1, destroyed);
+    }
+    EXPECT_EQ(0, live);
 }
 
-// Verifies that move construction transfers payload ownership without double destruction.
+// Verifies moves transfer ownership, destroy the old destination, and tolerate self-move.
 TEST_F(io_any_fixture, any_move) {
-    ace::io::any source(100);
-    ace::io::any destination(std::move(source));
-    SUCCEED();
+    int live = 0;
+    int destroyed = 0;
+    {
+        ace::io::any source(tracked_payload(live, destroyed));
+        ace::io::any destination(std::move(source));
+        source.release();
+        EXPECT_EQ(1, live);
+        ace::io::any replacement(tracked_payload(live, destroyed));
+        ASSERT_EQ(2, live);
+        const int before = destroyed;
+        replacement = std::move(destination);
+        EXPECT_EQ(1, live);
+        EXPECT_EQ(before + 1, destroyed);
+        auto* self = &replacement;
+        replacement = std::move(*self);
+        EXPECT_EQ(1, live);
+        destination.release();
+        EXPECT_EQ(1, live);
+    }
+    // Destruction of moved-from holders must leave the sole owner untouched.
+    EXPECT_EQ(0, live);
+    EXPECT_EQ(4, destroyed);
 }
 
-// Verifies that destroying io::any invokes the non-trivial payload deleter safely.
+// Verifies scope exit invokes the non-trivial deleter exactly once.
 TEST_F(io_any_fixture, any_destructor) {
-    { ace::io::any value(std::string("will be destroyed")); }
-    SUCCEED();
+    int live = 0;
+    int destroyed = 0;
+    {
+        ace::io::any value(tracked_payload(live, destroyed));
+        EXPECT_EQ(1, live);
+    }
+    EXPECT_EQ(0, live);
+    EXPECT_EQ(2, destroyed);
+}
+
+// Verifies empty holders support release and moves without acquiring a payload.
+TEST_F(io_any_fixture, any_default_construction) {
+    ace::io::any source;
+    source.release();
+    ace::io::any destination(std::move(source));
+    int live = 0;
+    int destroyed = 0;
+    ace::io::any value(tracked_payload(live, destroyed));
+    value = std::move(destination);
+    EXPECT_EQ(0, live);
+    EXPECT_EQ(2, destroyed);
 }

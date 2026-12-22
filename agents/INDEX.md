@@ -257,9 +257,13 @@ SPSC, MPSC и MPMC. Основные операции: synchronous `push`, await
 Dynamic queues используют queue-local reclamation: MPSC producers синхронизируют
 tail handoff через `acq_rel`, MPMC сериализует только competing consumer
 head/reclamation transitions, а freelist metadata защищена отдельным per-instance
-gate. Channel waiter gate атомарно связывает waiter registration с publication
-data; post-registration recheck исключает lost wakeup. Глобального lock между
-разными channels нет.
+gate. Bounded MPSC/MPMC публикуют готовность каждого слота через поколение.
+У канала две intrusive очереди ожидания под локальной блокировкой. Перед парковкой
+router повторно проверяет следующий FIFO slot. Отмена снимает конкретный узел за
+O(1) и при необходимости передаёт пробуждение следующему. Runner держит router
+до dequeue, включая немедленное пробуждение. Счётчик припаркованных операций
+препятствует смене числа runner-ов через reload. Bounded pending_push владеет значением с момента вызова.
+Dynamic pending_push сообщает отказ выделения через std::bad_alloc.
 
 ### Cutex
 
@@ -527,7 +531,9 @@ construction C++ повторяет initialization при следующем о�
 `include/ace/core/traits/service.h` содержит CRTP `service_traits` для фоновых
 polling services. Поддерживаются thread-local и thread-shared spawn modes, sync
 `ping() -> bool` и async `ping() -> promise<bool>` implementations, signal loop,
-`touch`, `respawn` и `inspect`.
+`touch`, `respawn` и `inspect`. Shared CAS сериализует запуск и откатывает
+неудачную попытку. Повторный touch во время ping сохраняет следующий опрос.
+Local service привязан к вызывающему потоку, до run() по умолчанию к runner 0.
 
 ### Arena
 
@@ -556,6 +562,11 @@ Cross-thread release protocol:
 - owner корректирует accounting при drain;
 - каждый chunk удерживает lifetime reference; owner thread может завершиться,
   а pool уничтожается последним foreign releaser после drain.
+
+Интервал utilization учитывает каждую операцию, включая unlimited mode.
+Debug pool_held_bytes включает PMR metadata, live_system_chunks учитывает также
+transient chunks. Для zero-copy send kernel_controller хранит результат отправки
+до CQE с F_NOTIF, не интерпретируя её флаги как число байтов.
 
 Memory limit делится между runners. При breach arena либо использует transient
 fallback, либо бросает `std::bad_alloc` согласно `_breach_memory_limit`.
@@ -610,7 +621,7 @@ Source остаётся пустым и пригодным к повторном
     `ace/ace.h` подключён раньше соответствующего header. Иначе использовать
     полные имена `ace::futures::*` и `ace::console::*`.
 11. Сохранять arena cross-thread release protocol и lifetime owner storage.
-12. IPv6 aliases не использовать до решения B23.
+12. Для IPv6 использовать соответствующие aliases с sockaddr_in6 и длиной этого типа.
 
 ## Файловая карта
 

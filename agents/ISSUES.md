@@ -2004,3 +2004,39 @@ SQE. Обычные awaited I/O queries используют отдельные 
 acknowledgement, удерживают frame до завершения и освобождают невыданный
 socket FD. Тесты на реальном io_uring и сравнение BM21/BM27 требуют доступа
 к ядру. Фактические результаты записаны в карточках.
+
+### B91. Публикация слотов bounded MPSC и MPMC
+
+В Nukes `bounded/{mpsc,mpmc}_queue.h` резервирование позиции не гарантировало готовность payload. Конкурентный читатель мог получить старые данные. Проверка охватывает задержанную публикацию, повторное использование, capacity 1, деструкторы и выравнивание.
+
+[Карточка](../board/Tasks/issues/B91.md).
+
+### B92. Передача move-only payload в bounded SPSC
+
+В Nukes `bounded/spsc_queue.h` копирование исключало move-only значения, отсутствовал const empty(). Проверка через однопозиционную очередь и bridge.
+
+[Карточка](../board/Tasks/issues/B92.md).
+
+### B93. В Git отсутствовали исходники тестовых целей Meson
+
+Сборка tests=true из исходного дерева теряла три fixture, два C++ контракта и Python-проверку kernel storage. Воспроизведение через чистую конфигурацию Meson и discovery.
+
+[Карточка](../board/Tasks/issues/B93.md).
+
+### B94. Zero-copy send теряет число отправленных байтов
+
+В `include/ace/services/kernelic.h` уведомление освобождения памяти подменяло результат отправки. Проверка через реальные TCP echo и последовательность MORE/NOTIF на управляемом кольце.
+
+[Карточка](../board/Tasks/issues/B94.md).
+
+### B95. Ошибка поиска compose для operator>>
+
+В `include/ace/core/compose.h` неквалифицированный вызов из глобального оператора не находил compose при инстанцировании. Проверка через operator_pipe.
+
+[Карточка](../board/Tasks/issues/B95.md).
+
+### B96. Doxygen пропускает документацию clock
+
+В `services/clock.h` конфликт имени alias с командой Mermaid поглощал остаток файла. В kernelic.h генератор ошибочно разрешал friend как конструктор. Проверка через Doxyfile и HTML clock.
+
+[Карточка](../board/Tasks/issues/B96.md).

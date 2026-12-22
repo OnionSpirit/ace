@@ -106,6 +106,9 @@ namespace ace::services {
         int _submission_error = 0; ///< Last submit failure, negative errno; no CQE follows rejection.
         bool _on_cancel = false; ///< Legacy flag recording whether a shared-observer cancellation was accepted.
         bool _multishot = false; ///< Mark if multishot is enabled
+        /// @brief One outstanding single-shot zero-copy send per observer.
+        /// Keep the observer and immutable payload alive through the release notification.
+        int _notification_result = 0;
 
         virtual ~kernel_observer() = default;
 
@@ -135,7 +138,7 @@ namespace ace::services {
 
     private:
 
-        friend core::traits::service_traits<kernel_controller, core::service_spawn_mode::e_thread_local>;
+        friend class core::traits::service_traits<kernel_controller, core::service_spawn_mode::e_thread_local>;
 
         friend kernel_controller_testing;
 
@@ -653,11 +656,17 @@ ping() {
         const auto observer = static_cast<kernel_observer*>(io_uring_cqe_get_data(cqe));
         const bool terminal = (cqe->flags & IORING_CQE_F_MORE) == 0;
         const int result = cqe->res;
+        const bool notification = (cqe->flags & IORING_CQE_F_NOTIF) != 0;
         io_uring_cqe_seen(&_ring, cqe);
         if (terminal) --_queries;
         if (observer) {
+            // Zero-copy sends report the byte count first and release the borrowed
+            // buffer in a separate notification. Preserve the byte count while
+            // keeping the observer and payload alive until that notification.
+            if (not terminal and not observer->_multishot)
+                observer->_notification_result = result;
             if (terminal or observer->_multishot)
-                observer->on_result(result);
+                observer->on_result(notification ? observer->_notification_result : result);
         }
     }
 

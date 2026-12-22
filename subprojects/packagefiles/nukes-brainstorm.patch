@@ -1,0 +1,857 @@
+diff --git a/include/nukes/bounded/mpmc_queue.h b/include/nukes/bounded/mpmc_queue.h
+index ffa8992..92b864b 100644
+--- a/include/nukes/bounded/mpmc_queue.h
++++ b/include/nukes/bounded/mpmc_queue.h
+@@ -1,168 +1,160 @@
++/** @file
++ * @brief Bounded concurrent queue with per-slot publication.
++ */
+ #ifndef NUKES_BOUNDED_MPMC_QUEUE
+ #define NUKES_BOUNDED_MPMC_QUEUE
+-
++#include <array>
++#include <bit>
+ #include <atomic>
+-#include <tuple>
++#include <cstddef>
++#include <memory>
++#include <utility>
++#include <stdexcept>
++#include <limits>
+ #include "nukes/details/constants.h"
+-#include "nukes/details/node_types.h"
+ #include "nukes/details/misc.h"
+
+-
+-
+ namespace nukes::bounded {
+-
+-template <
+-    typename dataT,
+-    detail::constants::hword capacityV = detail::constants::runtime_discover,
+-    detail::constants::hword alignmentV = 8
+->
++/**
++ * @brief Bounded FIFO using reservation tickets and per-slot generations.
++ * @details A slot is published only after payload assignment and is reusable
++ * only after the consumer finishes moving it. Failed push preserves its input.
++ * Operations may transiently fail while a competing reservation is unfinished.
++ * Construction, destruction and clear require exclusive access. Payloads must
++ * be default constructible and have nonthrowing move assignment.
++ * @tparam dataT Payload type.
++ * @tparam capacityV Static power-of-two capacity, or zero for runtime capacity.
++ * @tparam alignmentV Minimum payload alignment.
++ */
++template <typename dataT,
++          detail::constants::hword capacityV = detail::constants::runtime_discover,
++          detail::constants::hword alignmentV = 8>
+ struct mpmc_queue {
+-
+-    // NOTE: Важно, т.к. работаем с абсолютными значениями
+-    static_assert(not ( capacityV & (capacityV - 1) ), "capacityV must be a power of 2");
+-
+-    typedef detail::constants::hword index_t;
+-    typedef std::atomic<index_t> atomic_index_t;
+-    typedef detail::misc::aligned_data<dataT, alignmentV> node_t;
+-
++    static_assert(not (capacityV & (capacityV - 1)), "capacity must be a power of two");
++    using index_t = std::size_t;
++    using atomic_index_t = std::atomic<index_t>;
++    using node_t = detail::misc::aligned_data<dataT, alignmentV>;
+ private:
+-
+-    static constexpr std::size_t storage_size_v  {
+-        capacityV
+-            ? capacityV * sizeof(node_t)
+-            : detail::constants::word_size
++    struct slot {
++        atomic_index_t sequence {};
++        node_t payload {};
+     };
+-    typedef detail::misc::meta_data<storage_size_v> storage_t;
+-
+-
+-
+-    node_t*                          _buffer   { nullptr };  // NOTE: Буфер хранения памяти
+-    const detail::constants::word   _capacity { capacityV };
+-    storage_t                        _storage  {};
+-
+-    // Cache line 1
+-    alignas(64) atomic_index_t  _head       {}; // NOTE: Индекс головы с защитой от false sharing
+-
+-    // Cache line 2
+-    alignas(64) atomic_index_t  _tail       {}; // NOTE: Индекс хвоста с защитой от false sharing
+-
++    std::array<slot, capacityV> _static {};
++    std::unique_ptr<slot[]> _dynamic;
++    const index_t _capacity;
++    const index_t _slots; ///< Power-of-two physical size for masked ticket indexing.
++    slot* _buffer;
++    alignas(64) atomic_index_t _head {};
++    alignas(64) atomic_index_t _tail {};
++    static index_t checked_capacity(detail::constants::word capacity) {
++        if (capacity == 0 or capacity > std::numeric_limits<std::ptrdiff_t>::max() / 2)
++            throw std::invalid_argument("queue capacity must be positive and within the ticket range");
++        return std::bit_ceil(static_cast<index_t>(capacity));
++    }
++    void initialize() noexcept {
++        for (index_t i = 0; i < _slots; ++i)
++            _buffer[i].sequence.store(2 * i, std::memory_order_relaxed);
++    }
+ public:
+-
+-    mpmc_queue() noexcept
+-        requires ( capacityV != detail::constants::runtime_discover );
+-
+-    explicit mpmc_queue(detail::constants::word = 1024) noexcept
+-        requires ( capacityV == detail::constants::runtime_discover );
+-
+-    ~mpmc_queue() noexcept =default;
+-
+-    // NOTE: Запись в хвост
+-    [[nodiscard]] bool push(detail::misc::argument_t<dataT> data) noexcept;
+-
+-    // NOTE: Чтение из головы
+-    [[nodiscard]] bool pop(dataT& data) noexcept;
+-
+-    // NOTE: Очистка буфера, конструирование дефолтных значений объекта
+-    void clear() noexcept;
+-
+-    /**
+-     * @details Weak operation, can show that empty queue is not empty,
+-     * but it will never show that not empty queue is empty
+-     * @return @b True when queue is empty (guaranteed), @b False when queue might have elements
++    /** @brief Constructs an empty queue with static capacity.
++     * @throws Any exception from payload default construction.
+      */
+-    bool empty() noexcept;
+-
+-
+-
+-
+-
+-};
+-
+-
+-} // end namespace nukes::bounded
+-
+-
+-// ================================ DEFINITIONS ================================
+-
+-#define BOUNDED_MPMC_QUEUE_MEMBER(member_type)                             \
+-    template <                                                             \
+-        typename dataT,                                                    \
+-        nukes::detail::constants::hword capacityV,                         \
+-        nukes::detail::constants::hword alignmentV>                        \
+-    member_type nukes::bounded::mpmc_queue<dataT, capacityV, alignmentV>::
+-
+-BOUNDED_MPMC_QUEUE_MEMBER()
+-mpmc_queue() noexcept
+-requires ( capacityV != nukes::detail::constants::runtime_discover ) {
+-    // NOTE: При статическом определении размера ссылаем указатель буфера на начало хранилища,
+-    //       их размер соответствует запрошенному через шаблонный параметр
+-    _buffer = new (&_storage.template release<node_t>()) node_t[_capacity];
+-}
+-
+-BOUNDED_MPMC_QUEUE_MEMBER()
+-mpmc_queue(nukes::detail::constants::word capacity) noexcept
+-requires(capacityV == nukes::detail::constants::runtime_discover)
+-: _capacity(capacity) {
+-    // NOTE: При динамическом определении размера, выделяем на куче нужный размер,
+-    //       сохраняем указатель в хранилище и записываем его в буфер
+-    _storage = new node_t[_capacity];
+-    _buffer = _storage.template release<node_t*>();
+-}
+-
+-BOUNDED_MPMC_QUEUE_MEMBER(void)
+-clear() noexcept {
+-    for (int i = 0; i < _capacity; ++i)
+-        new (&_buffer[i]._data) dataT();
+-}
+-
+-BOUNDED_MPMC_QUEUE_MEMBER(bool)
+-push(detail::misc::argument_t<dataT> data) noexcept {
+-    index_t current_tail = _tail.load(std::memory_order_relaxed);
+-    const index_t current_head = _head.load(std::memory_order_relaxed);
+-    index_t next_tail;
+-    do {
+-        // NOTE: Проверка, что буфер полон
+-        if (current_tail - current_head >= _capacity)
+-            return false;
+-
+-        next_tail = current_tail + 1;
+-    } while (not _tail.compare_exchange_weak(current_tail, next_tail,
+-                                             std::memory_order_release,
+-                                             std::memory_order_relaxed));
+-    // NOTE: Сохраняем данные в буфер
+-    _buffer[current_tail % _capacity]._data = std::forward<dataT>(data);
+-    return true;
+-}
+-
+-
+-BOUNDED_MPMC_QUEUE_MEMBER(bool)
+-pop(dataT& data) noexcept {
+-    index_t current_head = _head.load(std::memory_order_relaxed);
+-    const index_t current_tail = _tail.load(std::memory_order_relaxed);
+-    index_t next_head;
+-    do {
+-        // NOTE: Проверяем, что буфер не пуст
+-        if (current_head >= current_tail)
+-            return false;
+-
+-        next_head = current_head + 1;
+-    } while (not _head.compare_exchange_weak(current_head, next_head,
+-                                             std::memory_order_release,
+-                                             std::memory_order_relaxed));
+-    // NOTE: Читаем данные из буфера
+-    data = std::forward<dataT>(_buffer[current_head % _capacity]._data);
+-    return true;
+-}
+-
+-
+-BOUNDED_MPMC_QUEUE_MEMBER(bool)
+-empty() noexcept {
++    mpmc_queue() requires (capacityV != 0)
++        : _capacity(capacityV), _slots(capacityV), _buffer(_static.data()) { initialize(); }
++    /** @brief Constructs an empty queue with runtime capacity.
++     * @param capacity Positive logical capacity within half the signed ticket range.
++     * @details Physical storage is rounded up to a power of two for ticket wraparound.
++     * @throws std::invalid_argument If capacity is outside the supported range.
++     * @throws std::bad_alloc If storage allocation fails.
++     * @throws Any exception from payload default construction.
++     */
++    explicit mpmc_queue(detail::constants::word capacity = 1024) requires (capacityV == 0)
++        : _dynamic(new slot[checked_capacity(capacity)]),
++          _capacity(static_cast<index_t>(capacity)), _slots(checked_capacity(capacity)), _buffer(_dynamic.get()) { initialize(); }
+
+-    auto head = _head.load(std::memory_order_acquire);
+-    if (_tail.compare_exchange_weak(head, head, std::memory_order_release, std::memory_order_relaxed))
++    /** @brief Attempts to append one payload without consuming it on failure.
++     * @param data Payload moved only after a slot is reserved.
++     * @return True when published, false when the next slot is unavailable.
++     */
++    [[nodiscard]] bool push(detail::misc::argument_t<dataT> data) noexcept {
++        auto position = _tail.load(std::memory_order_relaxed);
++        slot* cell;
++        for (;;) {
++            if constexpr (capacityV == 0) {
++                if (_capacity != _slots) {
++                    if (position - _head.load(std::memory_order_acquire) >= _capacity)
++                        return false;
++                }
++            }
++            cell = &_buffer[position & (_slots - 1)];
++            const auto sequence = cell->sequence.load(std::memory_order_acquire);
++            const auto difference = static_cast<std::ptrdiff_t>(sequence - 2 * position);
++            if (difference == 0) {
++                if (_tail.compare_exchange_weak(position, position + 1, std::memory_order_relaxed))
++                    break;
++            } else if (difference < 0) {
++                return false;
++            } else {
++                position = _tail.load(std::memory_order_relaxed);
++            }
++        }
++        cell->payload._data = std::forward<dataT>(data);
++        cell->sequence.store(2 * position + 1, std::memory_order_release);
++        return true;
++    }
++    /** @brief Attempts to remove the oldest published payload.
++     * @param data Receives the payload on success.
++     * @return True when consumed, false when the next slot is unavailable.
++     */
++    [[nodiscard]] bool pop(dataT& data) noexcept {
++        auto position = _head.load(std::memory_order_relaxed);
++        slot* cell;
++        for (;;) {
++            cell = &_buffer[position & (_slots - 1)];
++            const auto sequence = cell->sequence.load(std::memory_order_acquire);
++            const auto difference = static_cast<std::ptrdiff_t>(sequence - (2 * position + 1));
++            if (difference == 0) {
++                if (_head.compare_exchange_weak(position, position + 1, std::memory_order_relaxed))
++                    break;
++            } else if (difference < 0) {
++                return false;
++            } else {
++                position = _head.load(std::memory_order_relaxed);
++            }
++        }
++        data = std::move(cell->payload._data);
++        cell->sequence.store(2 * (position + _slots), std::memory_order_release);
+         return true;
+-    return false;
++    }
++    /// @brief True when the next FIFO slot is not yet available to a producer.
++    [[nodiscard]] bool full() const noexcept {
++        const auto position = _tail.load(std::memory_order_acquire);
++        if constexpr (capacityV == 0) {
++            if (_capacity != _slots) {
++                if (position - _head.load(std::memory_order_acquire) >= _capacity)
++                    return true;
++            }
++        }
++        return _buffer[position & (_slots - 1)].sequence.load(std::memory_order_acquire) != 2 * position;
++    }
++
++    /// @brief True when the next FIFO slot is not yet available to a consumer.
++    bool empty() const noexcept {
++        const auto position = _head.load(std::memory_order_acquire);
++        return _buffer[position & (_slots - 1)].sequence.load(std::memory_order_acquire)
++            != 2 * position + 1;
++    }
++    /** @brief Clears payloads and resets tickets with exclusive access.
++     * @throws Any exception from payload default construction.
++     * @details If construction throws, remaining payloads and tickets stay valid.
++     */
++    void clear() {
++        for (index_t i = 0; i < _slots; ++i)
++            _buffer[i].payload._data = dataT {};
++        _head.store(0, std::memory_order_relaxed);
++        _tail.store(0, std::memory_order_relaxed);
++        initialize();
++    }
++};
+ }
+-
+-#undef BOUNDED_MPMC_QUEUE_MEMBER
+-#endif // NUKES_BOUNDED_MPMC_QUEUE
++#endif
+diff --git a/include/nukes/bounded/mpsc_queue.h b/include/nukes/bounded/mpsc_queue.h
+index 3339837..9873dbd 100644
+--- a/include/nukes/bounded/mpsc_queue.h
++++ b/include/nukes/bounded/mpsc_queue.h
+@@ -1,178 +1,150 @@
++/** @file
++ * @brief Bounded multiple-producer single-consumer queue with per-slot publication.
++ */
+ #ifndef NUKES_BOUNDED_MPSC_QUEUE
+ #define NUKES_BOUNDED_MPSC_QUEUE
+-
++#include <array>
++#include <bit>
+ #include <atomic>
+-#include <tuple>
+-
++#include <cstddef>
++#include <memory>
++#include <utility>
++#include <stdexcept>
++#include <limits>
+ #include "nukes/details/constants.h"
+-#include "nukes/details/node_types.h"
+ #include "nukes/details/misc.h"
+
+-
+-
+ namespace nukes::bounded {
+-
+-template <
+-    typename dataT,
+-    detail::constants::hword capacityV = detail::constants::runtime_discover,
+-    detail::constants::hword alignmentV = 8
+->
++/**
++ * @brief Bounded single-consumer FIFO using producer reservation tickets and per-slot generations.
++ * @details A slot is published only after payload assignment and is reusable
++ * only after the consumer finishes moving it. Failed push preserves its input.
++ * Operations may transiently fail while a competing reservation is unfinished.
++ * Construction, destruction and clear require exclusive access. Payloads must
++ * be default constructible and have nonthrowing move assignment.
++ * @tparam dataT Payload type.
++ * @tparam capacityV Static power-of-two capacity, or zero for runtime capacity.
++ * @tparam alignmentV Minimum payload alignment.
++ */
++template <typename dataT,
++          detail::constants::hword capacityV = detail::constants::runtime_discover,
++          detail::constants::hword alignmentV = 8>
+ struct mpsc_queue {
+-
+-    // NOTE: Важно, т.к. работаем с абсолютными значениями
+-    static_assert(not ( capacityV & (capacityV - 1) ), "capacityV must be a power of 2");
+-
+-    typedef detail::constants::hword index_t;
+-    struct handle { index_t index{0}; index_t cache{0}; };
+-    typedef std::atomic<handle> atomic_handle_t;
+-    typedef std::atomic<index_t> atomic_index_t;
+-    typedef detail::misc::aligned_data<dataT, alignmentV> node_t;
+-
++    static_assert(not (capacityV & (capacityV - 1)), "capacity must be a power of two");
++    using index_t = std::size_t;
++    using atomic_index_t = std::atomic<index_t>;
++    using node_t = detail::misc::aligned_data<dataT, alignmentV>;
+ private:
+-
+-    static constexpr std::size_t storage_size_v  {
+-        capacityV
+-            ? capacityV * sizeof(node_t)
+-            : detail::constants::word_size
++    struct slot {
++        atomic_index_t sequence {};
++        node_t payload {};
+     };
+-    typedef detail::misc::meta_data<storage_size_v> storage_t;
+-
+-
+-
+-    node_t*                          _buffer   { nullptr };  // NOTE: Буфер хранения памяти
+-    const detail::constants::word   _capacity { capacityV };
+-    storage_t                        _storage  {};
+-
+-    // Cache line 1
+-    alignas(64) atomic_handle_t  _head       {}; // NOTE: Индекс головы с защитой от false sharing
+-
+-    // Cache line 2
+-    alignas(64) atomic_index_t  _tail       {}; // NOTE: Индекс хвоста с защитой от false sharing
+-
++    std::array<slot, capacityV> _static {};
++    std::unique_ptr<slot[]> _dynamic;
++    const index_t _capacity;
++    const index_t _slots; ///< Power-of-two physical size for masked ticket indexing.
++    slot* _buffer;
++    alignas(64) atomic_index_t _head {};
++    alignas(64) atomic_index_t _tail {};
++    static index_t checked_capacity(detail::constants::word capacity) {
++        if (capacity == 0 or capacity > std::numeric_limits<std::ptrdiff_t>::max() / 2)
++            throw std::invalid_argument("queue capacity must be positive and within the ticket range");
++        return std::bit_ceil(static_cast<index_t>(capacity));
++    }
++    void initialize() noexcept {
++        for (index_t i = 0; i < _slots; ++i)
++            _buffer[i].sequence.store(2 * i, std::memory_order_relaxed);
++    }
+ public:
+-
+-    mpsc_queue() noexcept
+-        requires ( capacityV != detail::constants::runtime_discover );
+-
+-    explicit mpsc_queue(detail::constants::word = 1024) noexcept
+-        requires ( capacityV == detail::constants::runtime_discover );
+-
+-    ~mpsc_queue() noexcept =default;
+-
+-    // NOTE: Запись в хвост
+-    [[nodiscard]] bool push(detail::misc::argument_t<dataT> data) noexcept;
+-
+-    // NOTE: Чтение из головы
+-    [[nodiscard]] bool pop(dataT& data) noexcept;
+-
+-    // NOTE: Очистка буфера, конструирование дефолтных значений объекта
+-    void clear() noexcept;
+-
+-    /**
+-     * @details Weak operation, can show that empty queue is not empty,
+-     * but it will never show that not empty queue is empty
+-     * @return @b True when queue is empty (guaranteed), @b False when queue might have elements
++    /** @brief Constructs an empty queue with static capacity.
++     * @throws Any exception from payload default construction.
+      */
+-    bool empty() noexcept;
+-
+-
+-
+-
+-
+-};
+-
+-
+-} // end namespace nukes::bounded
+-
+-
+-// ================================ DEFINITIONS ================================
+-
+-#define BOUNDED_MPSC_QUEUE_MEMBER(member_type)                             \
+-    template <                                                             \
+-        typename dataT,                                                    \
+-        nukes::detail::constants::hword capacityV,                         \
+-        nukes::detail::constants::hword alignmentV>                        \
+-    member_type nukes::bounded::mpsc_queue<dataT, capacityV, alignmentV>::
+-
+-BOUNDED_MPSC_QUEUE_MEMBER()
+-mpsc_queue() noexcept
+-requires ( capacityV != nukes::detail::constants::runtime_discover ) {
+-    // NOTE: При статическом определении размера ссылаем указатель буфера на начало хранилища,
+-    //       их размер соответствует запрошенному через шаблонный параметр
+-    _buffer = new (&_storage.template release<node_t>()) node_t[_capacity];
+-}
+-
+-BOUNDED_MPSC_QUEUE_MEMBER()
+-mpsc_queue(nukes::detail::constants::word capacity) noexcept
+-requires(capacityV == nukes::detail::constants::runtime_discover)
+-: _capacity(capacity) {
+-    // NOTE: При динамическом определении размера, выделяем на куче нужный размер,
+-    //       сохраняем указатель в хранилище и записываем его в буфер
+-    _storage = new node_t[_capacity];
+-    _buffer = _storage.template release<node_t*>();
+-}
+-
+-BOUNDED_MPSC_QUEUE_MEMBER(void)
+-clear() noexcept {
+-    for (int i = 0; i < _capacity; ++i)
+-        new (&_buffer[i]._data) dataT();
+-}
++    mpsc_queue() requires (capacityV != 0)
++        : _capacity(capacityV), _slots(capacityV), _buffer(_static.data()) { initialize(); }
++    /** @brief Constructs an empty queue with runtime capacity.
++     * @param capacity Positive logical capacity within half the signed ticket range.
++     * @details Physical storage is rounded up to a power of two for ticket wraparound.
++     * @throws std::invalid_argument If capacity is outside the supported range.
++     * @throws std::bad_alloc If storage allocation fails.
++     * @throws Any exception from payload default construction.
++     */
++    explicit mpsc_queue(detail::constants::word capacity = 1024) requires (capacityV == 0)
++        : _dynamic(new slot[checked_capacity(capacity)]),
++          _capacity(static_cast<index_t>(capacity)), _slots(checked_capacity(capacity)), _buffer(_dynamic.get()) { initialize(); }
+
+-BOUNDED_MPSC_QUEUE_MEMBER(bool)
+-push(detail::misc::argument_t<dataT> data) noexcept {
+-    index_t current_tail = _tail.load(std::memory_order_relaxed);
+-    index_t next_tail;
+-    index_t cache_head = _head.load(std::memory_order_relaxed).index;
+-    do {
+-        const index_t index_tail = current_tail;
+-        // NOTE: Проверка, что буфер полон
+-        if (index_tail - cache_head >= _capacity) {
+-            cache_head = _head.load(std::memory_order_acquire).index;
+-            if (index_tail - cache_head >= _capacity)
++    /** @brief Attempts to append one payload without consuming it on failure.
++     * @param data Payload moved only after a slot is reserved.
++     * @return True when published, false when the next slot is unavailable.
++     */
++    [[nodiscard]] bool push(detail::misc::argument_t<dataT> data) noexcept {
++        auto position = _tail.load(std::memory_order_relaxed);
++        slot* cell;
++        for (;;) {
++            if constexpr (capacityV == 0) {
++                if (_capacity != _slots) {
++                    if (position - _head.load(std::memory_order_acquire) >= _capacity)
++                        return false;
++                }
++            }
++            cell = &_buffer[position & (_slots - 1)];
++            const auto sequence = cell->sequence.load(std::memory_order_acquire);
++            const auto difference = static_cast<std::ptrdiff_t>(sequence - 2 * position);
++            if (difference == 0) {
++                if (_tail.compare_exchange_weak(position, position + 1, std::memory_order_relaxed))
++                    break;
++            } else if (difference < 0) {
+                 return false;
++            } else {
++                position = _tail.load(std::memory_order_relaxed);
++            }
+         }
+-
+-        next_tail = index_tail + 1;
+-    } while (not _tail.compare_exchange_weak(current_tail, next_tail,
+-                                             std::memory_order_release,
+-                                             std::memory_order_relaxed));
+-    // NOTE: Сохраняем данные в буфер
+-    _buffer[current_tail % _capacity]._data = std::forward<dataT>(data);
+-    return true;
+-}
+-
+-
+-BOUNDED_MPSC_QUEUE_MEMBER(bool)
+-pop(dataT& data) noexcept {
+-    handle current_head = _head.load(std::memory_order_relaxed);
+-    index_t& cache_tail = current_head.cache;
+-
+-    const index_t index_head = current_head.index;
+-    // NOTE: Проверяем, что буфер не пуст
+-    if (index_head >= cache_tail) {
+-        cache_tail = _tail.load(std::memory_order_acquire);
+-        if (index_head >= cache_tail)
++        cell->payload._data = std::forward<dataT>(data);
++        cell->sequence.store(2 * position + 1, std::memory_order_release);
++        return true;
++    }
++    /** @brief Attempts to remove the oldest published payload.
++     * @param data Receives the payload on success.
++     * @return True when consumed, false when the next slot is unavailable.
++     */
++    [[nodiscard]] bool pop(dataT& data) noexcept {
++        const auto position = _head.load(std::memory_order_relaxed);
++        auto* const cell = &_buffer[position & (_slots - 1)];
++        if (cell->sequence.load(std::memory_order_acquire) != 2 * position + 1)
+             return false;
++        data = std::move(cell->payload._data);
++        cell->sequence.store(2 * (position + _slots), std::memory_order_release);
++        _head.store(position + 1, std::memory_order_release);
++        return true;
++    }
++    /// @brief True when the next FIFO slot is not yet available to a producer.
++    [[nodiscard]] bool full() const noexcept {
++        const auto position = _tail.load(std::memory_order_acquire);
++        if constexpr (capacityV == 0) {
++            if (_capacity != _slots) {
++                if (position - _head.load(std::memory_order_acquire) >= _capacity)
++                    return true;
++            }
++        }
++        return _buffer[position & (_slots - 1)].sequence.load(std::memory_order_acquire) != 2 * position;
+     }
+
+-    handle new_head = { .index = index_head + 1, .cache = cache_tail };
+-    _head.store(new_head, std::memory_order_release);
+-
+-    // NOTE: Читаем данные из буфера
+-    data = std::forward<dataT>(_buffer[current_head.index % _capacity]._data);
+-    return true;
+-}
+-
+-
+-BOUNDED_MPSC_QUEUE_MEMBER(bool)
+-empty() noexcept {
+-
+-    auto head = _head.load(std::memory_order_acquire);
+-    auto tail = _tail.load(std::memory_order_acquire);
+-    if (tail == head)
+-        return true;
+-    return false;
++    /// @brief True when the next FIFO slot is not yet available to a consumer.
++    bool empty() const noexcept {
++        const auto position = _head.load(std::memory_order_acquire);
++        return _buffer[position & (_slots - 1)].sequence.load(std::memory_order_acquire)
++            != 2 * position + 1;
++    }
++    /** @brief Clears payloads and resets tickets with exclusive access.
++     * @throws Any exception from payload default construction.
++     * @details If construction throws, remaining payloads and tickets stay valid.
++     */
++    void clear() {
++        for (index_t i = 0; i < _slots; ++i)
++            _buffer[i].payload._data = dataT {};
++        _head.store(0, std::memory_order_relaxed);
++        _tail.store(0, std::memory_order_relaxed);
++        initialize();
++    }
++};
+ }
+-
+-#undef BOUNDED_MPSC_QUEUE_MEMBER
+-#endif // NUKES_BOUNDED_MPSC_QUEUE
++#endif
+diff --git a/include/nukes/bounded/spsc_queue.h b/include/nukes/bounded/spsc_queue.h
+index fb340ca..271eba6 100644
+--- a/include/nukes/bounded/spsc_queue.h
++++ b/include/nukes/bounded/spsc_queue.h
+@@ -2,6 +2,12 @@
+ #define NUKES_BOUNDED_SPSC_QUEUE
+
+ #include <atomic>
++#include <array>
++#include <bit>
++#include <memory>
++#include <utility>
++#include <stdexcept>
++#include <limits>
+
+ #include "nukes/details/constants.h"
+ #include "nukes/details/misc.h"
+@@ -9,6 +15,14 @@
+
+ namespace nukes::bounded {
+
++/**
++ * @brief Single-producer single-consumer bounded FIFO.
++ * @details Construction and destruction require exclusive access. One producer
++ * may call push while one consumer calls pop. Payloads remain live until teardown.
++ * @tparam dataT Default-constructible payload with nonthrowing move assignment.
++ * @tparam capacityV Static power-of-two capacity, or zero for runtime capacity.
++ * @tparam alignmentV Minimum payload alignment.
++ */
+ template <
+     typename dataT,
+     detail::constants::hword capacityV = detail::constants::runtime_discover,
+@@ -20,22 +34,20 @@ struct spsc_queue {
+     static_assert(not ( capacityV & (capacityV - 1) ), "capacityV must be a power of 2");
+
+     typedef detail::misc::aligned_data<dataT, alignmentV> node_t;
+-    typedef detail::constants::hword index_t;
++    typedef std::size_t index_t;
+
+ private:
++    static index_t checked_capacity(detail::constants::word capacity) {
++        if (capacity == 0 or capacity > std::numeric_limits<std::ptrdiff_t>::max() / 2)
++            throw std::invalid_argument("queue capacity must be positive and within the ticket range");
++        return std::bit_ceil(static_cast<index_t>(capacity));
++    }
+
+-    static constexpr detail::constants::hword storage_size_v  {
+-        capacityV
+-            ? capacityV * sizeof(node_t)
+-            : detail::constants::word_size
+-    };
+-    typedef detail::misc::meta_data<storage_size_v> storage_t;
+-
+-    // NOTE: Разбиваем головные и хвостовые данные по разным кеш-линиям для предотвращения false sharing
+-
+-    node_t*                          _buffer   { nullptr };  // NOTE: Буфер хранения памяти
+-    const detail::constants::word   _capacity { capacityV };
+-    alignas(8) storage_t             _storage  {};
++    std::array<node_t, capacityV> _static {};
++    std::unique_ptr<node_t[]> _dynamic;
++    node_t* _buffer { nullptr };
++    const detail::constants::word _capacity { capacityV };
++    const index_t _slots { capacityV }; ///< Power-of-two physical size for masked ticket indexing.
+
+     // Cache line 1
+     alignas(32) std::atomic<index_t> _head       {0};
+@@ -48,16 +60,38 @@ private:
+ public:
+
+
+-    spsc_queue() noexcept
+-        requires ( capacityV != detail::constants::runtime_discover );
++    /** @brief Constructs a queue with static capacity.
++     * @throws Any exception from payload default construction.
++     */
++    spsc_queue() requires (capacityV != 0) : _buffer(_static.data()) {}
++
++    /** @brief Constructs a queue with runtime capacity.
++     * @param capacity Positive logical capacity within half the signed ticket range.
++     * @details Physical storage is rounded up to a power of two for ticket wraparound.
++     * @throws std::invalid_argument If capacity is outside the supported range.
++     * @throws std::bad_alloc If storage allocation fails.
++     * @throws Any exception from payload default construction.
++     */
++    explicit spsc_queue(detail::constants::word capacity = 1024) requires (capacityV == 0)
++        : _dynamic(new node_t[checked_capacity(capacity)] {}), _buffer(_dynamic.get()),
++          _capacity(capacity), _slots(checked_capacity(capacity)) {}
++
++    ~spsc_queue() =default;
+
+-    explicit spsc_queue(detail::constants::word = 1024) noexcept
+-        requires ( capacityV == detail::constants::runtime_discover );
++    /// @brief True when the next FIFO slot is not yet available to a producer.
++    [[nodiscard]] bool full() const noexcept {
++        const auto position = _tail.load(std::memory_order_acquire);
++        return position - _head.load(std::memory_order_acquire) >= _capacity;
++    }
+
+-    ~spsc_queue() noexcept =default;
++    /// @brief Returns a concurrent snapshot of whether the queue is empty.
++    bool empty() const noexcept {
++        return _head.load(std::memory_order_acquire) == _tail.load(std::memory_order_acquire);
++    }
+
+
+     /**
++     * @brief Moves the oldest element to the caller.
+      * @details Atomically pops an element from the queue to the reference
+      * from function arg, returns the result of operation
+      * @param data Reference to storage of pulled element
+@@ -67,6 +101,7 @@ public:
+     [[nodiscard]] bool pop(dataT& data);
+
+     /**
++     * @brief Moves an element into the queue without consuming it on failure.
+      * @details Atomically pushes element to the queue
+      * @param data Data to be pushed
+      * @return @b True if element successfully pushed,
+@@ -90,39 +125,21 @@ public:
+     dataT, capacityV, alignmentV>::
+
+
+-BOUNDED_SPSC_QUEUE_MEMBER()
+-spsc_queue() noexcept
+-requires ( capacityV != nukes::detail::constants::runtime_discover ) {
+-    // NOTE: При статическом определении размера ссылаем указатель буфера на начало хранилища,
+-    //       их размер соответствует запрошенному через шаблонный параметр
+-    _buffer = new (&_storage.template release<node_t>()) node_t[_capacity];
+-}
+-
+-BOUNDED_SPSC_QUEUE_MEMBER()
+-spsc_queue(nukes::detail::constants::word capacity) noexcept
+-requires(capacityV == nukes::detail::constants::runtime_discover)
+-: _capacity(capacity) {
+-    // NOTE: При динамическом определении размера, выделяем на куче нужный размер,
+-    //       сохраняем указатель в хранилище и записываем его в буфер
+-    _storage = new node_t[_capacity];
+-    _buffer = _storage.template release<node_t*>();
+-}
+-
+ BOUNDED_SPSC_QUEUE_MEMBER(bool)
+ pop(dataT& data) {
+     const index_t head = _head.load(std::memory_order_relaxed);
+
+     // NOTE: Если голова сравнялась с кешем хвоста
+-    if (head >= _tail_cache) {
++    if (head == _tail_cache) {
+         // NOTE: Обновляем кеш
+         _tail_cache = _tail.load(std::memory_order_acquire);
+         // NOTE: Повторяем проверку с актуальным кешем
+-        if (head >= _tail_cache)
++        if (head == _tail_cache)
+             return false;
+     }
+
+-    data = _buffer[head % _capacity]._data;
+-    _head.fetch_add(1, std::memory_order_release);
++    data = std::move(_buffer[head & (_slots - 1)]._data);
++    _head.store(head + 1, std::memory_order_release);
+
+     return true;
+ }
+@@ -140,8 +157,8 @@ push(nukes::detail::misc::argument_t<dataT> data) {
+             return false;
+     }
+
+-    _buffer[tail % _capacity]._data = data;
+-    _tail.fetch_add(1, std::memory_order_release);
++    _buffer[tail & (_slots - 1)]._data = std::forward<dataT>(data);
++    _tail.store(tail + 1, std::memory_order_release);
+
+     return true;
+ }
+diff --git a/include/nukes/details/misc.h b/include/nukes/details/misc.h
+index 98c0c0e..04b715e 100644
+--- a/include/nukes/details/misc.h
++++ b/include/nukes/details/misc.h
+@@ -3,6 +3,7 @@
+
+ #include <atomic>
+ #include <bit>
++#include <type_traits>
+
+ #include "constants.h"
+
+@@ -20,7 +21,7 @@ namespace nukes::detail::misc {
+     class argument {
+
+         // NOTE: Проверка является ли тип меньше чем размер машинного слова
+-        static constexpr bool is_short_type = sizeof(T) <= constants::word_size;
++        static constexpr bool is_short_type = sizeof(T) <= constants::word_size and std::is_trivially_copyable_v<T>;
+
+     public:
+
+@@ -32,7 +33,7 @@ namespace nukes::detail::misc {
+
+     template <typename dataT, std::size_t alignmentV = 8>
+     struct aligned_data {
+-        alignas(alignmentV) dataT _data;
++        alignas(alignmentV > alignof(dataT) ? alignmentV : alignof(dataT)) dataT _data;
+     };
+
+     // NOTE: Тип метаданных, для хранения рабочей информации непосредственно в сущности узла
+diff --git a/include/nukes/dynamic/mpmc_queue.h b/include/nukes/dynamic/mpmc_queue.h
+index c5a61d3..e3bcf86 100644
+--- a/include/nukes/dynamic/mpmc_queue.h
++++ b/include/nukes/dynamic/mpmc_queue.h
+@@ -155,7 +155,7 @@ public:
+      * but it will never show that not empty queue is empty
+      * @return @b True when queue is empty (guaranteed), @b False when queue might have elements
+      */
+-    bool empty() noexcept;
++    bool empty() const noexcept;
+ };
+
+ } // end namespace nukes::dynamic
+@@ -258,7 +258,7 @@ pop_node() noexcept -> node_t* {
+
+
+ DYNAMIC_MPMC_QUEUE_MEMBER(bool)
+-empty() noexcept {
++empty() const noexcept {
+     return _head.load(std::memory_order_acquire)
+         == _tail.load(std::memory_order_acquire);
+ }

@@ -81,6 +81,7 @@ namespace ace::core {
         std::atomic<std::size_t>         _runnable_load  {};                             ///< Runnable and currently executing nodes.
         std::atomic<std::uint64_t>       _wake_epoch     {};                             ///< Changes whenever work is published to this runner.
         std::atomic<std::uint64_t>*      _activity_epoch {};                             ///< Dispatcher transition notification; null for standalone runners.
+        std::size_t _parked_channels {}; ///< Owner-only count, also inspected by idle reload().
         pull_source                      _pull_source    { pull_source::e_local_pool };  ///< Pool selected for the next fetch.
 
         static thread_local omni_runner current_runner_ptr; ///< Runner active on the current thread (set inside @c run()).
@@ -116,6 +117,24 @@ namespace ace::core {
          * @return This thread runner ptr
          */
         static omni_runner get() { return current_runner_ptr; }
+
+        /**
+         * @brief Pin the runner for a channel registration until the owner dequeues it.
+         * @param node Currently executing task. Only its running thread may register it.
+         */
+        static void park_channel(omni_node node) noexcept {
+            ++node->_data._coroutine.promise()._runner.as<runner>()->_parked_channels;
+            node->_data._coroutine.promise()._channel_parked = true;
+        }
+
+        /**
+         * @brief Publish a parked node without touching its owner-thread router.
+         * @param node Unique registration removed from the channel under its gate.
+         * @details Cancellation may still call the installed router until dequeue.
+         */
+        static void wake_channel(omni_node node) {
+            reattach_impl(node, current_runner_ptr, true);
+        }
 
         /**
          * @brief Returns task node into source @c runner
@@ -326,7 +345,13 @@ namespace ace::core {
              * @param coroutine Carrier's promise accessor.
              * @return Always @c true — the carrier always suspends.
              */
-            bool await_suspend(auto coroutine) { return _inner.await_suspend(coroutine); }
+            bool await_suspend(auto coroutine) {
+                _inner._coroutine.promise()._carrier = coroutine;
+                return _inner.await_suspend(coroutine);
+            }
+
+            /// @brief Stop forwarding cancellation before the carrier frame can retire.
+            ~carrier_suspend() override { _inner._coroutine.promise()._carrier = nullptr; }
 
             /// @brief No value produced.
             void await_resume() { }
@@ -389,7 +414,13 @@ namespace ace::core {
              * @param coroutine Carrier's promise accessor.
              * @return Always @c true — the carrier always suspends.
              */
-            bool await_suspend(auto coroutine) { return _inner.await_suspend(coroutine); }
+            bool await_suspend(auto coroutine) {
+                _inner._coroutine.promise()._carrier = coroutine;
+                return _inner.await_suspend(coroutine);
+            }
+
+            /// @brief Stop forwarding cancellation before the carrier frame can retire.
+            ~automaton_suspend() override { _inner._coroutine.promise()._carrier = nullptr; }
 
             /// @brief No value produced.
             void await_resume() { }
@@ -399,8 +430,9 @@ namespace ace::core {
          * @brief Returns task node into source @c runner
          * @param node Task node to be reattached into @c runner
          * @param local_runner_ptr Runner that requests reattach operation
+         * @param keep_router If true, defer channel router retirement until dequeue.
          */
-        static void reattach_impl(omni_node& node, const omni_runner local_runner_ptr);
+        static void reattach_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router = false);
 
         /**
          * @brief Returns task node into source @c runner
@@ -487,7 +519,7 @@ namespace ace::core {
     }
 
 
-    inline void runner::reattach_impl(omni_node& node, const omni_runner local_runner_ptr) {
+    inline void runner::reattach_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router) {
         using namespace nukes::detail::nodes;
         if (not node or not node->_data.is_exist()) [[unlikely]]
             throw std::runtime_error { "trying to 'reattach' idle context" };
@@ -498,10 +530,10 @@ namespace ace::core {
                 "which are not running at the 'ace::core::runner'"
             };
         target_runner_ptr.as<runner>()->acquire_runnable();
-        node->_data.release_router();
-        if (local_runner_ptr == target_runner_ptr)
+        if (not keep_router) node->_data.release_router();
+        if (local_runner_ptr == target_runner_ptr) {
             local_runner_ptr->_pool.push_node(node);
-        else if (not target_runner_ptr->push_insert_node(node)) {
+        } else if (not target_runner_ptr->push_insert_node(node)) {
             target_runner_ptr.as<runner>()->release_runnable();
             throw std::runtime_error { "failed to publish a reattached task" };
         }
@@ -628,6 +660,12 @@ namespace ace::core {
         if (const auto head = _pool.inspect_head()) [[likely]]
             head->_data.prefetch();
 
+        auto& promise = task_unit->_data._coroutine.promise();
+        if (promise._channel_parked) {
+            promise._channel_parked = false;
+            --_parked_channels;
+            task_unit->_data.release_router();
+        }
         // NOTE: Proceeding async
         task_unit->_data.awake(&touch_result);
 

@@ -88,7 +88,6 @@ TEST_F(queue_fixture, slab_mempool_destructor) {
             local_pool.free(extra);
         }
     }
-    SUCCEED();
 }
 
 // Verifies that enqueue followed by dequeue preserves FIFO order.
@@ -138,7 +137,6 @@ TEST_F(queue_fixture, queue_remove_node) {
     EXPECT_EQ(3, _queue.dequeue().value);
     EXPECT_TRUE(_queue.empty());
     EXPECT_EQ(nullptr, middle->owning_queue);
-    SUCCEED();
 }
 
 // Verifies that q_node::remove delegates to its owner and then becomes inert.

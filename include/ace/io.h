@@ -1499,7 +1499,7 @@ namespace ace::io::detail {
                 current = *static_cast<iovec**>(current->iov_base);
             }
 
-            return std::forward<buffer>(cl);
+            return cl;
         }
 
         /**
@@ -2204,8 +2204,11 @@ namespace ace::io::detail {
      */
     template <>
     inline std::string ace::io::buffer::as<std::string>() const {
-        std::string str;
         const iovec* current = _chunk_list_begin;
+        if (_hdr.msg_iovlen == 1 and current != nullptr)
+            return std::string(static_cast<const char*>(current->iov_base) + control_hdr_len, current->iov_len);
+        std::string str;
+        str.reserve(_total_len);
         for (size_t i =0; i < _hdr.msg_iovlen and current not_eq nullptr; ++i) {
             str.append(static_cast<char*>(current->iov_base) + control_hdr_len, current->iov_len);
             current = *static_cast<iovec**>(current->iov_base);
@@ -2220,14 +2223,12 @@ namespace ace::io::detail {
     template <>
     inline std::vector<std::byte> ace::io::buffer::as<std::vector<std::byte>>() const {
         std::vector<std::byte> buf;
+        buf.reserve(_total_len);
         const iovec* current = _chunk_list_begin;
         for (size_t i =0; i < _hdr.msg_iovlen and current not_eq nullptr; ++i) {
-            for (size_t j = 0; j < current->iov_len; ++j)
-                buf.push_back(
-                    std::forward<std::byte>(
-                        static_cast<std::byte*>(current->iov_base)[j + control_hdr_len]
-                    )
-                );
+            const auto* first = static_cast<const std::byte*>(current->iov_base) + control_hdr_len;
+            if (current->iov_len == 1) buf.push_back(*first);
+            else buf.insert(buf.end(), first, first + current->iov_len);
             current = *static_cast<iovec**>(current->iov_base);
         }
         return buf;

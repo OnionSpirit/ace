@@ -68,14 +68,21 @@ TEST_F(cutex_extra_fixture, proxy_double_capture) {
     (void)release;
 }
 
-// Verifies that releasing an already released proxy is a no-op.
-TEST_F(cutex_extra_fixture, proxy_double_sync) {
+ace::task verify_double_sync(ace::cutex& cutex, bool& released) {
     auto guard = ace::guard(cutex);
-    auto capture = guard.capture();
-    ASSERT_TRUE(capture.await_ready());
-    auto release = guard.release();
-    (void)release;
-    EXPECT_NO_THROW((void)guard.release());
+    co_await guard.sync();
+    EXPECT_THROW(static_cast<void>(guard.sync()), std::logic_error);
+    co_await guard.release();
+    released = true;
+}
+
+// Verifies duplicate sync throws and leaves the original capture releasable.
+TEST_F(cutex_extra_fixture, proxy_double_sync) {
+    bool released = false;
+    ace::schedule(verify_double_sync(cutex, released));
+    ace::run();
+    EXPECT_TRUE(released);
+    EXPECT_TRUE(ace::empty());
 }
 
 // Verifies that proxy destruction releases a capture for the next acquirer.

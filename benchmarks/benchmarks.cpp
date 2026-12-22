@@ -142,7 +142,7 @@ std::size_t legacy_weighted_select(
     return velocities.size();
 }
 
-ace::task pipe_roundtrip_worker(int read_fd, int write_fd, int count) {
+ace::task pipe_roundtrip_worker(int read_fd, int write_fd, int count, bool& complete) {
     std::string payload(256, 'x');
     for (int i = 0; i < count; ++i) {
         const int written = co_await ace::io::write_query(
@@ -154,6 +154,7 @@ ace::task pipe_roundtrip_worker(int read_fd, int write_fd, int count) {
         if (read != static_cast<int>(payload.size()))
             co_return;
     }
+    complete = true;
     co_return;
 }
 
@@ -700,10 +701,11 @@ static void bm_pipe_io_roundtrip(benchmark::State& state) {
             break;
         }
 
-        ace::schedule(pipe_roundtrip_worker(fds[0], fds[1], messages));
+        bool complete = false;
+        ace::schedule(pipe_roundtrip_worker(fds[0], fds[1], messages, complete));
         ace::run();
-        if (not ace::empty())
-            state.SkipWithError("Dispatcher not empty after io roundtrip");
+        if (not complete or not ace::empty())
+            state.SkipWithError("Incomplete pipe roundtrip");
 
         close(fds[0]);
         close(fds[1]);
@@ -1258,7 +1260,7 @@ static void bm_io_buffer_append_typed(benchmark::State& state) {
     for (auto _ : state) {
         benchmark::DoNotOptimize(data);
         ace::io::buffer buffer;
-        const bool appended = buffer.append(data);
+        bool appended = buffer.append(data);
         benchmark::DoNotOptimize(appended);
         benchmark::DoNotOptimize(buffer);
     }
@@ -1293,3 +1295,131 @@ static void bm_net_typed_query_construction(benchmark::State& state) {
     state.SetItemsProcessed(state.iterations() * 3);
 }
 BENCHMARK(bm_net_typed_query_construction)->Arg(16)->Arg(64)->Unit(benchmark::kNanosecond);
+
+namespace {
+// BM29 measures only materialization. The source and its chunk layout stay fixed.
+enum class conversion { text, bytes, clone };
+
+template <conversion Operation>
+void bm_buffer_materialize(benchmark::State& state) {
+    const auto bytes = static_cast<std::size_t>(state.range(0));
+    const auto chunks = static_cast<std::size_t>(state.range(1));
+    std::string part(bytes / chunks, 'x');
+    ace::io::buffer input;
+    for (std::size_t i = 0; i < chunks; ++i)
+        input.append(std::string_view(part));
+    if (input.len() != bytes) {
+        state.SkipWithError("Wrong source length");
+        return;
+    }
+    for (auto _ : state) {
+        if constexpr (Operation == conversion::clone) {
+            auto output = input.clone();
+            benchmark::DoNotOptimize(output);
+        } else {
+            using result = std::conditional_t<Operation == conversion::text,
+                                              std::string, std::vector<std::byte>>;
+            auto output = input.as<result>();
+            benchmark::DoNotOptimize(output);
+        }
+        benchmark::ClobberMemory();
+    }
+    state.SetBytesProcessed(state.iterations() * bytes);
+    state.counters["payload_bytes"] = bytes;
+}
+
+void materialize_sizes(benchmark::internal::Benchmark* bench) {
+    for (int bytes : {64, 4096, 1048576})
+        for (int chunks : {1, 16, 64}) bench->Args({bytes, chunks});
+}
+BENCHMARK_TEMPLATE(bm_buffer_materialize, conversion::text)->Apply(materialize_sizes);
+BENCHMARK_TEMPLATE(bm_buffer_materialize, conversion::bytes)->Apply(materialize_sizes);
+BENCHMARK_TEMPLATE(bm_buffer_materialize, conversion::clone)->Apply(materialize_sizes);
+
+// BM15 bounded variants. Rotate samples within 16-send blocks on a single runner so the
+// timing data needs no shared lock and can be compared with the old queues.
+template <std::size_t Capacity>
+ace::task send_bounded(ace::bus<int, Capacity>& channel, int count,
+                       std::vector<long long>& waits) {
+    for (int i = 0; i < count; ++i) {
+        if (i % 16 == (i / 16) % 16) {
+            const auto start = std::chrono::steady_clock::now();
+            co_await channel.pending_push(i);
+            waits.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count());
+        } else co_await channel.pending_push(i);
+    }
+}
+
+template <std::size_t Capacity>
+ace::task receive_bounded(ace::bus<int, Capacity>& channel, int count, long long& sum) {
+    for (int i = 0; i < count; ++i) sum += co_await channel.pull();
+}
+
+template <std::size_t Capacity>
+void bm_bounded_channel(benchmark::State& state) {
+    constexpr int total = 8192;
+    const int pairs = static_cast<int>(state.range(0));
+    const int count = total / pairs;
+    std::vector<long long> waits;
+    waits.reserve(total / 16);
+    double p95 = 0, p99 = 0;
+    for (auto _ : state) {
+        ace::bus<int, Capacity> channel;
+        long long sum = 0;
+        waits.clear();
+        for (int i = 0; i < pairs; ++i) {
+            ace::schedule(send_bounded(channel, count, waits));
+            ace::schedule(receive_bounded(channel, count, sum));
+        }
+        ace::run();
+        if (sum != 1LL * total * (count - 1) / 2 or waits.size() != total / 16) {
+            state.SkipWithError("Incomplete bounded delivery");
+            break;
+        }
+        state.PauseTiming();
+        std::ranges::sort(waits);
+        p95 += waits[waits.size() * 95 / 100];
+        p99 += waits[waits.size() * 99 / 100];
+        state.ResumeTiming();
+    }
+    if (state.iterations()) {
+        state.counters["p95_ns"] = p95 / state.iterations();
+        state.counters["p99_ns"] = p99 / state.iterations();
+    }
+    state.SetItemsProcessed(state.iterations() * total);
+}
+BENCHMARK_TEMPLATE(bm_bounded_channel, 1)->Arg(1)->Arg(4)->Arg(16);
+BENCHMARK_TEMPLATE(bm_bounded_channel, 16)->Arg(1)->Arg(4)->Arg(16);
+BENCHMARK_TEMPLATE(bm_bounded_channel, 1024)->Arg(1)->Arg(4)->Arg(16);
+
+ace::task waiting_receiver(ace::bus<int, 1>& channel, int& started) {
+    ++started;
+    static_cast<void>(co_await channel.pull());
+}
+
+ace::task cancel_receivers(ace::bus<int, 1>& channel, int count, int& canceled) {
+    std::vector<ace::core::async_handle<>> tasks;
+    tasks.reserve(count);
+    int started = 0;
+    for (int i = 0; i < count; ++i)
+        tasks.emplace_back(co_await ace::spawn(waiting_receiver(channel, started)));
+    while (started < count) co_await ace::suspend{};
+    for (auto& task : tasks) {
+        task.cancel();
+        if (not co_await task.join()) ++canceled;
+    }
+}
+
+void bm_channel_cancel_storm(benchmark::State& state) {
+    for (auto _ : state) {
+        ace::bus<int, 1> channel;
+        int canceled = 0;
+        ace::schedule(cancel_receivers(channel, state.range(0), canceled));
+        ace::run();
+        if (canceled != state.range(0)) state.SkipWithError("Lost cancellation");
+    }
+    state.SetItemsProcessed(state.iterations() * state.range(0));
+}
+BENCHMARK(bm_channel_cancel_storm)->Arg(1)->Arg(16)->Arg(128);
+} // namespace

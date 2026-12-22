@@ -189,3 +189,194 @@ TEST_F(nukes_concurrency_fixture, dynamic_queue_move_transfers_ownership) {
 }
 
 } // namespace
+
+#include <memory>
+#include <nukes/bounded/mpmc_queue.h>
+#include <nukes/bounded/mpsc_queue.h>
+#include <nukes/bounded/spsc_queue.h>
+
+namespace {
+template <typename queue_t>
+void check_bounded_move_only() {
+    queue_t queue;
+    auto first = std::make_unique<int>(41);
+    auto second = std::make_unique<int>(42);
+    ASSERT_TRUE(queue.push(std::move(first)));
+    ASSERT_FALSE(queue.push(std::move(second)));
+    // Failed reservation must retain the value for a later retry.
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(*second, 42);
+    std::unique_ptr<int> output;
+    ASSERT_TRUE(queue.pop(output));
+    EXPECT_EQ(*output, 41);
+    ASSERT_TRUE(queue.push(std::move(second)));
+    ASSERT_TRUE(queue.pop(output));
+    EXPECT_EQ(*output, 42);
+    EXPECT_FALSE(queue.pop(output));
+}
+
+// Verifies capacity-one queues preserve a move-only input across failed pushes and reuse.
+TEST_F(nukes_concurrency_fixture, bounded_move_only_capacity_one) {
+    check_bounded_move_only<nukes::bounded::spsc_queue<std::unique_ptr<int>, 1>>();
+    check_bounded_move_only<nukes::bounded::mpsc_queue<std::unique_ptr<int>, 1>>();
+    check_bounded_move_only<nukes::bounded::mpmc_queue<std::unique_ptr<int>, 1>>();
+}
+
+template <typename queue_t>
+void check_bounded_parallel() {
+    queue_t queue;
+    constexpr int count = 12000;
+    std::array<std::atomic<int>, count> seen {};
+    std::atomic<int> consumed {};
+    std::atomic<bool> stop {};
+    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    auto expired = [&] {
+        if (std::chrono::steady_clock::now() > deadline)
+            stop.store(true);
+        return stop.load();
+    };
+    std::array<std::thread, 4> workers;
+    for (int p = 0; p < 2; ++p) {
+        workers[p] = std::thread([&, p] {
+            for (int i = p; i < count; i += 2) {
+                auto value = std::make_unique<int>(i);
+                while (not queue.push(std::move(value))) {
+                    if (expired()) return;
+                    std::this_thread::yield();
+                }
+            }
+        });
+        workers[p + 2] = std::thread([&] {
+            while (consumed.load() < count) {
+                std::unique_ptr<int> value;
+                if (queue.pop(value)) {
+                    // A publication race can expose an unassigned or reused slot.
+                    if (not value) { stop.store(true); return; }
+                    if (*value < 0 or *value >= count) { stop.store(true); return; }
+                    ++seen[*value];
+                    ++consumed;
+                } else {
+                    if (expired()) return;
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    ASSERT_FALSE(stop.load());
+    ASSERT_EQ(consumed.load(), count);
+    for (const auto& visits : seen) EXPECT_EQ(visits.load(), 1);
+}
+
+// Verifies slot publication and recycling with simultaneous producers and consumers.
+TEST_F(nukes_concurrency_fixture, bounded_mpmc_publication_and_exact_once) {
+    check_bounded_parallel<nukes::bounded::mpmc_queue<std::unique_ptr<int>, 1>>();
+    check_bounded_parallel<nukes::bounded::mpmc_queue<std::unique_ptr<int>, 16>>();
+}
+
+// Verifies bounded MPSC publication, producer FIFO and full-capacity retries.
+TEST_F(nukes_concurrency_fixture, bounded_mpsc_publication_and_fifo) {
+    nukes::bounded::mpsc_queue<std::unique_ptr<int>, 16> queue;
+    constexpr int per_producer = 6000;
+    std::array<std::thread, 2> producers;
+    std::atomic<bool> stop {};
+    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    for (int p = 0; p < 2; ++p) producers[p] = std::thread([&, p] {
+        for (int n = 0; n < per_producer; ++n) {
+            auto value = std::make_unique<int>(p * per_producer + n);
+            while (not queue.push(std::move(value))) {
+                if (stop.load()) return;
+                std::this_thread::yield();
+            }
+        }
+    });
+    std::array<int, 2> next {};
+    bool valid = true;
+    for (int received = 0; received < 2 * per_producer;) {
+        std::unique_ptr<int> value;
+        if (queue.pop(value)) {
+            if (not value) { valid = false; break; }
+            if (*value < 0 or *value >= 2 * per_producer) { valid = false; break; }
+            const int p = *value / per_producer;
+            if (*value % per_producer != next[p]++) { valid = false; break; }
+            ++received;
+        } else if (std::chrono::steady_clock::now() >= deadline) {
+            valid = false;
+            break;
+        }
+    }
+    stop.store(true);
+    for (auto& producer : producers) producer.join();
+    EXPECT_TRUE(valid);
+    EXPECT_EQ(next[0], per_producer);
+    EXPECT_EQ(next[1], per_producer);
+}
+}
+
+namespace {
+struct bounded_live_payload {
+    static inline int live = 0;
+    bounded_live_payload() { ++live; }
+    ~bounded_live_payload() { --live; }
+};
+
+// Verifies static and runtime queue storage destroys every live payload at teardown.
+TEST_F(nukes_concurrency_fixture, bounded_storage_releases_payloads) {
+    ASSERT_EQ(bounded_live_payload::live, 0);
+    {
+        nukes::bounded::spsc_queue<bounded_live_payload, 4> a;
+        nukes::bounded::mpsc_queue<bounded_live_payload, 4> b;
+        nukes::bounded::mpmc_queue<bounded_live_payload, 4> c;
+        nukes::bounded::spsc_queue<bounded_live_payload> d(8);
+        nukes::bounded::mpsc_queue<bounded_live_payload> e(8);
+        nukes::bounded::mpmc_queue<bounded_live_payload> f(8);
+        // Both storage modes own default-constructed payloads even when empty.
+        EXPECT_EQ(bounded_live_payload::live, 36);
+    }
+    EXPECT_EQ(bounded_live_payload::live, 0);
+}
+}
+
+namespace {
+struct throwing_bounded_payload {
+    throwing_bounded_payload() { throw std::runtime_error("payload construction"); }
+};
+template <template <typename, nukes::detail::constants::hword, nukes::detail::constants::hword> class queue_t>
+void check_runtime_bounded_contract() {
+    queue_t<int, 0, 8> queue(3);
+    EXPECT_TRUE(queue.empty());
+    // Logical capacity stays three although the physical ring has four slots.
+    for (int round = 0; round < 100; ++round) {
+        for (int i = 0; i < 3; ++i) ASSERT_TRUE(queue.push(round * 3 + i));
+        EXPECT_FALSE(queue.push(-1));
+        EXPECT_FALSE(queue.empty());
+        for (int i = 0; i < 3; ++i) {
+            int value = -1;
+            ASSERT_TRUE(queue.pop(value));
+            EXPECT_EQ(value, round * 3 + i);
+        }
+        EXPECT_TRUE(queue.empty());
+    }
+    EXPECT_THROW((queue_t<int, 0, 8>(0)), std::invalid_argument);
+    EXPECT_THROW((queue_t<throwing_bounded_payload, 0, 8>(3)), std::runtime_error);
+    EXPECT_THROW((queue_t<throwing_bounded_payload, 1, 8>()), std::runtime_error);
+}
+
+// Verifies non-power-of-two logical capacity, empty snapshots and constructor exceptions.
+TEST_F(nukes_concurrency_fixture, bounded_runtime_capacity_and_construction_errors) {
+    check_runtime_bounded_contract<nukes::bounded::spsc_queue>();
+    check_runtime_bounded_contract<nukes::bounded::mpsc_queue>();
+    check_runtime_bounded_contract<nukes::bounded::mpmc_queue>();
+}
+
+struct alignas(128) bounded_aligned_payload { int value {}; };
+// Verifies queue payload alignment follows the type even with the default alignment argument.
+TEST_F(nukes_concurrency_fixture, bounded_overaligned_payload) {
+    nukes::bounded::mpmc_queue<bounded_aligned_payload, 1> queue;
+    bounded_aligned_payload input { 9 };
+    bounded_aligned_payload output;
+    ASSERT_TRUE(queue.push(std::move(input)));
+    ASSERT_TRUE(queue.pop(output));
+    EXPECT_EQ(output.value, 9);
+}
+}

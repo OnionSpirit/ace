@@ -1143,7 +1143,7 @@ template <
 //
 ace::promise<async_return>
 operator >> (sender_t&& sender, ace::core::async<async_return, async_promise_rule_t>(responder)(async_input)) {
-    return compose(std::forward<sender_t>(sender), responder);
+    return ace::core::compose(std::forward<sender_t>(sender), responder);
 }
 
 
@@ -1155,7 +1155,7 @@ template <
 //
 ace::promise<async_return>
 operator >> (sender_t&& sender, ace::core::async<async_return, async_promise_rule_t>(responder)()) {
-    return compose(std::forward<sender_t>(sender), responder);
+    return ace::core::compose(std::forward<sender_t>(sender), responder);
 }
 
 
@@ -1166,7 +1166,7 @@ template <
 //
 ace::promise<foo_return>
 operator >> (sender_t&& sender, foo_return(responder)(foo_input)) {
-    return compose(std::forward<sender_t>(sender), responder);
+    return ace::core::compose(std::forward<sender_t>(sender), responder);
 }
 
 
@@ -1177,7 +1177,7 @@ template <
 //
 ace::promise<foo_return>
 operator >> (sender_t&& sender, foo_return(responder)()) {
-    return compose(std::forward<sender_t>(sender), responder);
+    return ace::core::compose(std::forward<sender_t>(sender), responder);
 }
 
 
@@ -1190,7 +1190,7 @@ template <
 )
 //
 auto operator >> (sender_t&& sender, callable_t&& responder) {
-    return compose(std::forward<sender_t>(sender), std::forward<callable_t>(responder));
+    return ace::core::compose(std::forward<sender_t>(sender), std::forward<callable_t>(responder));
 }
 
 
@@ -1203,7 +1203,7 @@ template <
 )
 //
 auto operator >> (sender_t&& sender, callable_t&& responder) {
-    return compose(std::forward<sender_t>(sender), std::forward<callable_t>(responder));
+    return ace::core::compose(std::forward<sender_t>(sender), std::forward<callable_t>(responder));
 }
 
 #undef ACE_COMPOSE_MEMBERS_ASSERT

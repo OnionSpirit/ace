@@ -181,3 +181,20 @@ TEST_F(runner_fixture, polling_declined_redirect_retains_source_load) {
     EXPECT_EQ(1u, observed);
     EXPECT_EQ(0u, runner.load());
 }
+
+// Verifies direct yank can park and wake a channel without TLS runner setup.
+TEST_F(runner_fixture, direct_yank_parks_channel_on_its_owner) {
+    ace::core::runner owner;
+    ace::bus<int> channel;
+    int observed = 0;
+    auto receive = [](ace::bus<int>& input, int& value) -> ace::task {
+        value = co_await input.pull();
+    };
+    owner.attach(receive(channel, observed));
+    ASSERT_TRUE(owner.yank());
+    EXPECT_EQ(0u, owner.load());
+    ASSERT_TRUE(channel.push(19));
+    EXPECT_TRUE(owner.yank());
+    EXPECT_EQ(19, observed);
+    EXPECT_EQ(0u, owner.load());
+}

@@ -175,33 +175,42 @@ ace::automaton<int> delayed_sequence(int a, int b, int c, int d) {
     co_return d;
 }
 
-ace::task race_automaton_pings(ace::bus<int>& result) {
+ace::task race_automaton_pings(ace::bus<int>& result, bool force_terminal = false) {
     auto first = co_await ace::spawn(delayed_sequence(10, 20, 30, 40));
     auto second = co_await ace::spawn(delayed_sequence(100, 200, 300, 400));
 
-    int collected = 0;
-    auto record = [&result, &collected](std::optional<int> value) -> std::optional<int> {
+    int left = 0, right = 0;
+    auto record = [&result](int& count, std::optional<int> value) {
         if (value) {
             result << *value;
-            ++collected;
+            ++count;
         }
         return value;
     };
+    auto record_left = [&](std::optional<int> value) { return record(left, value); };
+    auto record_right = [&](std::optional<int> value) { return record(right, value); };
 
-    while (collected < 8) {
-        if (first.done()) {
-            if (auto value = co_await second.ping()) {
-                result << *value;
-                ++collected;
-            }
-        } else if (second.done()) {
-            if (auto value = co_await first.ping()) {
-                result << *value;
-                ++collected;
-            }
-        } else {
-            co_await (first.ping() >> record or second.ping() >> record);
+    if (force_terminal) {
+        for (int i = 0; i < 3; ++i) {
+            record_left(co_await first.ping());
+            record_right(co_await second.ping());
         }
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (not first.done() or not second.done()) {
+            if (std::chrono::steady_clock::now() >= limit) {
+                ADD_FAILURE() << "Both terminal values must become available";
+                co_return;
+            }
+            co_await ace::suspend{};
+        }
+        record_right(co_await second.ping());
+    }
+    // done() reports completion, not consumption. A completed automaton can
+    // still have its terminal value pending, and repeated ping can replay it.
+    while (left + right < 8) {
+        if (left == 4) record_right(co_await second.ping());
+        else if (right == 4) record_left(co_await first.ping());
+        else co_await (first.ping() >> record_left or second.ping() >> record_right);
     }
 }
 
@@ -231,7 +240,9 @@ TEST_F(cross_mechanic_fixture, cancel_spawned_with_channel) {
     EXPECT_EQ(1, values[0]);
     // A second 1 is the failed-join marker; marker 2 would mean pull resumed.
     EXPECT_EQ(1, values[1]);
-    EXPECT_EQ(nullptr, channel._waiters.pop_node());
+    // A canceled consumer cannot intercept a subsequent value.
+    channel << std::string{"after cancel"};
+    EXPECT_EQ((std::vector<std::string>{"after cancel"}), fetch(channel));
 }
 
 // Verifies timeout composition used as the bounded side of a channel race.
@@ -407,7 +418,18 @@ TEST_F(cross_mechanic_fixture, or_ping_automaton_loop_no_value_loss) {
     for (const int value : values)
         expected.erase(value);
     // Order is nondeterministic, so set exhaustion checks exact membership.
-    EXPECT_TRUE(expected.empty());
+    EXPECT_TRUE(expected.empty()) << ::testing::PrintToString(values);
+}
+
+// Verifies an unread terminal value survives when both streams have already finished.
+TEST_F(cross_mechanic_fixture, completed_stream_still_has_unread_terminal_value) {
+    ace::bus<int> result;
+    ace::schedule(race_automaton_pings(result, true));
+    ace::run();
+    const auto values = fetch(result);
+    ASSERT_EQ(8u, values.size());
+    EXPECT_EQ(400, values[6]);
+    EXPECT_EQ(40, values[7]);
 }
 
 } // namespace

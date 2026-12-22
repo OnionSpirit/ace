@@ -2,7 +2,7 @@
 id: "testing:IH4"
 source_id: "IH4"
 kind: "coverage"
-status: "Решено"
+status: Решено
 source_status: "✅"
 priority: "Не указан"
 source_document: "agents/TESTING.md"
@@ -26,3 +26,10 @@ prompt: "{{vault}}/{{file}}"
 - **Пункт:** `IH4` — `hanged_command_pool_capture`.
 - **Критерий:** capture() из пула возвращает команду.
 - **Статус в архивном плане:** ✅.
+
+## Brainstorm — утверждённый план и результат
+
+Пользователь утвердил весь план, включая новые баги.
+
+- [x] См. [[../issues/B65]]. Заменить пустые проверки на счётчики lifetime, capture байтов console, defaults и очистку команды, обязательный захват ресурсов и metadata. Проверки в io_any, io_hanged, console, context, promise_traits, queue и runner.
+- [x] Проверка всех 487 GTests с shuffle в одном процессе прошла 10 раз под ASan+UBSan и 3 раза под TSan на хосте с io_uring.

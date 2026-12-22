@@ -393,4 +393,167 @@ TEST_F(compose_extra_fixture, operator_pipe) {
     EXPECT_EQ(42, values[0]);
 }
 
+
+// A saved pipe owns its temporary pull operation and move-only capturing callable.
+TEST_F(compose_extra_fixture, saved_pipe_owns_temporary_operands) {
+    ace::bus<int> input;
+    int result = 0;
+    auto run = [&]() -> ace::task {
+        auto operation = input.pull() >> [offset = std::make_unique<int>(40)](int value) {
+            return value + *offset;
+        };
+        co_await ace::suspend{};
+        result = co_await operation;
+    };
+    runner.attach(run());
+    drain();
+    input << 2;
+    drain();
+    EXPECT_EQ(result, 42);
+}
+
+// Binary and variadic compositions transfer move-only payloads to their consumer.
+TEST_F(compose_extra_fixture, compositions_move_results) {
+    ace::bus<std::unique_ptr<int>> a, b, c;
+    int result = 0;
+    auto run = [&]() -> ace::task {
+        auto pair = co_await (a.pull() and b.pull());
+        result += *std::get<0>(pair) + *std::get<1>(pair);
+        auto race = co_await (a.pull() or b.pull() or c.pull());
+        static_assert(std::same_as<decltype(race), std::variant<std::unique_ptr<int>>>);
+        result += *std::get<0>(race);
+        auto binary = co_await (a.pull() or b.pull());
+        std::visit([&](auto& value) { result += *value; }, binary);
+        auto triple = co_await (a.pull() and b.pull() and c.pull());
+        result += *std::get<0>(triple) + *std::get<1>(triple) + *std::get<2>(triple);
+    };
+    runner.attach(run());
+    drain();
+    a << std::make_unique<int>(1);
+    b << std::make_unique<int>(2);
+    drain();
+    c << std::make_unique<int>(3);
+    drain();
+    a << std::make_unique<int>(4);
+    drain();
+    a << std::make_unique<int>(5);
+    b << std::make_unique<int>(6);
+    c << std::make_unique<int>(7);
+    drain();
+    EXPECT_EQ(result, 28);
+}
+
+
+struct counted_ready : ace::core::traits::future_traits<counted_ready> {
+    IMPORT_FUTURE_ENV(counted_ready)
+    int& starts;
+    explicit counted_ready(int& count) : starts(count) {}
+    bool await_ready() override { ++starts; return true; }
+    bool await_suspend(auto) { return false; }
+    int await_resume() { return 1; }
+};
+
+// Allocation failures cancel observers published before a later observer allocation fails.
+TEST_F(compose_extra_fixture, publication_failure_cancels_observers) {
+    const auto saved_limit = ace::cfg::g_config._max_allocation_size;
+    const bool saved_breach = ace::cfg::g_config._breach_memory_limit;
+    int failures = 0;
+    for (int mode = 0; mode < 4; ++mode) {
+        for (std::size_t allowance = 128; allowance <= 4096; allowance += 128) {
+            int starts = 0;
+            bool failed = false;
+            auto run = [&]() -> ace::task {
+                counted_ready a(starts), b(starts), c(starts);
+                auto& arena = ace::core::arena::get_instance();
+                ace::cfg::g_config._max_allocation_size = arena.stats().in_use_bytes + allowance;
+                ace::cfg::g_config._breach_memory_limit = false;
+                try {
+                    if (mode == 0) co_await (a and b);
+                    if (mode == 1) co_await (a or b);
+                    if (mode == 2) co_await (a and b and c);
+                    if (mode == 3) co_await (a or b or c);
+                } catch (const std::bad_alloc&) {
+                    failed = true;
+                }
+                ace::cfg::g_config._max_allocation_size = saved_limit;
+                ace::cfg::g_config._breach_memory_limit = saved_breach;
+            };
+            runner.attach(run());
+            drain();
+            if (failed) {
+                ++failures;
+                // Published observers must be canceled before touching unwound operand storage.
+                EXPECT_EQ(starts, 0);
+            }
+        }
+    }
+    EXPECT_GT(failures, 0);
+}
+
+
+struct rvalue_responder {
+    int operator()(int value) && { return value + 1; }
+    int operator()(int) & = delete;
+};
+
+int increment_pipe_value(int value) { return value + 1; }
+ace::async<int> increment_pipe_async(int value) { co_return value + 1; }
+
+// Rvalue-only callables and explicitly selected function overloads retain their interfaces.
+TEST_F(compose_extra_fixture, pipe_preserves_responder_category_and_templates) {
+    ace::bus<int> input;
+    int result = 0;
+    auto run = [&]() -> ace::task {
+        result += co_await (input.pull() >> rvalue_responder{});
+        using sender_t = decltype(input.pull());
+        result += co_await ace::core::compose<sender_t, int, int>(input.pull(), increment_pipe_value);
+        result += co_await ace::core::compose<sender_t, int, int, ace::core::lazy_rule>(
+            input.pull(), increment_pipe_async);
+    };
+    runner.attach(run());
+    drain();
+    for (int value : {1, 2, 3}) {
+        input << value;
+        drain();
+    }
+    EXPECT_EQ(result, 9);
+}
+
+// A void winner in a mixed variadic race produces the explicit monostate alternative.
+TEST_F(compose_extra_fixture, mixed_variadic_or_reports_void_winner) {
+    ace::bus<int> first, middle, last;
+    bool observed_void = false;
+    auto run = [&]() -> ace::task {
+        auto value = co_await (first.pull() or wait_for_input(middle) or last.pull());
+        observed_void = std::holds_alternative<std::monostate>(value);
+    };
+    runner.attach(run());
+    drain();
+    middle << 1;
+    drain();
+    EXPECT_TRUE(observed_void);
+}
+
+
+struct immovable_pipe_input : ace::core::traits::future_traits<immovable_pipe_input> {
+    IMPORT_FUTURE_ENV(immovable_pipe_input)
+    immovable_pipe_input() = default;
+    immovable_pipe_input(const immovable_pipe_input&) = delete;
+    immovable_pipe_input(immovable_pipe_input&&) = delete;
+    bool await_ready() override { return true; }
+    bool await_suspend(auto) { return false; }
+    int await_resume() { return 41; }
+};
+
+// A directly awaited immovable temporary remains alive through its full expression.
+TEST_F(compose_extra_fixture, pipe_borrows_immovable_temporary) {
+    int result = 0;
+    auto run = [&]() -> ace::task {
+        result = co_await (immovable_pipe_input{} >> rvalue_responder{});
+    };
+    runner.attach(run());
+    drain();
+    EXPECT_EQ(result, 42);
+}
+
 } // namespace

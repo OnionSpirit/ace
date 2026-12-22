@@ -1704,7 +1704,7 @@ namespace ace::io::detail {
          */
         static task pending_close(const int fd) noexcept {
             if (const int res = co_await close_query{fd}; res < 0)
-                std::cerr << strerror(res) << std::endl;
+                std::cerr << strerror(-res) << std::endl;
         }
 
         /**

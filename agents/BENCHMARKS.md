@@ -963,3 +963,29 @@ Baseline `849f932` и версия с переносом control router в rules
 | `bm_kernel_deferred_submission` | ms | 0.5032 | 0.5051 | +0.4% |
 
 Артефакты `/tmp/ace-todo-benchmark-before.json` и `/tmp/ace-todo-benchmark-after.json`. Параметры `--benchmark_min_time=0.05s --benchmark_repetitions=5`.
+
+## Повтор после глубокого ревью корректности — 2026-12-22
+
+Baseline `bbc89e1` и версия с исправлениями runner, composition, I/O и entry. GCC 16.2.1, release C++23 `-O3 -DNDEBUG`, Google Benchmark 1.8.4, AMD Ryzen 5 7500F, CPU 0–7, governor powersave. 17 вариантов × 5 повторов на каждом бинарнике, без ошибок. Медианы wall time; все изменения укладываются в ±10%, наибольшая разница — spawn join (+9,5%), далее проверяется на этапе оптимизации. Одна серия не даёт основания оценивать устойчивую регрессию.
+
+| Сценарий | Ед. | До | После | Δ времени |
+|---|---|---:|---:|---:|
+| `bm_cutex_race_capture` | ms | 531.6 | 547.6 | +3.0% |
+| `bm_cutex_race_sync` | ms | 284.4 | 290.6 | +2.2% |
+| `bm_spawn_cancel` | ms | 0.00891 | 0.009393 | +5.4% |
+| `bm_multi_runner_cutex` | ms | 2.332 | 2.44 | +4.6% |
+| `bm_channel_push_pull` | ms | 4.609 | 4.623 | +0.3% |
+| `bm_spawn_join` | ms | 2.664 | 2.918 | +9.5% |
+| `bm_compose_and` | ms | 1.829 | 1.849 | +1.1% |
+| `bm_compose_or` | ms | 1.655 | 1.671 | +1.0% |
+| `bm_schedule_throughput/1` | ms | 17.02 | 17.26 | +1.4% |
+| `bm_schedule_throughput/4` | ms | 26.86 | 26.32 | -2.0% |
+| `bm_pipe_io_roundtrip` | ms | 52.31 | 53.37 | +2.0% |
+| `bm_channel_pending_push` | ms | 1.401 | 1.381 | -1.4% |
+| `bm_reattach_migration` | ms | 10.92 | 11.06 | +1.3% |
+| `bm_spawn_fire_forget` | ms | 6.46 | 6.44 | -0.3% |
+| `bm_automaton_ping` | ms | 7.67 | 7.627 | -0.6% |
+| `bm_compose_variadic` | ms | 2.93 | 2.926 | -0.1% |
+| `bm_kernel_deferred_submission` | ms | 0.4893 | 0.4947 | +1.1% |
+
+Артефакты `/tmp/ace-bug-benchmark-before.json`, `/tmp/ace-bug-benchmark-after.json`.

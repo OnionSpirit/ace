@@ -83,7 +83,8 @@ auto co_main(int argc, char** argv) -> ace::entry {
 
 `ace::entry` является async-результатом с `entry_result::code`. Конкретный режим
 entry выбирается Meson option `ace_entry`; fallback executable проверяется
-отдельным tooling test, когда этот режим включён.
+отдельным tooling test, когда этот режим включён. Успешный co_return задаёт
+код процесса, необработанное исключение или отмена возвращают EXIT_FAILURE.
 
 ### Конфигурация
 
@@ -203,6 +204,11 @@ Variadic chains из трёх и более operands представлены
 `or_await_composed`/`and_await_composed`. Для capturing обычного callable в
 `operator>>` forwarded результат принимается по значению или `const&`, но не по
 изменяемой `T&`.
+Результаты composition могут быть move-only. Variadic OR использует уникальные
+типы variant, а победа void-operation выбирает `std::monostate` при смешанных
+типах. При частичной публикации observers и исключении уже созданные handle
+отменяются. Pipe хранит movable rvalue-операнды и сохраняет категорию callable;
+время жизни заимствованных operands ограничивает время жизни операции.
 
 ## Управление задачами
 
@@ -226,6 +232,12 @@ Variadic chains из трёх и более operands представлены
 `async_handle`. `include/ace/futures/post.h` использует front queue для
 приоритетного запуска. Typed async поддерживается runner carrier path; valued
 `join()` возвращает `std::optional<T>`.
+
+Carrier привязывается к runner, которому передали исходную typed задачу или
+automaton. Пустая задача отклоняется до доступа к promise. Перемещение runner
+перепривязывает queued tasks; moved-from runner получает пустую insertion queue.
+Уничтожение runner освобождает его runnable nodes. Перемещение и уничтожение
+требуют синхронизации с producers и завершения внешних регистраций.
 
 ```cpp
 ace::async<int> calculate() {
@@ -398,7 +410,7 @@ cancelable `net::recv_query` через io_uring; они не выполняют
 ## Файлы и консоль
 
 `include/ace/fs.h` определяет move-consuming `ace::fs::file`, async open queries и
-`file_link`. Чтение через file_link продвигает общую позицию FD;
+`file_link`. Чтение и запись через file_link продвигают общую позицию FD;
 низкоуровневый read_query сохраняет explicit/default-offset semantics (B86).
 `open_rdonly`, `open_wronly` и `open_rewrite` возвращают query;
 `open_rewrite` использует truncate semantics. Self-move assignment `fs::file`
@@ -509,6 +521,9 @@ Rejected observer остаётся у вызывающего и не получ�
 query возвращает эту ошибку без suspension; outcast сам завершает command через
 обычный cleanup/error handler. Query accounting меняется только после принятия
 запроса.
+Сборка iovec для file/socket outcast выполняется до захвата command и передачи
+ему буфера. Blocking fallback вне runner сохраняет код ошибки с отрицательным
+знаком errno.
 
 Iovec storage использует общую arena. Большие physical chunks обслуживаются
 transient path. Публичные byte lengths остаются `size_t` до kernel boundary;

@@ -217,6 +217,28 @@ TEST_F(context_fixture, await_resume_void) {
     EXPECT_TRUE(status.finished());
 }
 
+// An empty or moved-from async is detectable and cannot be observed or awaited.
+TEST_F(context_fixture, empty_async_rejects_observation_and_await) {
+    ace::task empty;
+    EXPECT_FALSE(empty.is_resumable());
+    EXPECT_THROW(empty.observe(), std::invalid_argument);
+    auto source = completed_task();
+    auto moved = std::move(source);
+    EXPECT_THROW(source.await_ready(), std::invalid_argument);
+
+    bool caught = false;
+    auto await_empty = [](ace::task& operation, bool& result) -> ace::task {
+        try {
+            co_await operation;
+        } catch (const std::invalid_argument&) {
+            result = true;
+        }
+    };
+    ace::schedule(await_empty(empty, caught));
+    ace::run();
+    EXPECT_TRUE(caught);
+}
+
 // Verifies typed await_resume transfers ownership of the exact value returned by the coroutine.
 TEST_F(context_fixture, await_resume_typed) {
     auto produce = [](std::unique_ptr<int> value) -> ace::async<std::unique_ptr<int>> {

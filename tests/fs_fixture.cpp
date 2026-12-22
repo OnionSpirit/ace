@@ -360,6 +360,7 @@ ace::task controlled_file_output() {
     const auto operation = kernel_ring_fixture::submitted(0);
     EXPECT_EQ(IORING_OP_WRITEV, operation.opcode);
     EXPECT_EQ(42, operation.fd);
+    EXPECT_EQ(UINT64_MAX, operation.off);
     EXPECT_EQ(2u, operation.len);
     // Inspect the borrowed iovecs before completion releases the outcast command.
     if (operation.opcode == IORING_OP_WRITEV and operation.len == 2) {
@@ -549,3 +550,31 @@ TEST_F(fs_fixture, file_self_move_still_opens_original_path) {
 }
 
 } // namespace
+
+namespace {
+ace::task write_one_file_byte(ace::fs::file_link& file, std::string_view byte) {
+    file.write(std::move(byte));
+    co_return;
+}
+
+// Verifies separately completed writes advance the shared regular-file position.
+TEST_F(fs_fixture, sequential_output_advances_file_position) {
+    const int error = -ace::services::kernel_controller::initialization_error();
+    if (error == EPERM or error == EACCES or error == ENOSYS or error == EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable: " << std::strerror(error);
+    ASSERT_EQ(0, error);
+    temporary_fs_path temporary;
+    const int fd = ::open(temporary.path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
+    ASSERT_GE(fd, 0);
+    ace::fs::file_link file{fd, true};
+    ace::schedule(write_one_file_byte(file, "A"));
+    ace::run();
+    ace::schedule(write_one_file_byte(file, "B"));
+    ace::run();
+    EXPECT_EQ(2, ::lseek(fd, 0, SEEK_CUR));
+    char bytes[2] {};
+    EXPECT_EQ(2, ::pread(fd, bytes, 2, 0));
+    EXPECT_EQ("AB", std::string_view(bytes, 2));
+    EXPECT_EQ(0, ::close(fd));
+}
+}

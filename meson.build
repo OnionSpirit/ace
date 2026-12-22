@@ -335,9 +335,50 @@ if tests_enabled
             'ace_entry.fallback',
             python,
             args: sanitized_test_runner_args + [python, files('tests/check_entry_fallback.py')[0], entry_fallback_executable],
-            depends: [entry_fallback_executable],
+            depends: [entry_fallback_executable, test_executable],
             suite: ['ace', 'sanitizer'],
         )
+        entry_result_executable = executable(
+            'ace_entry_result',
+            'tests/entry_result.cpp',
+            cpp_args: compile_args,
+            link_args: coverage_link_args,
+            dependencies: [ace_dep],
+            override_options: [
+                'debug=true',
+                'optimization=0',
+            ] + test_sanitizer_options,
+        )
+        foreach entry_case : [['result', ['37']], ['failure', ['1', 'early']], ['delayed_failure', ['1', 'delayed']]]
+            test(
+                'ace_entry.' + entry_case[0],
+                python,
+                args: sanitized_test_runner_args + [python, files('tests/check_entry_fallback.py')[0], entry_result_executable] + entry_case[1],
+                depends: [entry_result_executable, test_executable],
+                suite: ['ace', 'sanitizer'],
+            )
+        endforeach
+        entry_noarg_executable = executable(
+            'ace_entry_noarg',
+            'tests/entry_result.cpp',
+            cpp_args: compile_args + ['-DACE_TEST_ENTRY_NOARG'],
+            link_args: coverage_link_args,
+            dependencies: [ace_dep],
+            override_options: [
+                'debug=true',
+                'optimization=0',
+            ] + test_sanitizer_options,
+        )
+        foreach entry_case : [['result', '37'], ['failure', '1'], ['delayed_failure', '1']]
+            test(
+                'ace_entry.noarg_' + entry_case[0],
+                python,
+                args: sanitized_test_runner_args + [python, files('tests/check_entry_fallback.py')[0], entry_noarg_executable, entry_case[1]],
+                env: ['ACE_TEST_ENTRY_CASE=' + entry_case[0]],
+                depends: [entry_noarg_executable, test_executable],
+                suite: ['ace', 'sanitizer'],
+            )
+        endforeach
     endif
 
 endif

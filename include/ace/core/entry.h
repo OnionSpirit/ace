@@ -2,9 +2,9 @@
  * @file entry.h
  * @brief ACE entry point — supports both `main()` and `co_main()`.
  *
- * @details The behaviour depends on the meson build option `entry_mode`:
+ * @details The behaviour depends on the Meson build option `ace_entry`:
  *
- *  `-Dentry_mode=weak` (default — flexible mode):
+ *  `-Dace_entry=true` (flexible mode):
  *  The library injects a WEAK `main()` that bootstraps the runtime and
  *  calls `co_main()`.  The WEAK attribute lets the user override with
  *  their own `main()` whenever they prefer manual scheduling.
@@ -13,10 +13,10 @@
  *  |---------------------|-----------------|
  *  | Only `main()`       | OK              |
  *  | Only `co_main()`    | OK              |
- *  | Neither             | link error      |
+ *  | Neither             | exit 126        |
  *  | Both                | OK (not caught) |
  *
- *  `-Dentry_mode=none` (traditional mode):
+ *  `-Dace_entry=false` (default; traditional mode):
  *  The library provides NO `main()`.  The user MUST define `int main()`
  *  themselves.  `co_main()` is still declared but never called.
  *
@@ -29,7 +29,7 @@
  * @code{.cpp}
  * #include <ace/ace.h>
  *
- * ace::async<int> co_main(int argc, char** argv) {
+ * ace::entry co_main(int argc, char** argv) {
  *     co_await ace::futures::timeout(500ms);
  *     co_return 0;
  * }
@@ -106,8 +106,7 @@ namespace ace {
  *
  * Called by the injected `main()` inside the framework library.
  * Must be defined by the user when using @c co_main mode.
- * Declaration is non-weak so that an undefined-reference link error
- * fires when the user forgot to define it ("neither" detection).
+ * A weak fallback reports a missing co_main and returns 126.
  */
 auto co_main() -> ace::entry;
 
@@ -117,7 +116,8 @@ auto co_main() -> ace::entry;
  * Preferred overload when both `main()` and `co_main()` are used in
  * the same project: the injected `main()` forwards its arguments here.
  * Must be defined by the user when using @c co_main mode.
- * Declaration is non-weak — see `co_main()` above.
+ * The weak fallback delegates to the no-argument overload. Unhandled
+ * exceptions or cancellation of the entry return EXIT_FAILURE.
  */
 auto co_main(int argc, char** argv) -> ace::entry;
 

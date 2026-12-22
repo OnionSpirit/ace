@@ -33,6 +33,7 @@
 #include <coroutine>
 #include <cstdint>
 #include <utility>
+#include <stdexcept>
 #include <cstring>
 #include <expected>
 #include <iostream>
@@ -289,6 +290,7 @@ namespace ace::core {
          * @return @c true if the runner may resume this async.
          */
         bool is_resumable() {
+            if (not _coroutine) return false;
             // An eager operation may still hold its initial router when first
             // awaited. Route it before retrying the operation, never after commit.
             if (_coroutine.promise()._runner_router) return false;
@@ -302,9 +304,10 @@ namespace ace::core {
          * @c async_router.  Safe to call multiple times; subsequent calls
          * return handles that share the same underlying block.
          * @return A new @c control_block_handle with an incremented weak ref-count.
-         * @note The async must not have been moved away before calling @c observe().
+         * @throws std::invalid_argument if the async has no coroutine frame.
          */
         control_block_handle observe() {
+            if (not _coroutine) throw std::invalid_argument("cannot observe an empty async");
             // NOTE: Setting up promise block by coroutine
             _coroutine.promise().setup_control_block(_coroutine);
             return control_block_handle{ _coroutine };
@@ -607,8 +610,10 @@ namespace ace::core {
          * here). Otherwise resumes on the active runner, including after
          * migration of the outer node, and re-checks completion.
          * @return @c true if the outer coroutine should not suspend.
+         * @throws std::invalid_argument if the async has no coroutine frame.
          */
         bool await_ready() override {
+            if (not _coroutine) throw std::invalid_argument("cannot await an empty async");
             if (_coroutine.done()) return true;
             if (_coroutine.promise().status() == e_canceled) return true;
             // NOTE: Necessary to create execution gap to read yield value from calling side

@@ -154,7 +154,7 @@ namespace ace::core {
          * @brief Returns the race result.
          * @return @c int, @c std::optional<T> or @c std::variant — see class docs.
          */
-        return_t await_resume() { return _result; };
+        return_t await_resume() { return std::move(_result); };
     };
 
     /**
@@ -264,7 +264,7 @@ namespace ace::core {
          * @return The non-void operand type or @c std::tuple — see class docs.
          */
         return_t await_resume() requires (not std::same_as<std::monostate, return_t>) {
-            return _result;
+            return std::move(_result);
         };
     };
 
@@ -309,7 +309,7 @@ namespace ace::core {
             if constexpr (std::same_as<std::tuple<std::monostate>, ret_tuple_t>)
                 return int();
             else
-                return meta::tuple_to_variant_t<temp_ret_t>{};
+                return meta::tuple_to_variant_t<ret_tuple_t>{};
         }
 
         typedef decltype(define_return_type()) return_t;
@@ -334,8 +334,11 @@ namespace ace::core {
 
             if constexpr (not std::same_as<void, future_ret_t>)
                 _result = co_await future;
-            else
+            else {
                 co_await future;
+                if constexpr (not std::same_as<int, return_t>)
+                    _result = std::monostate{};
+            }
 
             // NOTE: Only last observer joins and reattaches
             for (int i = 0; i < futures_amount; ++i) {
@@ -362,7 +365,7 @@ namespace ace::core {
          * @brief Returns the race result.
          * @return @c int or @c std::variant — see class docs.
          */
-        return_t await_resume() { return _result; };
+        return_t await_resume() { return std::move(_result); };
     };
 
     /**
@@ -458,7 +461,7 @@ namespace ace::core {
          */
         auto await_resume() {
             if constexpr (std::same_as<return_t, std::monostate>) return;
-            else return _result;
+            else return std::move(_result);
         };
 
     };
@@ -484,13 +487,13 @@ namespace ace::core {
      * @return An @c ace::promise<async_return> that represents the composed operation.
      */
     template <
-        meta::is_future sender_t,
+        typename sender_t,
         typename async_return, typename async_input,
         template <typename> typename async_promise_rule_t = lazy_rule
     > requires (not std::same_as<meta::resume_type<sender_t>, void>)
     //
     promise<async_return>
-    compose(sender_t&& sender, async<async_return, async_promise_rule_t>(responder)(async_input)) {
+    compose_borrowed(sender_t&& sender, async<async_return, async_promise_rule_t>(responder)(async_input)) {
         typedef meta::resume_type<sender_t> sender_resume_t;
         static_assert(std::same_as<std::decay_t<async_input>, sender_resume_t>, ACE_INCOMPATIBLE_COMPOSE_ERROR);
         co_return co_await responder(std::forward<sender_resume_t>(co_await (sender)));
@@ -498,7 +501,7 @@ namespace ace::core {
 
 
     template <
-        meta::is_future sender_t,
+        typename sender_t,
         typename async_return,
         template <typename> typename async_promise_rule_t = lazy_rule
     > requires std::same_as<meta::resume_type<sender_t>, void>
@@ -509,14 +512,14 @@ namespace ace::core {
      * @return An @c ace::promise<async_return> that represents the composed operation.
      */
     promise<async_return>
-    compose(sender_t&& sender, async<async_return, async_promise_rule_t>(responder)()) {
+    compose_borrowed(sender_t&& sender, async<async_return, async_promise_rule_t>(responder)()) {
         co_await sender;
         co_return co_await responder();
     }
 
 
     template <
-        meta::is_future sender_t,
+        typename sender_t,
         typename foo_return, typename foo_input
     > requires (not std::same_as<meta::resume_type<sender_t>, void>)
     /**
@@ -526,7 +529,7 @@ namespace ace::core {
      * @return An @c ace::promise<foo_return> that represents the composed operation.
      */
     promise<foo_return>
-    compose(sender_t&& sender, foo_return(responder)(foo_input)) {
+    compose_borrowed(sender_t&& sender, foo_return(responder)(foo_input)) {
         typedef meta::resume_type<sender_t> sender_resume_t;
         static_assert(std::same_as<std::decay_t<foo_input>, sender_resume_t>, ACE_INCOMPATIBLE_COMPOSE_ERROR);
         co_return responder(std::forward<sender_resume_t>(co_await (sender)));
@@ -534,7 +537,7 @@ namespace ace::core {
 
 
     template <
-        meta::is_future sender_t,
+        typename sender_t,
         typename foo_return
     > requires std::same_as<meta::resume_type<sender_t>, void>
     /**
@@ -544,14 +547,14 @@ namespace ace::core {
      * @return An @c ace::promise<foo_return> that represents the composed operation.
      */
     promise<foo_return>
-    compose(sender_t&& sender, foo_return(responder)()) {
+    compose_borrowed(sender_t&& sender, foo_return(responder)()) {
         co_await sender;
         co_return responder();
     }
 
 
     template <
-        meta::is_future sender_t,
+        typename sender_t,
         typename callable_t
     > requires (not std::same_as<meta::resume_type<sender_t>, void>)
     /**
@@ -560,7 +563,7 @@ namespace ace::core {
      * @param responder  The callable (takes sender's result as argument).
      * @return An @c ace::promise of the callable's result type.
      */
-    auto compose(sender_t&& sender, callable_t&& responder)
+    auto compose_borrowed(sender_t&& sender, callable_t&& responder)
         -> promise<std::invoke_result_t<std::decay_t<callable_t>, meta::resume_type<sender_t>&&>>
     {
         typedef meta::resume_type<sender_t> sender_resume_t;
@@ -575,7 +578,7 @@ namespace ace::core {
 
 
     template <
-        meta::is_future sender_t,
+        typename sender_t,
         typename callable_t
     > requires std::same_as<meta::resume_type<sender_t>, void>
     /**
@@ -584,7 +587,7 @@ namespace ace::core {
      * @param responder  The callable (no arguments).
      * @return An @c ace::promise of the callable's result type.
      */
-    auto compose(sender_t&& sender, callable_t&& responder)
+    auto compose_borrowed(sender_t&& sender, callable_t&& responder)
         -> promise<std::invoke_result_t<std::decay_t<callable_t>>>
     {
         co_await sender;
@@ -595,6 +598,91 @@ namespace ace::core {
         } else {
             co_return std::forward<callable_t>(responder)();
         }
+    }
+
+    namespace detail {
+        /** @brief Keep rvalue pipe operands alive until the eager operation completes. */
+        template <typename sender_t, typename responder_t>
+        auto compose_owned(sender_t sender, responder_t responder)
+            -> decltype(compose_borrowed(std::forward<sender_t>(sender), std::forward<responder_t>(responder))) {
+            using result_t = meta::resume_type<decltype(compose_borrowed(std::forward<sender_t>(sender), std::forward<responder_t>(responder)))>;
+            if constexpr (std::is_void_v<result_t>) {
+                co_await compose_borrowed(std::forward<sender_t>(sender), std::forward<responder_t>(responder));
+                co_return;
+            } else {
+                co_return co_await compose_borrowed(std::forward<sender_t>(sender), std::forward<responder_t>(responder));
+            }
+        }
+    }
+
+    /**
+     * @brief Pipe a future into a callable while owning temporary operands.
+     * @details Lvalues and immovable temporaries are borrowed and must outlive completion
+     * or cancellation. Movable rvalues are stored in the operation frame. An
+     * immovable temporary is safe when directly awaited within its full expression.
+     * @param sender Upstream future.
+     * @param responder Callable invoked after the sender completes.
+     * @return Eager operation owning its movable rvalue inputs.
+     */
+    template <typename sender_t, typename responder_t>
+    requires meta::is_future<std::remove_reference_t<sender_t>>
+    auto compose_store(sender_t&& sender, responder_t&& responder) {
+        using stored_sender_t = std::conditional_t<
+            std::is_lvalue_reference_v<sender_t> or not std::is_move_constructible_v<std::decay_t<sender_t>>,
+            sender_t&&, std::decay_t<sender_t>>;
+        using stored_responder_t = std::conditional_t<
+            std::is_lvalue_reference_v<responder_t> or not std::is_move_constructible_v<std::decay_t<responder_t>>,
+            responder_t&&, std::decay_t<responder_t>>;
+        return detail::compose_owned<stored_sender_t, stored_responder_t>(
+            std::forward<sender_t>(sender), std::forward<responder_t>(responder));
+    }
+
+    /// @brief Compose a valued sender with a coroutine responder, owning temporary inputs.
+    template <meta::is_future sender_t, typename async_return, typename async_input,
+              template <typename> typename async_promise_rule_t = lazy_rule>
+    requires (not std::same_as<meta::resume_type<sender_t>, void>)
+    promise<async_return> compose(sender_t&& sender,
+        async<async_return, async_promise_rule_t>(responder)(async_input)) {
+        return compose_store(std::forward<sender_t>(sender), std::move(responder));
+    }
+
+    /// @brief Compose a void sender with a coroutine responder, owning temporary inputs.
+    template <meta::is_future sender_t, typename async_return,
+              template <typename> typename async_promise_rule_t = lazy_rule>
+    requires std::same_as<meta::resume_type<sender_t>, void>
+    promise<async_return> compose(sender_t&& sender,
+        async<async_return, async_promise_rule_t>(responder)()) {
+        return compose_store(std::forward<sender_t>(sender), std::move(responder));
+    }
+
+    /// @brief Compose a valued sender with a function responder, owning temporary inputs.
+    template <meta::is_future sender_t, typename foo_return, typename foo_input>
+    requires (not std::same_as<meta::resume_type<sender_t>, void>)
+    promise<foo_return> compose(sender_t&& sender, foo_return(responder)(foo_input)) {
+        return compose_store(std::forward<sender_t>(sender), std::move(responder));
+    }
+
+    /// @brief Compose a void sender with a function responder, owning temporary inputs.
+    template <meta::is_future sender_t, typename foo_return>
+    requires std::same_as<meta::resume_type<sender_t>, void>
+    promise<foo_return> compose(sender_t&& sender, foo_return(responder)()) {
+        return compose_store(std::forward<sender_t>(sender), std::move(responder));
+    }
+
+    /// @brief Compose a valued sender with a callable, preserving its value category.
+    template <meta::is_future sender_t, typename callable_t>
+    requires (not std::same_as<meta::resume_type<sender_t>, void>)
+    auto compose(sender_t&& sender, callable_t&& responder)
+        -> promise<std::invoke_result_t<std::decay_t<callable_t>, meta::resume_type<sender_t>&&>> {
+        return compose_store(std::forward<sender_t>(sender), std::forward<callable_t>(responder));
+    }
+
+    /// @brief Compose a void sender with a callable, preserving its value category.
+    template <meta::is_future sender_t, typename callable_t>
+    requires std::same_as<meta::resume_type<sender_t>, void>
+    auto compose(sender_t&& sender, callable_t&& responder)
+        -> promise<std::invoke_result_t<std::decay_t<callable_t>>> {
+        return compose_store(std::forward<sender_t>(sender), std::forward<callable_t>(responder));
     }
 
 } // end namespace ace::core
@@ -691,19 +779,25 @@ struct ACE_OR_AWAIT_FUTURE_SPACE or_await_router final : runner_router {
 ACE_OR_AWAIT_FUTURE_MEMBER(bool)
 await_suspend(auto external_coro) {
     auto* runner_ptr = external_coro.promise()._runner.template as<runner>();
-    // NOTE: Creating observers for each futures
-    task _l_observer = observer<0>(_l_future, _r_future_observer);
-    task _r_observer = observer<1>(_r_future, _l_future_observer);
-    // NOTE: Creating Handlers for observation tasks
-    _l_future_observer = async_handle {_l_observer.observe()};
-    _r_future_observer = async_handle {_r_observer.observe()};
-    // NOTE: Posting observers
-    _l_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-    runner_ptr->attach_front(std::forward<task>(_l_observer));
-    _r_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-    runner_ptr->attach_front(std::forward<task>(_r_observer));
-    // NOTE: Setting router for external waiter
-    external_coro.promise()._runner_router = or_await_router {this};
+    try {
+        // NOTE: Creating observers for each futures
+        task _l_observer = observer<0>(_l_future, _r_future_observer);
+        task _r_observer = observer<1>(_r_future, _l_future_observer);
+        // NOTE: Creating Handlers for observation tasks
+        _l_future_observer = async_handle {_l_observer.observe()};
+        _r_future_observer = async_handle {_r_observer.observe()};
+        // NOTE: Posting observers
+        _l_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+        runner_ptr->attach_front(std::forward<task>(_l_observer));
+        _r_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+        runner_ptr->attach_front(std::forward<task>(_r_observer));
+        // NOTE: Setting router for external waiter
+        external_coro.promise()._runner_router = or_await_router {this};
+    } catch (...) {
+        if (_l_future_observer) _l_future_observer->cancel();
+        if (_r_future_observer) _r_future_observer->cancel();
+        throw;
+    }
     return true;
 }
 
@@ -761,19 +855,25 @@ struct ACE_AND_AWAIT_FUTURE_SPACE and_await_router final : runner_router {
 ACE_AND_AWAIT_FUTURE_MEMBER(bool)
 await_suspend(auto external_coro) {
     auto* runner_ptr = external_coro.promise()._runner.template as<runner>();
-    // NOTE: Creating observers for each futures
-    task _l_observer = observer<0>(_l_future, _r_future_observer);
-    task _r_observer = observer<1>(_r_future, _l_future_observer);
-    // NOTE: Creating Handlers for observation tasks
-    _l_future_observer = async_handle {_l_observer.observe()};
-    _r_future_observer = async_handle {_r_observer.observe()};
-    // NOTE: Posting observers
-    _l_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-    runner_ptr->attach_front(std::forward<task>(_l_observer));
-    _r_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-    runner_ptr->attach_front(std::forward<task>(_r_observer));
-    // NOTE: Setting router for external waiter
-    external_coro.promise()._runner_router = and_await_router {this};
+    try {
+        // NOTE: Creating observers for each futures
+        task _l_observer = observer<0>(_l_future, _r_future_observer);
+        task _r_observer = observer<1>(_r_future, _l_future_observer);
+        // NOTE: Creating Handlers for observation tasks
+        _l_future_observer = async_handle {_l_observer.observe()};
+        _r_future_observer = async_handle {_r_observer.observe()};
+        // NOTE: Posting observers
+        _l_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+        runner_ptr->attach_front(std::forward<task>(_l_observer));
+        _r_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+        runner_ptr->attach_front(std::forward<task>(_r_observer));
+        // NOTE: Setting router for external waiter
+        external_coro.promise()._runner_router = and_await_router {this};
+    } catch (...) {
+        if (_l_future_observer) _l_future_observer->cancel();
+        if (_r_future_observer) _r_future_observer->cancel();
+        throw;
+    }
     return true;
 }
 
@@ -829,19 +929,25 @@ struct ACE_AND_AWAIT_COMPOSED_FUTURE_SPACE and_await_composed_router final : run
 ACE_AND_AWAIT_COMPOSED_FUTURE_MEMBER(bool)
 await_suspend(auto external_coro) {
     auto* runner_ptr = external_coro.promise()._runner.template as<runner>();
-    // NOTE: Creating observers for each futures
-    [&] <std::size_t ... index> (std::index_sequence<index...>) {
-        (...,[&]{
-            task observer_inst = observer<index>(std::get<index>(_futures));
-            // NOTE: Creating Handlers for observation tasks
-            _observers[index] = async_handle {observer_inst.observe()};
-            // NOTE: Posting observer
-            observer_inst._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-            runner_ptr->attach_front(std::forward<task>(observer_inst));
-        }());
-    }(std::make_index_sequence<sizeof...(future_ts)>{});
-    // NOTE: Setting router for external waiter
-    external_coro.promise()._runner_router = and_await_composed_router{this};
+    try {
+        // NOTE: Creating observers for each futures
+        [&] <std::size_t ... index> (std::index_sequence<index...>) {
+            (...,[&]{
+                task observer_inst = observer<index>(std::get<index>(_futures));
+                // NOTE: Creating Handlers for observation tasks
+                _observers[index] = async_handle {observer_inst.observe()};
+                // NOTE: Posting observer
+                observer_inst._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+                runner_ptr->attach_front(std::forward<task>(observer_inst));
+            }());
+        }(std::make_index_sequence<sizeof...(future_ts)>{});
+        // NOTE: Setting router for external waiter
+        external_coro.promise()._runner_router = and_await_composed_router{this};
+    } catch (...) {
+        for (auto& handle : _observers)
+            if (handle) handle->cancel();
+        throw;
+    }
     return true;
 }
 
@@ -897,19 +1003,25 @@ struct ACE_OR_AWAIT_COMPOSED_FUTURE_SPACE or_await_composed_router final : runne
 ACE_OR_AWAIT_COMPOSED_FUTURE_MEMBER(bool)
 await_suspend(auto external_coro) {
     auto* runner_ptr = external_coro.promise()._runner.template as<runner>();
-    // NOTE: Creating observers for each futures
-    [&] <std::size_t ... index> (std::index_sequence<index...>) {
-        (...,[&]{
-            task observer_inst = observer<index>(std::get<index>(_futures));
-            // NOTE: Creating Handlers for observation tasks
-            _observers[index] = async_handle {observer_inst.observe()};
-            // NOTE: Posting observer
-            observer_inst._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-            runner_ptr->attach_front(std::forward<task>(observer_inst));
-        }());
-    }(std::make_index_sequence<sizeof...(future_ts)>{});
-    // NOTE: Setting router for external waiter
-    external_coro.promise()._runner_router = or_await_composed_router{this};
+    try {
+        // NOTE: Creating observers for each futures
+        [&] <std::size_t ... index> (std::index_sequence<index...>) {
+            (...,[&]{
+                task observer_inst = observer<index>(std::get<index>(_futures));
+                // NOTE: Creating Handlers for observation tasks
+                _observers[index] = async_handle {observer_inst.observe()};
+                // NOTE: Posting observer
+                observer_inst._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+                runner_ptr->attach_front(std::forward<task>(observer_inst));
+            }());
+        }(std::make_index_sequence<sizeof...(future_ts)>{});
+        // NOTE: Setting router for external waiter
+        external_coro.promise()._runner_router = or_await_composed_router{this};
+    } catch (...) {
+        for (auto& handle : _observers)
+            if (handle) handle->cancel();
+        throw;
+    }
     return true;
 }
 

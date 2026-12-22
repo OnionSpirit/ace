@@ -9,6 +9,7 @@
 #include <ace/ace.h>
 #include <ace/core/runner.h>
 #include <ace/futures/channel.h>
+#include <ace/futures/get_runner.h>
 #include <ace/futures/timeout.h>
 
 struct runner_fixture : ::testing::Test {
@@ -433,4 +434,144 @@ TEST_F(runner_fixture, run_processes_128) {
         EXPECT_EQ(id, order[id]);
     EXPECT_TRUE(owner.quiescent());
     EXPECT_FALSE(owner.run());
+}
+
+namespace {
+ace::async<int> inspect_typed_runner(ace::core::runner*& observed) {
+    observed = co_await ace::get_runner{};
+    co_return 42;
+}
+ace::task submit_to_foreign(ace::core::runner& target, ace::core::runner*& observed, bool front) {
+    if (front) target.attach_front(inspect_typed_runner(observed));
+    else target.attach(inspect_typed_runner(observed));
+    co_return;
+}
+ace::task moved_waiter(ace::core::runner*& observed, ace::bus<int>& channel, bool& finished) {
+    observed = co_await ace::get_runner{};
+    co_await channel.pull();
+    finished = true;
+}
+}
+
+// Typed carriers bind to their target when submitted externally or from another runner.
+TEST_F(runner_fixture, typed_attachment_uses_target_runner) {
+    for (bool front : {false, true}) {
+        ace::core::runner target;
+        ace::core::runner* observed = nullptr;
+        if (front) target.attach_front(inspect_typed_runner(observed));
+        else target.attach(inspect_typed_runner(observed));
+        while (target.run()) {}
+        EXPECT_EQ(&target, observed);
+        observed = nullptr;
+        ace::core::runner source;
+        source.attach(submit_to_foreign(target, observed, front));
+        while (source.run()) {}
+        EXPECT_EQ(nullptr, observed);
+        while (target.run()) {}
+        EXPECT_EQ(&target, observed);
+    }
+}
+
+// Moving queued tasks updates their identity before they register a channel wait.
+TEST_F(runner_fixture, moved_runner_rebinds_waiters_and_self_move) {
+    ace::bus<int> channel;
+    bool finished = false;
+    ace::core::runner* observed = nullptr;
+    ace::core::runner source;
+    source.attach(moved_waiter(observed, channel, finished));
+    ace::core::runner destination(std::move(source));
+    auto& same = destination;
+    destination = std::move(same);
+    while (destination.run()) {}
+    EXPECT_EQ(&destination, observed);
+    EXPECT_FALSE(finished);
+    channel << 1;
+    while (destination.run()) {}
+    EXPECT_TRUE(finished);
+    EXPECT_EQ(0u, destination.load());
+
+    // The moved-from runner still owns a valid empty insertion queue.
+    int reused = 0;
+    auto increment = [](int& count) -> ace::task { ++count; co_return; };
+    source.attach(increment(reused));
+    source.attach(increment(reused));
+    while (source.run()) {}
+    EXPECT_EQ(2, reused);
+    EXPECT_EQ(0u, source.load());
+}
+
+// Replacing a populated runner destroys its old queued coroutine exactly once.
+TEST_F(runner_fixture, runner_move_assignment_releases_old_tasks) {
+    struct token { int& destroyed; ~token() { ++destroyed; } };
+    auto hold = [](std::unique_ptr<token> value) -> ace::task { co_return; };
+    int destroyed = 0;
+    ace::core::runner destination;
+    auto parked_locally = [](std::unique_ptr<token> value) -> ace::task {
+        co_await ace::suspend{};
+    };
+    destination.attach(parked_locally(std::make_unique<token>(destroyed)));
+    // Move one task into the local queue before adding an insertion task.
+    ASSERT_TRUE(destination.yank());
+    destination.attach(hold(std::make_unique<token>(destroyed)));
+    ace::core::runner source;
+    source.attach(dummy_task());
+    destination = std::move(source);
+    EXPECT_EQ(2, destroyed);
+    while (destination.run()) {}
+    EXPECT_EQ(0u, destination.load());
+}
+
+// Destruction retires unfinished tasks from both local and service polling queues.
+TEST_F(runner_fixture, destruction_releases_all_queued_tasks) {
+    struct token { int& destroyed; ~token() { ++destroyed; } };
+    auto hold = [](std::unique_ptr<token> value, bool polling) -> ace::task {
+        if (polling) co_await ace::futures::polling(true);
+        co_await ace::suspend{};
+    };
+    for (bool polling : {false, true}) {
+        int destroyed = 0;
+        {
+            ace::core::runner owner;
+            owner.attach(hold(std::make_unique<token>(destroyed), polling));
+            ASSERT_TRUE(owner.yank());
+            EXPECT_EQ(0, destroyed);
+            EXPECT_FALSE(owner.empty());
+        }
+        EXPECT_EQ(1, destroyed);
+    }
+}
+
+// Invalid task objects fail before their empty coroutine handles are dereferenced.
+TEST_F(runner_fixture, idle_attachment_is_rejected) {
+    ace::core::runner runner;
+    EXPECT_THROW(runner.attach(ace::task{}), std::invalid_argument);
+    EXPECT_THROW(runner.attach_front(ace::task{}), std::invalid_argument);
+    EXPECT_THROW(ace::schedule(ace::task{}, &runner), std::invalid_argument);
+    EXPECT_EQ(0u, runner.load());
+}
+
+// A failed carrier allocation leaves no runnable node and releases its moved payload.
+TEST_F(runner_fixture, carrier_allocation_failure_rolls_back_attachment) {
+    struct token { int& destroyed; ~token() { ++destroyed; } };
+    auto valued = [](std::unique_ptr<token> value) -> ace::async<int> { co_return 42; };
+    const auto saved_limit = ace::cfg::g_config._max_allocation_size;
+    const auto saved_breach = ace::cfg::g_config._breach_memory_limit;
+    for (bool front : {false, true}) {
+        ace::core::runner runner;
+        int destroyed = 0;
+        auto task = valued(std::make_unique<token>(destroyed));
+        ace::cfg::g_config._max_allocation_size = 1;
+        ace::cfg::g_config._breach_memory_limit = false;
+        if (front) EXPECT_THROW(runner.attach_front(std::move(task)), std::bad_alloc);
+        else EXPECT_THROW(runner.attach(std::move(task)), std::bad_alloc);
+        ace::cfg::g_config._max_allocation_size = saved_limit;
+        ace::cfg::g_config._breach_memory_limit = saved_breach;
+        // Destruction may happen during failed parameter initialization or task cleanup.
+        task = {};
+        EXPECT_EQ(1, destroyed);
+        EXPECT_EQ(0u, runner.load());
+        runner.attach(dummy_task());
+        while (runner.run()) {}
+        EXPECT_TRUE(runner.empty());
+    }
 }

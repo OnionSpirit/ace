@@ -414,6 +414,11 @@ ACE also overloads logical composition for futures:
 - `a and b` waits for both operations.
 - `sender >> responder` passes a result into another operation.
 
+Composition supports move-only results. A pipe owns movable temporary operands,
+so its returned operation can be stored and awaited later. Borrowed operands
+must outlive completion or cancellation. A non-movable temporary must be awaited
+within its original full expression.
+
 Do not use `&&` or `||` with non-`bool` ACE-related values. Those operators are
 also composition syntax and can select an unintended overload.
 
@@ -445,7 +450,9 @@ when a short read or EOF follows data. An empty EOF remains `std::unexpected(0)`
 A read error takes precedence over accumulated bytes and returns a **positive**
 errno in `io::input_t`; raw read/recv queries still return negative errno values.
 `read_buf()` is lazy; `recv_buf()` is eager and must still be awaited.
-`fs::file_link` reads use and advance the descriptor's shared file position.
+`fs::file_link` reads and writes use and advance the descriptor's shared file
+position. Fire-and-forget write failures report a negative errno through
+`io::outcast::fail_cb_handler`, including blocking writes outside a runner.
 Low-level `io::read_query` retains positional semantics: its default offset is
 zero, and explicit offsets do not advance the descriptor's current position.
 
@@ -595,6 +602,9 @@ executable(
 The default build expects the application to provide `main()`. To build ACE's
 optional weak entry point for a `co_main()` application, configure with
 `-Dace_entry=true`.
+The process returns the entry's successful `co_return` code. An unhandled
+exception or cancellation returns `EXIT_FAILURE`; a missing `co_main()`
+returns 126.
 
 ## Tests
 

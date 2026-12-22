@@ -520,11 +520,16 @@ namespace ace::net {
          * command slot is available. A rejected submission releases the command
          * and reports the initialization error, @c -ENOMEM, or @c -EIO when no error
          * was supplied, through @c io::outcast::fail_cb_handler.
+         * Metadata is assembled before command ownership is acquired.
+         * Errors are reported as negative errno values.
          * @param buff  Scatter-gather buffer to send.
+         * @throws std::bad_alloc If scatter-gather metadata cannot be allocated.
          */
         void output_action(io::buffer&& buff) override {
             // NOTE: Trying to get current runner.
             // NOTE: Doing it manually for cases when classic 'runner::run()' is unused
+            // Assemble before capturing a command so allocation failure retains ownership.
+            buff.assemble();
             auto* runner_identity = core::runner::get().as<runner_pool_t>();
             // NOTE: Pushing data to slot, and setting identity for kernelic
             if (io::outcast::command* cmd {}; runner_identity and io::outcast::_command_pool.capture(cmd)) [[likely]]
@@ -544,7 +549,7 @@ namespace ace::net {
             // NOTE: If can not get slot or identity not found -> using busy behavior
             const auto* assembled = buff.assemble();
             if (::sendmsg(_fd, assembled, 0) < 0 and io::outcast::fail_cb_handler)
-                io::outcast::fail_cb_handler(errno, "net::connection_link busy-send");
+                io::outcast::fail_cb_handler(-errno, "net::connection_link busy-send");
         };
 
         /**

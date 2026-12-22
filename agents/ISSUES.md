@@ -2106,3 +2106,14 @@ socket FD. Тесты на реальном io_uring и сравнение BM21/
 В `include/ace/core/async.h` тип `_carrier` разрешал `async<std::void_t<returnT>>::coroutine_t` до завершения определения `async<void>`. Clang 22.1.8 прерывал сборку. Проверка — сборка и существующие тесты `promise_traits_fixture` для void и typed coroutine.
 
 [Карточка](../board/Tasks/issues/B107.md).
+
+## Глубокое ревью после закрытия T2–T9 — 2026-12-22
+
+Пользователь явно разрешил исправление найденных дефектов без добавления новых карточек. Независимые проверки охватывали scheduler, coroutine lifetime, I/O, synchronization и composition.
+
+- В `runner.h` typed carrier наследовал текущий либо пустой runner вместо запрошенного runner; при отказе выделения carrier после capture терялся node. Теперь outer и inner привязаны к целевому runner, захваченный node возвращается при исключении. Пустая/завершённая задача отклоняется до доступа к promise.
+- Move runner сохранял адрес исходного runner у queued tasks, self-move мог уничтожить очередь, а moved-from MPSC оставался без dummy. Теперь queued promises перепривязаны, destination очищается, исходный runner получает валидную пустую insertion queue. Обычный destructor освобождает nodes локальной, service и insertion queues. Внешние регистрации требуют завершения, move и teardown — внешней синхронизации.
+- Пустой и moved-from async при `observe()` или `co_await` обращался через пустой coroutine handle. Теперь возвращается `std::invalid_argument`, `is_resumable()` сообщает false.
+- В code composition исключение после публикации части observers оставляло задачи со ссылками на уничтожаемый parent frame. Исправлен rollback всех зарегистрированных observer handles. Pipe удерживает movable rvalue-операнды и сохраняет категории callable и прежние шаблонные overloads. Несколько одинаковых result types в variadic OR больше не создают недопустимый variant; void winner выбирает monostate. Результаты всех AND/OR перемещаются и поддерживают move-only payload. Немобильные временные operands заимствуются в пределах полной expression.
+- `file_link::write` передавал offset 0 вместо текущей позиции descriptor. Blocking fallback file/socket сообщал положительный errno в negative-errno API. Сборка iovec могла бросить после перемещения payload в захваченную command; теперь она предшествует захвату. Диагностика close передаёт `-res` в strerror.
+- Необработанное исключение `co_main` маскировалось успешным exit 0. Это воспроизведено в обоих вариантах entry. Weak wrapper и helper принимают результат только от успешно завершённой задачи, failure возвращает EXIT_FAILURE.

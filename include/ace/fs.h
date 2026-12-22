@@ -61,18 +61,23 @@ namespace ace::fs {
     protected:
 
         /**
-         * @brief Writes a scatter-gather buffer to the file asynchronously.
+         * @brief Writes a scatter-gather buffer at the current file position.
          * @details Tries to capture an @c io::outcast::command and submit a
          * @c writev operation through @c kernel_controller; falls back to a
          * blocking @c ::writev() when no runner context or command slot is
          * available. A rejected submission returns the command to its pool and
          * reports the initialization error, @c -ENOMEM, or @c -EIO when no error
          * was supplied, through @c io::outcast::fail_cb_handler.
+         * Metadata is assembled before command ownership is acquired.
+         * Completed writes advance the descriptor position. Errors use negative errno.
          * @param buff Buffer to write.
+         * @throws std::bad_alloc If scatter-gather metadata cannot be allocated.
          */
         void output_action(io::buffer&& buff) override {
             // NOTE: Trying to get current runner.
             // NOTE: Doing it manually for cases when classic 'runner::run()' is unused
+            // Assemble before capturing a command so allocation failure retains ownership.
+            buff.assemble();
             auto* runner_identity = core::runner::get().as<runner_pool_t>();
             // NOTE: Pushing data to slot, and setting identity for kernelic
             if (io::outcast::command* cmd {}; runner_identity and io::outcast::_command_pool.capture(cmd)) [[likely]] {
@@ -80,7 +85,7 @@ namespace ace::fs {
                 cmd->_buffer = std::move(buff);
                 cmd->_description = "fs::file_link lazy-write";
                 const auto* assembled = cmd->_buffer.assemble();
-                if (services::kernel_controller::writev(cmd, _fd, assembled->msg_iov, assembled->msg_iovlen, 0, 0))
+                if (services::kernel_controller::writev(cmd, _fd, assembled->msg_iov, assembled->msg_iovlen, UINT64_MAX, 0))
                     return;
                 const int error = cmd->_submission_error;
                 // No CQE follows rejection. Even an unspecified failure must
@@ -91,7 +96,7 @@ namespace ace::fs {
             // NOTE: If can not get slot or identity not found -> using busy behavior
             const auto* assembled = buff.assemble();
             if (::writev(_fd, assembled->msg_iov, static_cast<int>(assembled->msg_iovlen)) < 0 and io::outcast::fail_cb_handler)
-                io::outcast::fail_cb_handler(errno, "fs::file_link busy-write");
+                io::outcast::fail_cb_handler(-errno, "fs::file_link busy-write");
         };
 
         /**

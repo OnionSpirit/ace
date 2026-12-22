@@ -30,6 +30,8 @@
 
 #include <atomic>
 #include <cstddef>
+#include <exception>
+#include <utility>
 #include <nukes/dynamic/mpsc_queue.h>
 
 #include "ace/core/tools/macro.h"
@@ -91,18 +93,28 @@ namespace ace::core {
         /// @brief Default constructor.
         runner() = default;
 
-        /// @brief Default destructor.
-        ~runner() = default;
+        /**
+         * @brief Destroy queued tasks and their coroutine frames.
+         * @warning Synchronize destruction with producers and complete or cancel
+         * external registrations before the runner is destroyed.
+         */
+        ~runner() { discard_queued_tasks(); }
 
         /**
          * @brief Move constructor — transfers all pools and task count.
          * @param t Source runner to move from.
+         * @warning Synchronize moves with all producers. Neither runner may be
+         * executing or have tasks parked in external routers or services.
+         * Moving a runner with tracked channel/cutex waiters terminates.
          */
         runner(runner &&t) noexcept;
 
         /**
          * @brief Move assignment — transfers all pools and task count.
          * @param t Source runner to move from.
+         * @warning Synchronize moves with all producers. Neither runner may be
+         * executing or have tasks parked in external routers or services.
+         * Moving a runner with tracked channel/cutex waiters terminates.
          * @return Reference to this runner.
          */
         runner &operator=(runner &&t) noexcept;
@@ -239,6 +251,8 @@ namespace ace::core {
          * @brief Attach a spawnable task or automaton to the runner.
          * @details Valued coroutines use a carrier that forwards their suspension.
          * @param new_task Task to be pushed into the runner
+         * @throws std::invalid_argument if the task is empty or complete.
+         * @throws std::bad_alloc if task storage cannot be allocated.
          */
         template <typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
@@ -248,6 +262,8 @@ namespace ace::core {
          * @brief Attach a spawnable task or automaton at the front of the runner.
          * @details Valued coroutines use a carrier that forwards their suspension.
          * @param new_task Task to be pushed into the runner
+         * @throws std::invalid_argument if the task is empty or complete.
+         * @throws std::bad_alloc if task storage cannot be allocated.
          */
         template <typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
@@ -270,6 +286,9 @@ namespace ace::core {
         omni_node fetch_task_node();
 
     private:
+
+        /// @brief Retire every runnable node through its insertion-node pool.
+        void discard_queued_tasks() noexcept;
 
         /// @brief Publishes one newly runnable node before queue insertion.
         void acquire_runnable() noexcept;
@@ -450,24 +469,22 @@ namespace ace::core {
 #pragma GCC diagnostic pop
 
     inline runner::runner(runner &&t) noexcept {
-        this->_pool = std::move(t._pool);
-        this->_service_pool = std::move(t._service_pool);
-        this->_insert_pool = std::move(t._insert_pool);
-        this->_pull_source = t._pull_source;
-        this->_runnable_load.store(
-            t._runnable_load.exchange(0, std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        this->_wake_epoch.store(
-            t._wake_epoch.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        this->_activity_epoch = t._activity_epoch;
-        t._activity_epoch = nullptr;
+        *this = std::move(t);
     };
 
     inline runner& runner::operator=(runner &&t) noexcept {
+        if (this == &t) return *this;
+        // A registered waiter retains the runner's address outside these queues.
+        if (_parked_channels != 0 or t._parked_channels != 0 or
+            _parked_cutex_waiters.load(std::memory_order_acquire) != 0 or
+            t._parked_cutex_waiters.load(std::memory_order_acquire) != 0)
+            std::terminate();
+        discard_queued_tasks();
         this->_pool = std::move(t._pool);
         this->_service_pool = std::move(t._service_pool);
-        this->_insert_pool = std::move(t._insert_pool);
+        // Keep a valid empty MPSC dummy in the moved-from runner. Moving its
+        // insertion queue without a replacement leaves publication unusable.
+        std::swap(_insert_pool, t._insert_pool);
         this->_pull_source = t._pull_source;
         this->_runnable_load.store(
             t._runnable_load.exchange(0, std::memory_order_relaxed),
@@ -477,8 +494,35 @@ namespace ace::core {
             std::memory_order_relaxed);
         this->_activity_epoch = t._activity_epoch;
         t._activity_epoch = nullptr;
+        // Queued tasks retain their promise identity across queue movement.
+        for (auto* node = const_cast<runner_pool_t::node_t*>(_pool.inspect_head()); node; node = node->_next)
+            node->_data._coroutine.promise()._runner = this;
+        for (auto* node = const_cast<runner_pool_t::node_t*>(_service_pool.inspect_head()); node; node = node->_next)
+            node->_data._coroutine.promise()._runner = this;
+        for (auto* node = const_cast<insert_pool_t::node_t*>(_insert_pool.inspect_head()); node; node = node->next()) {
+            if (node->_data._coroutine) node->_data._coroutine.promise()._runner = this;
+        }
         return *this;
     };
+
+    inline void runner::discard_queued_tasks() noexcept {
+        bool retired;
+        do {
+            retired = false;
+            while (auto* node = _pool.pop_node()) {
+                release_insert_node(omni_node(node));
+                retired = true;
+            }
+            while (auto* node = _service_pool.pop_node()) {
+                release_insert_node(omni_node(node));
+                retired = true;
+            }
+            while (auto* node = _insert_pool.pop_node()) {
+                release_insert_node(node);
+                retired = true;
+            }
+        } while (retired);
+    }
 
 
     inline void runner::acquire_runnable() noexcept {
@@ -621,13 +665,20 @@ namespace ace::core {
     template <typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
     void runner::attach(async<async_return_t, promise_rule_t> &&new_task) {
-        new_task._coroutine.promise()._runner = &_pool;
+        if (not new_task.is_exist()) throw std::invalid_argument("cannot attach an idle task");
+        new_task._coroutine.promise()._runner = this;
         if (insert_node_ptr new_node = capture_insert_node()) {
-            if constexpr (std::is_void_v<async_return_t>)
-                new_node->_data = std::move(new_task);
-            else
-                new_node->_data = carrier(std::move(new_task));
-            reattach(new_node, current_runner_ptr);
+            try {
+                if constexpr (std::is_void_v<async_return_t>)
+                    new_node->_data = std::move(new_task);
+                else
+                    new_node->_data = carrier(std::move(new_task));
+                new_node->_data._coroutine.promise()._runner = this;
+                reattach(new_node, current_runner_ptr);
+            } catch (...) {
+                release_insert_node(new_node);
+                throw;
+            }
             return;
         }
         throw std::bad_alloc {};
@@ -637,13 +688,20 @@ namespace ace::core {
     template <typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
     void runner::attach_front(async<async_return_t, promise_rule_t> &&new_task) {
-        new_task._coroutine.promise()._runner = &_pool;
+        if (not new_task.is_exist()) throw std::invalid_argument("cannot attach an idle task");
+        new_task._coroutine.promise()._runner = this;
         if (insert_node_ptr new_node = capture_insert_node()) {
-            if constexpr (std::is_void_v<async_return_t>)
-                new_node->_data = std::move(new_task);
-            else
-                new_node->_data = carrier(std::move(new_task));
-            reattach_front(new_node, current_runner_ptr);
+            try {
+                if constexpr (std::is_void_v<async_return_t>)
+                    new_node->_data = std::move(new_task);
+                else
+                    new_node->_data = carrier(std::move(new_task));
+                new_node->_data._coroutine.promise()._runner = this;
+                reattach_front(new_node, current_runner_ptr);
+            } catch (...) {
+                release_insert_node(new_node);
+                throw;
+            }
             return;
         }
         throw std::bad_alloc {};

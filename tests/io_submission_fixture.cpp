@@ -597,3 +597,51 @@ TEST_F(io_submission_fixture, eager_read_cancel_drains_real_ring) {
     EXPECT_FALSE(resumed);
     EXPECT_TRUE(ace::empty());
 }
+
+namespace {
+ace::task fail_output_assembly(ace::io::link& link) {
+    auto& arena = ace::core::arena::get_instance();
+    const auto baseline = arena.stats().in_use_bytes;
+    ace::io::outcast::command* warmed = nullptr;
+    EXPECT_TRUE(ace::io::outcast::_command_pool.capture(warmed));
+    ace::io::outcast::_command_pool.raw_release(warmed);
+    {
+        ace::io::buffer payload;
+        EXPECT_TRUE(payload.append("owned payload"));
+        const auto limit = ace::cfg::g_config._max_allocation_size;
+        const auto breach = ace::cfg::g_config._breach_memory_limit;
+        ace::cfg::g_config._max_allocation_size = 1;
+        ace::cfg::g_config._breach_memory_limit = false;
+        EXPECT_THROW(link.write(std::move(payload)), std::bad_alloc);
+        ace::cfg::g_config._max_allocation_size = limit;
+        ace::cfg::g_config._breach_memory_limit = breach;
+    }
+    // No command or CQE owns the payload after failed metadata allocation.
+    EXPECT_EQ(baseline, arena.stats().in_use_bytes);
+    co_return;
+}
+}
+
+// Verifies allocation failure before submission releases file and socket output payloads.
+TEST_F(io_submission_fixture, output_assembly_failure_retains_payload_ownership) {
+    ace::fs::file_link file{-1, true};
+    ace::net::connection_link socket{-1, true};
+    ace::schedule(fail_output_assembly(file));
+    ace::run();
+    ace::schedule(fail_output_assembly(socket));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies blocking file and socket write failures use the asynchronous negative errno contract.
+TEST_F(io_submission_fixture, blocking_output_reports_negative_errno) {
+    handler_scope handler;
+    ace::fs::file_link file{-1, true};
+    ace::net::connection_link socket{-1, true};
+    file.write("file");
+    EXPECT_EQ(1, failure_calls);
+    EXPECT_EQ(-EBADF, last_error);
+    socket.write("socket");
+    EXPECT_EQ(2, failure_calls);
+    EXPECT_EQ(-EBADF, last_error);
+}

@@ -400,7 +400,8 @@ public:                                                                         
             /**
              * @brief Requests cancellation unless the concrete query overrides it.
              * @details Queries with a @c cancel_query() member control their own
-             * cancellation policy; all other queries use kernel cancellation.
+             * cancellation policy. Other queries are removed locally while deferred
+             * before SQE preparation; submitted requests use kernel cancellation.
              */
             void cancel() override {
                 if (not _query->on_submission_thread())

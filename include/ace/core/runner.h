@@ -29,6 +29,7 @@
 #define ACE_RUNNER_H
 
 #include <atomic>
+#include <cstddef>
 #include <nukes/dynamic/mpsc_queue.h>
 
 #include "ace/core/tools/macro.h"
@@ -89,12 +90,6 @@ namespace ace::core {
 
         /// @brief Default constructor.
         runner() = default;
-
-        // TODO: Need to figure out how to validate this wo warn cuz its important
-        // {
-        //     static_assert(offsetof(runner, _pool) == 0,
-        //         "'_pool' must be the first member of runner. Stop touching not your code idiot");
-        // };
 
         /// @brief Default destructor.
         ~runner() = default;
@@ -240,18 +235,18 @@ namespace ace::core {
          */
         bool run() noexcept;
 
-        // TODO: Add support for automaton in the future
         /**
-         * @details Function to attach task to the runner
+         * @brief Attach a spawnable task or automaton to the runner.
+         * @details Valued coroutines use a carrier that forwards their suspension.
          * @param new_task Task to be pushed into the runner
          */
         template <typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
         void attach(async<async_return_t, promise_rule_t> &&new_task);
 
-        // TODO: Add support for automaton in the future
         /**
-         * @details Function to attach task to the runner
+         * @brief Attach a spawnable task or automaton at the front of the runner.
+         * @details Valued coroutines use a carrier that forwards their suspension.
          * @param new_task Task to be pushed into the runner
          */
         template <typename async_return_t, template <typename> typename promise_rule_t>
@@ -447,6 +442,13 @@ namespace ace::core {
     };
 
 
+    // Both supported toolchains provide offsetof for this non-standard-layout
+    // type. Preserve the runner/pool address invariant used by omni_runner.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+    static_assert(offsetof(runner, _pool) == 0, "runner pool must start at the runner address");
+#pragma GCC diagnostic pop
+
     inline runner::runner(runner &&t) noexcept {
         this->_pool = std::move(t._pool);
         this->_service_pool = std::move(t._service_pool);
@@ -585,9 +587,8 @@ namespace ace::core {
     }
 
 
-    template<typename returnT, template <typename> typename promise_rule_t>
-    requires is_rule<promise_rule_t>
-    bool async<returnT, promise_rule_t>::async_router::cancel_yield() noexcept {
+    template<typename async_t, typename returnT, template <typename> typename promise_rule_t>
+    bool traits::async_router<async_t, returnT, promise_rule_t>::cancel_yield() noexcept {
         if constexpr (is_automaton_rule<promise_rule_t>) {
             if (not _address) return false;
             auto handle = coroutine_t::from_address(_address);

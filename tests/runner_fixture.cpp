@@ -50,6 +50,15 @@ TEST_F(runner_fixture, empty_all_pools) {
     EXPECT_TRUE(runner.empty());
 }
 
+// Verifies the address invariant shared by the runner and its local task pool.
+TEST_F(runner_fixture, local_pool_shares_runner_address) {
+    ace::core::runner original;
+    EXPECT_EQ(static_cast<void*>(&original), static_cast<void*>(&original._pool));
+
+    ace::core::runner moved(std::move(original));
+    EXPECT_EQ(static_cast<void*>(&moved), static_cast<void*>(&moved._pool));
+}
+
 // Verifies that queued work makes empty() false until the task is processed.
 TEST_F(runner_fixture, empty_with_tasks) {
     ace::core::runner runner;

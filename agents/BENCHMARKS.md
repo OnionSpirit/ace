@@ -937,3 +937,29 @@ BM2 выполняет 800 000 sync/release операций на восьми r
 ```sh
 ^(bm_cutex_race_sync|bm_repeated_short_run/(16/100|2/10|8/100)|bm_buffer_materialize<conversion::(bytes|text)>/4096/16|bm_buffer_materialize<conversion::clone>/64/1|bm_buffer_materialize<conversion::bytes>/64/16|bm_compose_(and|or|variadic))$
 ```
+
+## Повтор после T2–T9 — 2026-12-22
+
+Baseline `849f932` и версия с переносом control router в rules и pointer forwarding. GCC 16.2.1, C++23, release `-O3 -DNDEBUG`, Google Benchmark 1.8.4, AMD Ryzen 5 7500F, CPU 0–7, governor powersave. 17 вариантов × 5 повторов на каждом бинарнике, без ошибок. Медианы wall time на итерацию; сначала baseline, затем TODO-версия. Сценарий migration показал +10,9%; контрольные прогоны входят в последующее ревью оптимизаций.
+
+| Сценарий | Ед. | До | После | Δ времени |
+|---|---|---:|---:|---:|
+| `bm_cutex_race_capture` | ms | 551.5 | 537 | -2.6% |
+| `bm_cutex_race_sync` | ms | 284.8 | 279.4 | -1.9% |
+| `bm_spawn_cancel` | ms | 0.008515 | 0.009038 | +6.1% |
+| `bm_multi_runner_cutex` | ms | 2.53 | 2.385 | -5.7% |
+| `bm_channel_push_pull` | ms | 4.405 | 4.551 | +3.3% |
+| `bm_spawn_join` | ms | 2.765 | 2.703 | -2.3% |
+| `bm_compose_and` | ms | 1.779 | 1.791 | +0.7% |
+| `bm_compose_or` | ms | 1.599 | 1.65 | +3.2% |
+| `bm_schedule_throughput/1` | ms | 16.23 | 17.49 | +7.8% |
+| `bm_schedule_throughput/4` | ms | 26.87 | 27.15 | +1.1% |
+| `bm_pipe_io_roundtrip` | ms | 52.55 | 52.64 | +0.2% |
+| `bm_channel_pending_push` | ms | 1.316 | 1.392 | +5.8% |
+| `bm_reattach_migration` | ms | 9.431 | 10.46 | +10.9% |
+| `bm_spawn_fire_forget` | ms | 6.38 | 6.445 | +1.0% |
+| `bm_automaton_ping` | ms | 7.594 | 7.736 | +1.9% |
+| `bm_compose_variadic` | ms | 2.874 | 2.921 | +1.6% |
+| `bm_kernel_deferred_submission` | ms | 0.5032 | 0.5051 | +0.4% |
+
+Артефакты `/tmp/ace-todo-benchmark-before.json` и `/tmp/ace-todo-benchmark-after.json`. Параметры `--benchmark_min_time=0.05s --benchmark_repetitions=5`.

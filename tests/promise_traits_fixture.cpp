@@ -5,9 +5,11 @@
 #include <cstring>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+#include <ace/core/generator.h>
 #include <ace/core/async.h>
 #include <ace/core/dispatcher.h>
 #include <ace/core/tools/id_alloc.h>
@@ -228,4 +230,52 @@ TEST_F(promise_traits_fixture, setup_trace) {
     EXPECT_NE(first, second);
     allocator.id_free(first);
     allocator.id_free(second);
+}
+
+namespace {
+ace::generator<int> generator_numbers(bool& destroyed) {
+    struct cleanup {
+        bool& destroyed;
+        ~cleanup() { destroyed = true; }
+    } lifetime{destroyed};
+    co_yield 1;
+    co_yield 2;
+}
+
+ace::generator<int> generator_failure() {
+    co_yield 1;
+    throw std::runtime_error("generator failure");
+}
+
+// Verifies range iteration and cleanup after complete and early consumption.
+TEST_F(promise_traits_fixture, generator_iteration_and_lifetime) {
+    bool destroyed = false;
+    {
+        auto sequence = generator_numbers(destroyed);
+        EXPECT_FALSE(destroyed);
+        std::vector<int> values;
+        for (int value : sequence) values.push_back(value);
+        EXPECT_EQ((std::vector<int>{1, 2}), values);
+        EXPECT_TRUE(destroyed);
+    }
+    destroyed = false;
+    {
+        auto sequence = generator_numbers(destroyed);
+        for (int value : sequence) {
+            EXPECT_EQ(1, value);
+            break;
+        }
+        // Early exit leaves the frame owned by the sequence until destruction.
+        EXPECT_FALSE(destroyed);
+    }
+    EXPECT_TRUE(destroyed);
+}
+
+// Verifies that exceptions after a yield reach the consuming iterator.
+TEST_F(promise_traits_fixture, generator_propagates_exception) {
+    auto sequence = generator_failure();
+    auto iterator = sequence.begin();
+    EXPECT_EQ(1, *iterator);
+    EXPECT_THROW(++iterator, std::runtime_error);
+}
 }

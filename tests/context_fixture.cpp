@@ -473,4 +473,74 @@ TEST_F(context_fixture, async_prefetch) {
     }
 }
 
+template <typename value_t>
+struct custom_eager_rule : ace::core::eager_rule<value_t> {};
+
+using custom_eager_async = ace::async<int, custom_eager_rule>;
+
+custom_eager_async custom_rule_value() {
+    co_return 42;
+}
+
+ace::task consume_custom_rule(int& result) {
+    auto value = custom_rule_value();
+    result = co_await value;
+}
+
+// Verifies built-in and custom rules provide the existing public control-router type.
+TEST_F(context_fixture, rule_selects_control_router) {
+    using lazy = ace::async<int>;
+    using eager = ace::promise<int>;
+    using yielding = ace::automaton<int>;
+    static_assert(std::same_as<lazy::async_router,
+        lazy::rule_t::async_router<lazy, int, ace::core::lazy_rule>>);
+    static_assert(std::same_as<eager::async_router,
+        eager::rule_t::async_router<eager, int, ace::core::eager_rule>>);
+    static_assert(std::same_as<yielding::async_router,
+        yielding::rule_t::async_router<yielding, int, ace::core::automaton_rule>>);
+    static_assert(std::same_as<custom_eager_async::async_router,
+        custom_eager_async::rule_t::async_router<custom_eager_async, int, custom_eager_rule>>);
+
+    int result = 0;
+    ace::schedule(consume_custom_rule(result));
+    ace::run();
+    // A real custom-rule coroutine exercises router construction with an incomplete owning type.
+    EXPECT_EQ(result, 42);
+    EXPECT_TRUE(ace::empty());
+}
+
+} // namespace
+
+namespace {
+// Three nested frames can forward, release and register another router before completion.
+TEST_F(context_fixture, nested_router_forwarding_reregisters) {
+    events log;
+    auto leaf = [](events& trace) -> ace::task {
+        co_await traced_wait(trace);
+        co_await traced_wait(trace);
+    };
+    auto outer = await_child(await_child(leaf(log)));
+    outer.awake();
+    EXPECT_TRUE(log.empty());
+    outer.release_router();
+    outer.awake();
+    EXPECT_EQ(log, (events{event::released, event::resumed}));
+    // The second suspension must publish a fresh router from the same live leaf frame.
+    EXPECT_FALSE(outer.is_resumable());
+    outer.release_router();
+    outer.awake();
+    EXPECT_EQ(log, (events{event::released, event::resumed,
+                           event::released, event::resumed}));
+}
+
+// Canceling an outer frame destroys its forwarded router before destroying inner frames.
+TEST_F(context_fixture, nested_router_forwarding_cancels_once) {
+    events log;
+    {
+        auto outer = await_child(await_child(routed_task(log)));
+        outer.awake();
+        EXPECT_TRUE(log.empty());
+    }
+    EXPECT_EQ(log, (events{event::canceled, event::released}));
+}
 } // namespace

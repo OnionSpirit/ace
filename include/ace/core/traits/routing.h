@@ -31,6 +31,9 @@
 #ifndef ACE_ROUTER_H
 #define ACE_ROUTER_H
 
+#include <memory>
+#include <type_traits>
+#include <utility>
 #include "memory.h"
 #include "ace/core/tools/macro.h"
 
@@ -159,11 +162,11 @@ namespace ace::core::traits {
      * router in a fixed-size aligned byte array (@c _area).  A raw pointer
      * @c _router is used as a discriminant (null ↔ empty).
      *
-     * The slot supports three operations:
+     * The slot supports four operations:
      *  - @b Assignment (@c operator=) — placement-new a new router,
      *    destroying the previous one if present.
-     *  - @b Move-steal (@c operator<<) — transfer ownership from another slot
-     *    without destroying.  Used to propagate routers up a call stack.
+     *  - @b Relocation (@c operator<<) — move the concrete object into independent storage.
+     *  - @b Forwarding (@c forward_from) — transfer ownership while retaining source storage.
      *  - @b Release (@c release()) — explicitly destroy and nullify.
      *
      * @tparam router_handle_t  The abstract base type of stored routers.
@@ -171,16 +174,49 @@ namespace ace::core::traits {
      *                             object.  Defaults to @c ACE_ROUTER_MEM_SIZE.
      *
      * @warning All concrete routers stored in this slot @b must fit within
-     * @c slot_memsize_v bytes.  A @c static_assert enforces this at compile time.
+     * @c slot_memsize_v bytes and have alignment at most @c ACE_BUS_SIZE.
+     * Compile-time assertions enforce these storage requirements.
      */
     template <typename router_handle_t, std::size_t slot_memsize_v = ACE_ROUTER_MEM_SIZE>
     struct router_slot {
 
+        /// @brief Construct an empty slot.
+        router_slot() = default;
+
+        /// @brief Copy the concrete router into independent storage.
+        /// @throws std::logic_error if the concrete router is not copy constructible.
+        router_slot(const router_slot& source) {
+            if (source._router) {
+                _router = source._relocate(_area, source._router, true, slot_memsize_v);
+                _relocate = source._relocate;
+            }
+        }
+
+        /// @brief Move the concrete router into independent storage.
+        router_slot(router_slot&& source) noexcept { *this << source; }
+
+        /// @brief Copy the concrete router, retaining independent storage.
+        /// @throws std::logic_error if the source router occupies this slot's storage.
+        router_slot& operator=(const router_slot& source) {
+            if (this == std::addressof(source)) return *this;
+            release();
+            if (source._router) {
+                _router = source._relocate(_area, source._router, true, slot_memsize_v);
+                _relocate = source._relocate;
+            }
+            return *this;
+        }
+
+        /// @brief Move the concrete router, retaining independent storage.
+        router_slot& operator=(router_slot&& source) noexcept {
+            if (this == std::addressof(source)) return *this;
+            release();
+            return *this << source;
+        }
+
         /**
          * @brief Copy-assign a concrete router into this slot.
-         * @details Uses placement-new; previous router is NOT destroyed
-         * before the new one is created (caller must ensure slot is empty or
-         * call @c release() first).
+         * @details Destroys the previous router before copy construction.
          * @tparam router_t  Concrete router type (must derive from
          *                      @c router_handle_t).
          * @param router  Router to copy-construct in-place.
@@ -191,7 +227,13 @@ namespace ace::core::traits {
         router_slot& operator =(const router_t& router) {
             static_assert(sizeof(router_t) <= slot_memsize_v,
             "[router_carry]: router size can't be larger than passed slot memsize");
-            _router = new (_area) router_t(std::forward<const router_t&>(router));
+            static_assert(alignof(router_t) <= ACE_BUS_SIZE,
+                "router alignment exceeds slot alignment");
+            if (dynamic_cast<const void*>(_router) == dynamic_cast<const void*>(std::addressof(router)))
+                return *this;
+            release();
+            _router = new (_area) router_t(router);
+            _relocate = relocate<router_t>;
             return *this;
         }
 
@@ -209,33 +251,53 @@ namespace ace::core::traits {
         router_slot& operator =(router_t&& router) {
             static_assert(sizeof(router_t) <= slot_memsize_v,
             "[router_carry]: router size can't be larger than passed slot memsize");
+            static_assert(alignof(router_t) <= ACE_BUS_SIZE,
+                "router alignment exceeds slot alignment");
+            if (dynamic_cast<const void*>(_router) == dynamic_cast<const void*>(std::addressof(router)))
+                return *this;
             release();
-            _router = new (_area) router_t(std::forward<router_t&&>(router));
+            _router = new (_area) router_t(std::forward<router_t>(router));
+            _relocate = relocate<std::remove_reference_t<router_t>>;
             return *this;
         }
 
         /**
-         * @brief Steal the router pointer from another slot without
-         *        invoking the destructor on the source.
-         *
-         * @details Used to propagate a router up the call stack when a
-         * nested coroutine suspends — the outer coroutine's promise takes
-         * ownership of the router so the runner can find it.
-         *
-         * @tparam carry_t  Any type with @c _router and @c _area members.
-         * @param carry     Source slot to steal from.
-         * @return Reference to @c *this.
+         * @brief Relocate a router into this slot and empty its source.
+         * @details The destination owns its storage independently of the source.
+         * The concrete move constructor must not throw. Empty and self transfers
+         * preserve the destination. The concrete router must fit this slot.
+         * @tparam carry_t Compatible router slot type.
+         * @param carry Source slot.
+         * @return Reference to this slot.
          */
         template<typename carry_t>
-        requires requires { carry_t::_router; carry_t::_area; }
+        requires requires { carry_t::_router; carry_t::_area; carry_t::_relocate; }
         router_slot& operator <<(carry_t& carry) noexcept {
-            // TODO: Make only ptr copy without memcpy
-            if (carry._router) {
-                memcpy(_area, carry._area, slot_memsize_v);
-                _router = reinterpret_cast<router_handle_t *>(_area);
-                carry._router = nullptr;
-            }
+            if (static_cast<const void*>(this) == static_cast<const void*>(std::addressof(carry)))
+                return *this;
+            if (not carry._router) return *this;
+            release();
+            _router = carry._relocate(_area, carry._router, false, slot_memsize_v);
+            _relocate = carry._relocate;
+            carry.reset();
             return *this;
+        }
+
+        /**
+         * @brief Forward ownership while retaining the router in source storage.
+         * @details The source storage must outlive release of this slot and must
+         * not be reused to construct another router before that release. Nested
+         * coroutine frames satisfy this when the outer router is released before
+         * the inner frame is resumed or destroyed. No object relocation occurs.
+         * @param source Source slot whose router becomes owned by this slot.
+         */
+        void forward_from(router_slot& source) noexcept {
+            if (this == std::addressof(source)) return;
+            if (not source._router) return;
+            release();
+            _router = source._router;
+            _relocate = source._relocate;
+            source.reset();
         }
 
         /**
@@ -246,6 +308,7 @@ namespace ace::core::traits {
             if (_router) {
                 _router->~router_handle_t();
                 _router = nullptr;
+                _relocate = nullptr;
             }
         }
 
@@ -255,8 +318,8 @@ namespace ace::core::traits {
          * (e.g., via @c operator<<).
          */
         void reset() {
-            if (_router)
-                _router = nullptr;
+            _router = nullptr;
+            _relocate = nullptr;
         }
 
         /// @brief Access the held router.  Returns @c nullptr if empty.
@@ -271,7 +334,33 @@ namespace ace::core::traits {
         /** @brief Destructor: releases the held router. */
         ~router_slot() { release(); };
 
-        router_handle_t* _router {nullptr};                        ///< Pointer into @c _area (discriminant).
+        /** @brief Relocate a concrete router, respecting its object lifetime. */
+        template<typename router_t>
+        static router_handle_t* relocate(void* destination, router_handle_t* source,
+                                         bool copy, std::size_t capacity) {
+            if (sizeof(router_t) > capacity)
+                throw std::logic_error("router exceeds destination capacity");
+            auto* concrete = dynamic_cast<router_t*>(source);
+            // A forwarded router may be returned to its original storage.
+            // Its lifetime is already active there, so only move ownership.
+            if (destination == static_cast<void*>(concrete)) {
+                if (copy)
+                    throw std::logic_error("cannot copy a router into its own storage");
+                return source;
+            }
+            if (copy) {
+                if constexpr (std::is_copy_constructible_v<router_t>)
+                    return new (destination) router_t(*concrete);
+                else
+                    throw std::logic_error("router is not copy constructible");
+            }
+            auto* result = new (destination) router_t(std::move_if_noexcept(*concrete));
+            concrete->~router_t();
+            return result;
+        }
+
+        router_handle_t* (*_relocate)(void*, router_handle_t*, bool, std::size_t) {};
+        router_handle_t* _router {nullptr};                        ///< Owned router in local or forwarded storage.
         alignas(ACE_BUS_SIZE) uint8_t _area [slot_memsize_v] {};         ///< In-place storage for the router object.
     };
 

@@ -304,4 +304,41 @@ TEST_F(spawn_extra_fixture, polling_with_timeout) {
     EXPECT_TRUE(owner.empty());
 }
 
+ace::automaton<int> directly_attached_values() {
+    co_yield 11;
+    co_yield 22;
+    co_return 33;
+}
+
+ace::task consume_directly_attached(ace::core::async_handle<int, ace::core::automaton_rule> handle,
+                                  std::vector<int>& values) {
+    for (int index = 0; index != 3; ++index) {
+        auto value = co_await handle.ping();
+        if (value) values.push_back(*value);
+    }
+}
+
+ace::task drive_direct_attachment(ace::core::runner& owner, bool front,
+                                  std::vector<int>& values) {
+    auto sequence = directly_attached_values();
+    ace::core::async_handle<int, ace::core::automaton_rule> handle(sequence.observe());
+    // attach_front publishes into the active runner's owner-thread queue.
+    if (front) owner.attach_front(std::move(sequence));
+    else owner.attach(std::move(sequence));
+    co_await consume_directly_attached(std::move(handle), values);
+}
+
+// Verifies that both runner attachment paths preserve automaton yields and its final value.
+TEST_F(spawn_extra_fixture, direct_automaton_attachment_paths) {
+    for (bool front : {false, true}) {
+        ace::core::runner owner;
+        std::vector<int> values;
+        owner.attach(drive_direct_attachment(owner, front, values));
+        // A bounded pump makes a lost yield waiter fail without hanging the suite.
+        for (int round = 0; round != 1000 and not owner.empty(); ++round) owner.run();
+        EXPECT_TRUE(owner.empty());
+        EXPECT_EQ((std::vector<int>{11, 22, 33}), values);
+    }
+}
+
 } // namespace

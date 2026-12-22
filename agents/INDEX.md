@@ -114,6 +114,7 @@ runner-ов требует отсутствия активных задач и �
 | `ace::async<T>` | `lazy_rule` | `initial_result()` возвращает `std::suspend_always`; запускается ожиданием или планированием. |
 | `ace::promise<T>` | `eager_rule` | `initial_result()` возвращает `std::suspend_never`; тело начинает выполняться при вызове. |
 | `ace::automaton<T>` | `automaton_rule` | `initial_result()` возвращает `std::suspend_always`; ленивый источник `co_yield` значений. |
+| `ace::generator<T>` | `std::generator<T>` | Синхронная single-pass последовательность с range-for, стандартным владением frame и исключениями в итераторе. |
 | `ace::task` | `lazy_rule<void>` | Move-only lazy void coroutine, основной тип для `schedule()`. |
 | `ace::suspend` | - | Алиас точки приостановки `std::suspend_always`. |
 
@@ -457,9 +458,12 @@ Reservation активного `run()` отделена от разрешени�
 control-block router interface и in-place `router_slot`. Конкретные routers
 связывают runner с query, timeout, channel, cutex, compose и async handles.
 
-`router_slot` хранит один router inline, поддерживает placement copy/move,
-ownership steal, `release`, `reset` и `get`. Размер задаётся
-`ACE_ROUTER_MEM_SIZE`.
+`router_slot` хранит один router inline с type-erased операцией переноса.
+`operator<<` перемещает объект с вызовом конкретного конструктора и
+деструктора. `forward_from()` передаёт указатель вверх по цепочке вложенных
+корутин, чьи frame живут до освобождения router. Размер доступного storage
+задаётся `ACE_ROUTER_MEM_SIZE`. Control-block router определяется в
+`traits/promise.h` и предоставляется через coroutine rule.
 
 ### Сигналы
 
@@ -656,7 +660,8 @@ Source остаётся пустым и пригодным к повторном
 | `include/ace/ace.h` | Основной aggregate include и короткие aliases. |
 | `include/ace/core/entry.h` | `co_main`, entry result, config initialization. |
 | `include/ace/core/config.h` | Глобальная и compile-time конфигурация. |
-| `include/ace/core/async.h` | `async`, `promise`, `automaton`, `task`, promise type и async router. |
+| `include/ace/core/async.h` | `async`, `promise`, `automaton`, `task`, promise type и alias async router. |
+| `include/ace/core/generator.h` | Синхронный range generator на базе `std::generator`. |
 | `include/ace/core/async_handle.h` | Spawn handles, join/ping handlers и routers. |
 | `include/ace/core/control.h` | Control block, lifecycle и observer handle. |
 | `include/ace/core/compose.h` | `or`, `and`, variadic compose и `operator>>`. |
@@ -665,7 +670,7 @@ Source остаётся пустым и пригодным к повторном
 | `include/ace/core/signal.h` | Signal handlers и signal pipe. |
 | `include/ace/core/arena.h` | Shared arena, `arena_allocator` и durable Nukes node arena. |
 | `include/ace/core/traits/future.h` | Future concepts и resume type traits. |
-| `include/ace/core/traits/promise.h` | Coroutine rules и promise traits. |
+| `include/ace/core/traits/promise.h` | Coroutine rules, promise traits и rule-provided control router. |
 | `include/ace/core/traits/routing.h` | Router interfaces и inline storage. |
 | `include/ace/core/traits/service.h` | Background service CRTP. |
 | `include/ace/io.h` | Queries, entity/link ownership, buffer, guard и hanged I/O. |

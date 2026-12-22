@@ -55,6 +55,7 @@
 #ifndef ACE_H
 #define ACE_H
 
+#include "ace/core/generator.h"
 #include "ace/core/entry.h"
 #include "ace/core/compose.h"
 #include "ace/futures/spawn.h"

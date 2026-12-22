@@ -29,12 +29,25 @@
 #include <limits>
 #include <type_traits>
 #include <optional>
+#include <memory>
+#include <variant>
+#include <utility>
 
 #include "ace/core/traits/future.h"
 #include "ace/core/control.h"
 #include "ace/core/tools/macro.h"
 #include "ace/core/tools/id_alloc.h"
 #include "ace/core/arena.h"
+
+namespace ace::core::detail {
+    /// @brief Destroy an ACE frame while preserving forced teardown context.
+    inline void destroy_frame(std::coroutine_handle<> frame) noexcept;
+}
+
+namespace ace::core::traits {
+    template <typename async_t, typename returnT, template <typename> typename promise_rule_t>
+    class async_router;
+}
 
 namespace ace::core {
 
@@ -44,6 +57,15 @@ namespace ace::core {
      *        status accessors to promise types.
      */
     struct promise_primitives {
+
+        /**
+         * @brief Control router implementation supplied to coroutine types.
+         * @tparam async_t Owning coroutine type.
+         * @tparam returnT Value produced by the coroutine.
+         * @tparam promise_rule_t Coroutine rule template.
+         */
+        template <typename async_t, typename returnT, template <typename> typename promise_rule_t>
+        using async_router = traits::async_router<async_t, returnT, promise_rule_t>;
 
         control_block*     _block  { nullptr };  ///< Pointer to the intrusive control block (set on coroutine construction).
 
@@ -71,7 +93,6 @@ namespace ace::core {
         }
     };
 
-    // TODO: Move async_routers to the rules
 
     /**
      * @brief Base that provides @c return_value() and @c yield_value()
@@ -281,6 +302,170 @@ namespace ace::core {
 }
 
 namespace ace::core::traits {
+
+    /**
+     * @brief Rule-provided router installed into the control block to implement external
+     *        join / cancel / yield operations on this async.
+     * @details Resolves the owning coroutine from a stored frame address.
+     * Waiter-related operations are compiled in only for spawnable rules
+     * (@c lazy_rule / @c automaton_rule) via
+     * @c if constexpr (is_spawnable_rule<promise_rule_t>).
+     * @tparam async_t Owning coroutine type whose frame address is retained.
+     * @tparam returnT Return or yield value type.
+     * @tparam promise_rule_t Rule controlling waiter and yield support.
+     */
+    template <typename async_t, typename returnT, template <typename> typename promise_rule_t>
+    class async_router : public async_router_handle {
+        using coroutine_t = typename async_t::coroutine_t;
+        using promise_type = typename async_t::promise_type;
+        using omni_node = typename async_t::omni_node;
+        using runner_pool_t = typename async_t::runner_pool_t;
+
+        /// @brief Address of the coroutine frame this router manages.
+        void* _address { nullptr };
+
+    public:
+
+        /// @brief Default constructor — creates an unbound router.
+        async_router() = default;
+
+        /**
+         * @brief Bind the router to a coroutine frame.
+         * @param coroutine  Coroutine whose frame address will be stored.
+         */
+        explicit async_router(const coroutine_t& coroutine)
+            : _address(coroutine.address()) {}
+
+        /**
+         * @brief Cancel the managed coroutine.
+         * @details Forwards the cancellation to the active runner router (if
+         * any), releases it, marks the promise status @c e_canceled and fires
+         * the registered backup callbacks.
+         */
+        void cancel() noexcept override {
+            if (not _address) [[unlikely]] return;
+            auto handle = coroutine_t::from_address(_address);
+            if (handle and handle.promise()._runner_router) [[likely]] {
+                handle.promise()._runner_router->cancel();
+                handle.promise()._runner_router.release();
+            }
+            if constexpr (not std::is_void_v<returnT> and is_spawnable_rule<promise_rule_t>) {
+                if (auto carrier = handle.promise()._carrier) {
+                    // Only channel nodes retain their router until owner dequeue.
+                    // Other routers may retire concurrently on a foreign runner.
+                    if (carrier.promise()._channel_parked) {
+                        auto& slot = carrier.promise()._runner_router;
+                        if (slot) {
+                            slot->cancel();
+                            slot.release();
+                        }
+                    }
+                }
+            }
+            handle.promise().status(e_canceled);
+            handle.promise().fire_backups();
+        }
+
+        /**
+         * @brief Register a waiter that should be resumed when this async finishes.
+         * @details For spawnable rules (lazy / automaton), append to the
+         * existing queue so earlier joiners remain registered until
+         * @c release_waiters(). No-op for eager coroutines.
+         * @param undefined_waiter  Waiter node (@c omni_node) to register.
+         * @return @c false if the router is unbound or the waiter is null,
+         *         @c true otherwise.
+         */
+        bool redirect(void* undefined_waiter) noexcept override {
+            if constexpr (is_spawnable_rule<promise_rule_t>) {
+                if (not _address or not undefined_waiter) [[unlikely]] return false;
+                auto handle = coroutine_t::from_address(_address);
+                auto waiter = omni_node(undefined_waiter);
+                auto& waiters = handle.promise()._waiters;
+                if (not waiters) waiters = std::make_shared<runner_pool_t>();
+                waiters->push_node(std::forward<omni_node>(waiter));
+            }
+            return true;
+        }
+
+        /**
+         * @brief Copy the stored @c co_return value into caller-provided memory.
+         * @param mem_ptr  Pointer to a @c returnT slot that receives the value.
+         * @return @c false if the router is unbound, @c true otherwise.
+         */
+        bool return_value(void* mem_ptr) noexcept override {
+            if constexpr (requires(promise_type promise_t) { promise_t._return_value; }) {
+                if (not _address) [[unlikely]] return false;
+                auto handle = coroutine_t::from_address(_address);
+                auto ref = static_cast<returnT*>(mem_ptr);
+                *ref = std::forward<returnT>(handle.promise()._return_value);
+            }
+            return true;
+        }
+
+        /**
+         * @brief Copy the pending @c co_yield value into caller-provided memory.
+         * @details Only for automaton rules and only while the promise status is
+         * @c e_executed_with_value; afterwards the status is reset to
+         * @c e_executed so the automaton can resume producing.
+         * @param mem_ptr  Pointer to a @c returnT slot that receives the value.
+         * @return @c false if unbound or no yield value is pending,
+         *         @c true otherwise.
+         */
+        bool yield_value(void* mem_ptr) noexcept override {
+            if constexpr (is_automaton_rule<promise_rule_t>) {
+                if (not _address) [[unlikely]] return false;
+                auto handle = coroutine_t::from_address(_address);
+                if (handle.promise().status() not_eq e_executed_with_value) return false;
+                auto ref = static_cast<returnT*>(mem_ptr);
+                *ref = std::forward<returnT>(handle.promise()._return_value);
+                handle.promise().status(e_executed);
+            }
+            return true;
+        }
+
+        /// @brief Whether a @c co_yield value is currently pending (automaton only).
+        bool has_yield() noexcept override {
+            if constexpr (is_automaton_rule<promise_rule_t>) {
+                if (not _address) return false;
+                auto handle = coroutine_t::from_address(_address);
+                return handle.promise().status() == e_executed_with_value and not handle.done();
+            }
+            return false;
+        }
+
+        /**
+         * @brief Register a waiter for the next @c co_yield value (automaton only).
+         * @param node_ptr  Waiter node (@c omni_node) to wake on the next yield.
+         * @return @c false if unbound or the node is null, @c true otherwise.
+         */
+        bool set_yield_waiter(void* node_ptr) noexcept override {
+            if constexpr (is_automaton_rule<promise_rule_t>) {
+                if (not _address or not node_ptr) return false;
+                auto handle = coroutine_t::from_address(_address);
+                handle.promise()._yield_waiter = omni_node(node_ptr);
+            }
+            return true;
+        }
+
+        /**
+         * @brief Return the registered yield waiter to its runner (automaton only).
+         * @details Clears registration before returning ownership so cancellation
+         * can reclaim the waiting coroutine. Does not consume a yield or cancel
+         * the automaton. Repeated calls without a new waiter have no effect.
+         * @return @c false for an unbound automaton router, @c true otherwise.
+         */
+        bool cancel_yield() noexcept override;
+
+        /// @brief Destroy the coroutine frame via the stored address.
+        void destroy() noexcept override {
+            if (not _address) [[unlikely]] return;
+            auto handle = coroutine_t::from_address(_address);
+            core::detail::destroy_frame(handle);
+        }
+
+        /// @brief Defaulted destructor.
+        ~async_router() override = default;
+    };
 
     /**
      * @brief Full promise base class for ACE coroutines.

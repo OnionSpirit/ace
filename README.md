@@ -236,7 +236,25 @@ Alignment diagnostics remain enabled in UBSan builds.
 | `ace::async<T>` | Lazy | Returns `T`; starts when awaited or attached to a runner. |
 | `ace::promise<T>` | Eager | Starts when the coroutine function is called. |
 | `ace::automaton<T>` | Lazy | Produces values with `co_yield` and a final value with `co_return`. |
+| `ace::generator<T>` | Lazy | Synchronous single-pass sequence for range-for iteration. |
 | `ace::task` | Lazy | Alias for `ace::async<void>` and the type accepted by `ace::schedule()`. |
+
+Use the C++23 generator for synchronous iteration.
+
+```cpp
+ace::generator<int> numbers() {
+    co_yield 1;
+    co_yield 2;
+}
+
+for (int value : numbers()) {
+    ace::println("{}", value);
+}
+```
+
+The sequence owns its coroutine frame, propagates exceptions through iteration,
+and uses standard library allocation. Use `ace::automaton<T>` for asynchronous
+sequences that await ACE operations and communicate with `ping()` and `join()`.
 
 ```mermaid
 stateDiagram-v2

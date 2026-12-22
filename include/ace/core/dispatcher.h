@@ -396,8 +396,6 @@ namespace ace {
      * @throws std::bad_alloc when task-node publication cannot allocate storage.
      */
     inline void schedule(task &&new_task, core::runner *rnr) {
-        // TODO: I will return it back when I will create spawn groups
-        // new_task._coroutine.promise()._roaming = true;
         auto& self = core::dispatcher::get_instance();
         if (not rnr) {
             if (self._runners.size() == 1) {

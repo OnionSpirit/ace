@@ -119,3 +119,128 @@ TEST_F(router_slot_fixture, runner_router_handle_default_cancel) {
     ace::core::traits::runner_router_handle<ace::omni_node> router;
     EXPECT_NO_THROW(router.cancel());
 }
+
+namespace {
+struct address_router : ace::core::traits::runner_router_handle<ace::omni_node> {
+    const address_router* self {this};
+    int* alive;
+    explicit address_router(int& count) : alive(&count) { ++*alive; }
+    address_router(const address_router& other) : alive(other.alive) { ++*alive; }
+    address_router(address_router&& other) noexcept : alive(other.alive) { ++*alive; }
+    ~address_router() override { --*alive; }
+    bool redirect(ace::omni_node) override { return self == this; }
+};
+}
+
+// Relocation invokes the concrete constructor and survives the source storage lifetime.
+TEST_F(router_slot_fixture, relocation_survives_source) {
+    int alive = 0;
+    slot_t destination;
+    {
+        slot_t source;
+        source = address_router(alive);
+        destination << source;
+        EXPECT_FALSE(source);
+        EXPECT_EQ(1, alive);
+    }
+    // The self pointer detects byte copying even when stale storage remains readable.
+    EXPECT_TRUE(destination->redirect({}));
+    destination.release();
+    EXPECT_EQ(0, alive);
+}
+
+// Occupied replacement, empty transfer and self transfer retain exact ownership.
+TEST_F(router_slot_fixture, transfer_replaces_and_handles_self) {
+    int alive = 0;
+    slot_t source;
+    slot_t destination;
+    source = address_router(alive);
+    destination = address_router(alive);
+    destination << source;
+    EXPECT_EQ(1, alive);
+    auto* address = destination.get();
+    destination << destination;
+    destination << source;
+    EXPECT_EQ(address, destination.get());
+    destination.release();
+    EXPECT_EQ(0, alive);
+}
+
+// Forwarding preserves object address until release, while relocation then owns new storage.
+TEST_F(router_slot_fixture, forwarding_chains_without_relocation) {
+    int alive = 0;
+    slot_t source;
+    source = address_router(alive);
+    auto* address = source.get();
+    slot_t middle;
+    slot_t destination;
+    middle.forward_from(source);
+    destination.forward_from(middle);
+    EXPECT_EQ(address, destination.get());
+    EXPECT_FALSE(source);
+    EXPECT_FALSE(middle);
+    EXPECT_TRUE(destination->redirect({}));
+    slot_t relocated;
+    relocated << destination;
+    EXPECT_NE(address, relocated.get());
+    EXPECT_TRUE(relocated->redirect({}));
+    relocated.release();
+    EXPECT_EQ(0, alive);
+}
+
+// Returning a forwarded router to its original storage transfers ownership only.
+TEST_F(router_slot_fixture, forwarding_can_return_to_original_storage) {
+    int alive = 0;
+    slot_t original;
+    original = address_router(alive);
+    auto* address = original.get();
+    slot_t forwarded;
+    forwarded.forward_from(original);
+    // Copy would construct a second live object over the existing forwarded one.
+    EXPECT_THROW(original = forwarded, std::logic_error);
+    EXPECT_EQ(1, alive);
+    EXPECT_TRUE(forwarded->redirect({}));
+
+    original << forwarded;
+    EXPECT_EQ(address, original.get());
+    EXPECT_FALSE(forwarded);
+    EXPECT_EQ(1, alive);
+
+    forwarded.forward_from(original);
+    original = std::move(forwarded);
+    EXPECT_EQ(address, original.get());
+    EXPECT_EQ(1, alive);
+    original.release();
+    EXPECT_EQ(0, alive);
+}
+
+// Copy replacement destroys the previous object and slot copies own independent routers.
+TEST_F(router_slot_fixture, copy_replacement_and_slot_copy) {
+    int alive = 0;
+    address_router value(alive);
+    slot_t slot;
+    slot = value;
+    slot = static_cast<const address_router&>(value);
+    EXPECT_EQ(2, alive);
+    slot_t copy(slot);
+    EXPECT_EQ(3, alive);
+    EXPECT_NE(slot.get(), copy.get());
+    EXPECT_TRUE(copy->redirect({}));
+    slot_t moved(std::move(copy));
+    EXPECT_FALSE(copy);
+    EXPECT_TRUE(moved->redirect({}));
+}
+
+// A concrete router can move from a larger slot when it fits the destination capacity.
+TEST_F(router_slot_fixture, transfer_across_slot_capacities) {
+    int alive = 0;
+    ace::core::traits::router_slot<
+        ace::core::traits::runner_router_handle<ace::omni_node>, 128> source;
+    source = address_router(alive);
+    slot_t destination;
+    destination << source;
+    EXPECT_TRUE(destination->redirect({}));
+    EXPECT_FALSE(source);
+    destination.release();
+    EXPECT_EQ(0, alive);
+}

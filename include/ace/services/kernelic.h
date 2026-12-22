@@ -649,7 +649,8 @@ ping() {
     if (io_uring_sq_ready(&_ring) != 0)
         io_uring_submit(&_ring);
 
-    io_uring_cqe* cqe_s[max_entries] {};
+    // liburing fills the returned number of entries; unused slots are never read.
+    io_uring_cqe* cqe_s[max_entries];
     const auto cqe_count = io_uring_peek_batch_cqe(&_ring, cqe_s, max_entries);
     for (unsigned i = 0; i < cqe_count; ++i) {
         const auto cqe = cqe_s[i];

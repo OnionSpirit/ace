@@ -31,6 +31,7 @@
 #ifndef ACE_ROUTER_H
 #define ACE_ROUTER_H
 
+#include <cstdint>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -180,8 +181,8 @@ namespace ace::core::traits {
     template <typename router_handle_t, std::size_t slot_memsize_v = ACE_ROUTER_MEM_SIZE>
     struct router_slot {
 
-        /// @brief Construct an empty slot.
-        router_slot() = default;
+        /// @brief Construct an empty slot without initializing unused raw storage.
+        router_slot() noexcept {}
 
         /// @brief Copy the concrete router into independent storage.
         /// @throws std::logic_error if the concrete router is not copy constructible.
@@ -361,7 +362,7 @@ namespace ace::core::traits {
 
         router_handle_t* (*_relocate)(void*, router_handle_t*, bool, std::size_t) {};
         router_handle_t* _router {nullptr};                        ///< Owned router in local or forwarded storage.
-        alignas(ACE_BUS_SIZE) uint8_t _area [slot_memsize_v] {};         ///< In-place storage for the router object.
+        alignas(ACE_BUS_SIZE) uint8_t _area [slot_memsize_v];            ///< Raw storage initialized by placement construction.
     };
 
 }

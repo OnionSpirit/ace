@@ -556,4 +556,80 @@ TEST_F(compose_extra_fixture, pipe_borrows_immovable_temporary) {
     EXPECT_EQ(result, 42);
 }
 
+// A callable returning async retains the nested async result for a second await.
+TEST_F(compose_extra_fixture, pipe_callable_keeps_nested_async_result) {
+    ace::bus<int> input;
+    int result = 0;
+    auto run = [&]() -> ace::task {
+        auto nested = co_await (input.pull() >> [](int value) { return increment_pipe_async(value); });
+        static_assert(std::same_as<decltype(nested), ace::async<int>>);
+        result = co_await nested;
+    };
+    runner.attach(run());
+    drain();
+    input << 41;
+    drain();
+    EXPECT_EQ(result, 42);
+}
+
+struct pipe_lifetime_token {
+    int& destroyed;
+    ~pipe_lifetime_token() { ++destroyed; }
+};
+
+// Canceling while the sender is suspended destroys the owned responder exactly once.
+TEST_F(compose_extra_fixture, pipe_cancellation_releases_owned_responder) {
+    ace::bus<int> input;
+    int destroyed = 0;
+    bool called = false;
+    auto run = [&]() -> ace::task {
+        auto operation = input.pull() >> [token = std::make_unique<pipe_lifetime_token>(destroyed), &called](int) {
+            called = true;
+        };
+        co_await operation;
+    };
+    auto task = run();
+    auto state = task.observe();
+    runner.attach(std::move(task));
+    drain();
+    state.cancel();
+    drain();
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_FALSE(called);
+}
+
+struct suspended_pipe_context {
+    ace::bus<int>& gate;
+    int& destroyed;
+};
+
+ace::async<int> suspended_pipe_responder(suspended_pipe_context* context) {
+    pipe_lifetime_token token{context->destroyed};
+    co_return co_await context->gate.pull();
+}
+
+// Canceling an asynchronous responder releases its frame and suspended registration.
+TEST_F(compose_extra_fixture, pipe_cancellation_releases_suspended_responder) {
+    ace::bus<suspended_pipe_context*> input;
+    ace::bus<int> gate;
+    int destroyed = 0;
+    suspended_pipe_context context{gate, destroyed};
+    bool completed = false;
+    auto run = [&]() -> ace::task {
+        (void)co_await (input.pull() >> suspended_pipe_responder);
+        completed = true;
+    };
+    auto task = run();
+    auto state = task.observe();
+    runner.attach(std::move(task));
+    drain();
+    input << &context;
+    drain();
+    EXPECT_EQ(destroyed, 0);
+    state.cancel();
+    drain();
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_FALSE(completed);
+}
+
 } // namespace

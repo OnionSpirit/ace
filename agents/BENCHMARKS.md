@@ -989,3 +989,90 @@ Baseline `bbc89e1` и версия с исправлениями runner, composi
 | `bm_kernel_deferred_submission` | ms | 0.4893 | 0.4947 | +1.1% |
 
 Артефакты `/tmp/ace-bug-benchmark-before.json`, `/tmp/ace-bug-benchmark-after.json`.
+
+## Оптимизация pipe, router slot и I/O poll — 2026-12-22
+
+Baseline `5949f7f`. Pipe теперь использует один eager frame вместо двух. Пустой `router_slot` больше не обнуляет 56 байт сырого storage, сохраняет полную вместимость и две инициализированные pointer metadata. GCC `-O3` codegen для конструктора содержит только записи указателей вместо дополнительных 56 байт. I/O poll больше не обнуляет 32 KiB массива CQE-указателей; исходный benchmark binary содержал `memset(..., 0, 0x8000)` перед `io_uring_peek_batch_cqe`.
+
+Отдельный release-замер pipe: GCC 16.2.1, `-std=c++23 -O3 -DNDEBUG`, CPU 2 (Ryzen 5 7500F), один runner; 2 000 000 операций на итерацию, один warmup и семь повторов на вариант в каждом порядке. Ready future возвращал 1, sync callable либо async function-pointer responder возвращал 2; сумма проверена точно (`2 * count`). Время — ns на операцию. Измеряется совокупный эффект изменений; распределение вклада raw-slot и one-frame pipe отдельно не измерялось.
+
+| Вариант | Порядок | До, ns (диапазон) | После, ns (диапазон) | Δ |
+|---|---|---:|---:|---:|
+| Sync callable | До → после | 77.68 (77.57–78.01) | 23.57 (23.49–23.76) | -69.7% |
+| Coroutine responder | До → после | 130.88 (130.33–131.15) | 75.94 (75.52–76.20) | -42.0% |
+| Sync callable | После → до | 77.55 (77.32–78.17) | 23.13 (23.06–23.52) | -70.2% |
+| Coroutine responder | После → до | 131.80 (130.37–197.90) | 76.26 (75.80–76.77) | -42.1% |
+
+Исходный микробенчмарк текущей сессии `/tmp/ace-opt-pipe.cpp`, отдельные бинарники `/tmp/ace-opt-pipe-{before,after}`, сырые журналы `/tmp/ace-opt-pipe-{before,after}-{forward,reverse}.log`. Пример измеряемой операции:
+
+```cpp
+struct ready_int : ace::core::traits::future_traits<ready_int> {
+    IMPORT_FUTURE_ENV(ready_int)
+    bool await_ready() override { return true; }
+    bool await_suspend(auto) { return false; }
+    int await_resume() const { return 1; }
+};
+ace::async<int> async_increment(int value) { co_return value + 1; }
+ace::task pipe_load(std::uint64_t count, std::uint64_t& sum, bool asynchronous) {
+    for (std::uint64_t i = 0; i < count; ++i) {
+        if (asynchronous) sum += co_await (ready_int{} >> async_increment);
+        else sum += co_await (ready_int{} >> [](int value) { return value + 1; });
+    }
+}
+```
+
+### Полный макробенчмарк после оптимизации
+
+Тот же baseline `5949f7f`, GCC 16.2.1, C++23, release `-O3 -DNDEBUG`, Google Benchmark 1.8.4, Ryzen 5 7500F, CPU 0–7, governor powersave. В каждой версии выполнены 108 вариантов по пять повторов; все 1080 измерений без ошибок. Затем 15 вариантов в обратном порядке, ещё 150 измерений. Медианы wall time, диапазон по пяти измерениям. В карточках BM1–BM29 записаны результаты всех вариантов и соответствующие повторные измерения.
+
+```sh
+taskset -c 0-7 ./ace_benchmarks --benchmark_min_time=0.05s --benchmark_repetitions=5 --benchmark_out=results.json
+```
+
+В полной серии 103 из 108 вариантов укладываются в ±10% изменения медианы, медиана всех изменений +0,38%. Reverse повтор не подтвердил первоначальные замедления cutex capture (+12,5%, затем −0,6%) и direct Nukes MPMC 4P/4C (+37,0%, затем −1,5%). Короткий repeated_short_run/8/10 меняет знак (−28,8%, затем +10,3%). Pipe I/O roundtrip воспроизводимо ускорен (−25,6% и −25,8%). Spawn join в обратном порядке +1,0%, устойчивое замедление дополнительно не установлено. Помимо микробенчмарка composition pipe и BM14 (pipe I/O roundtrip), устойчивое ускорение по этой серии не установлено.
+
+### Контрольные варианты — исходный порядок
+
+| Сценарий | Ед. | До, диапазон | После, диапазон | Δ времени |
+|---|---|---:|---:|---:|
+| `bm_cutex_race_capture` | ms | 575.6 [520.3–641.9] | 647.8 [582–703.1] | +12.5% |
+| `bm_spawn_cancel` | ms | 0.01001 [0.009943–0.01002] | 0.009746 [0.009599–0.009897] | -2.6% |
+| `bm_spawn_join` | ms | 2.81 [2.799–2.814] | 2.877 [2.85–2.892] | +2.4% |
+| `bm_schedule_throughput/1` | ms | 17.44 [17.32–17.52] | 17.28 [17.21–17.54] | -0.9% |
+| `bm_schedule_throughput/4` | ms | 27.08 [26.7–28.06] | 29.13 [28.21–29.57] | +7.6% |
+| `bm_pipe_io_roundtrip` | ms | 53.15 [53.04–53.48] | 39.55 [39.21–39.86] | -25.6% |
+| `bm_reattach_migration` | ms | 13.27 [12.11–14.44] | 12.16 [11.25–12.77] | -8.3% |
+| `bm_connection_link_idle_cancel/1` | ms | 3.071 [3.048–3.092] | 3.101 [3.042–3.117] | +1.0% |
+| `bm_connection_link_idle_cancel/10` | ms | 3.182 [3.137–3.184] | 3.347 [3.297–3.361] | +5.2% |
+| `bm_connection_link_idle_cancel/100` | ms | 3.606 [3.577–3.727] | 3.772 [3.746–3.825] | +4.6% |
+| `bm_repeated_short_run/8/10` | us | 5.238 [3.412–5.853] | 3.732 [3.559–4.959] | -28.8% |
+| `bm_dynamic_mpmc_queue/4/4/real_time` | ms | 5.965 [3.718–7.968] | 8.171 [8.079–8.36] | +37.0% |
+| `bm_kernel_deferred_submission` | ms | 0.4882 [0.4874–0.4889] | 0.4977 [0.4964–0.4991] | +1.9% |
+| `bm_buffer_materialize<conversion::text>/4096/16` | ns | 118 [117.6–119] | 128.9 [125.5–132.7] | +9.3% |
+| `bm_buffer_materialize<conversion::bytes>/64/16` | ns | 75.75 [73.76–76.18] | 67.1 [64.91–68.52] | -11.4% |
+
+### Контрольные варианты — обратный порядок
+
+| Сценарий | Ед. | До, диапазон | После, диапазон | Δ времени |
+|---|---|---:|---:|---:|
+| `bm_cutex_race_capture` | ms | 636.7 [609.7–683.9] | 633.1 [601.7–663.6] | -0.6% |
+| `bm_spawn_cancel` | ms | 0.009453 [0.009384–0.009805] | 0.009045 [0.008971–0.009189] | -4.3% |
+| `bm_spawn_join` | ms | 2.853 [2.826–2.893] | 2.88 [2.861–2.966] | +1.0% |
+| `bm_schedule_throughput/1` | ms | 17.45 [17.31–17.58] | 17.13 [17.02–17.25] | -1.8% |
+| `bm_schedule_throughput/4` | ms | 29.38 [28.9–29.89] | 27.68 [26.34–29.11] | -5.8% |
+| `bm_pipe_io_roundtrip` | ms | 53.58 [53.49–66.4] | 39.77 [39.7–51.07] | -25.8% |
+| `bm_reattach_migration` | ms | 12.76 [12.29–12.86] | 13.13 [12.33–13.72] | +2.9% |
+| `bm_connection_link_idle_cancel/1` | ms | 3.098 [3.081–3.129] | 3.107 [3.063–3.118] | +0.3% |
+| `bm_connection_link_idle_cancel/10` | ms | 3.197 [3.152–3.295] | 3.35 [3.303–3.404] | +4.8% |
+| `bm_connection_link_idle_cancel/100` | ms | 3.724 [3.553–3.944] | 3.817 [3.791–3.851] | +2.5% |
+| `bm_repeated_short_run/8/10` | us | 4.125 [3.551–5.109] | 4.551 [3.443–6.381] | +10.3% |
+| `bm_dynamic_mpmc_queue/4/4/real_time` | ms | 8.251 [8.195–8.293] | 8.131 [7.905–8.456] | -1.5% |
+| `bm_kernel_deferred_submission` | ms | 0.4978 [0.4971–0.4989] | 0.4991 [0.4953–0.5003] | +0.3% |
+| `bm_buffer_materialize<conversion::text>/4096/16` | ns | 131.9 [131–132.4] | 126.3 [124.5–126.9] | -4.3% |
+| `bm_buffer_materialize<conversion::bytes>/64/16` | ns | 63.63 [62.53–67.3] | 67.39 [64.63–70.76] | +5.9% |
+
+Артефакты `/tmp/ace-opt-benchmark-before.json`, `/tmp/ace-opt-benchmark-after.json`, `/tmp/ace-opt-benchmark-before-reverse.json`, `/tmp/ace-opt-benchmark-after-reverse.json`. Дополнительная серия использовала фильтр:
+
+```sh
+^(bm_dynamic_mpmc_queue/4/4/real_time|bm_cutex_race_capture|bm_repeated_short_run/8/10|bm_pipe_io_roundtrip|bm_buffer_materialize<conversion::bytes>/64/16|bm_spawn_join|bm_spawn_cancel|bm_schedule_throughput/[14]|bm_reattach_migration|bm_kernel_deferred_submission|bm_connection_link_idle_cancel/(1|10|100)|bm_buffer_materialize<conversion::text>/4096/16)$
+```

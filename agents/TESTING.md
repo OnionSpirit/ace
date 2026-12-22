@@ -2,9 +2,9 @@
 
 Цель: 95-100% покрытия кодовой базы + проверка всех механик и их взаимодействий.
 
-> **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3108/3206 =
-> 96.94%** уникальных исполняемых строк `include/ace/**`. Текущая
-> default-конфигурация регистрирует 619 проверок ACE, в том числе 610 GTests, две
+> **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
+> 96.97%** уникальных исполняемых строк `include/ace/**`. Текущая
+> default-конфигурация регистрирует 623 проверок ACE, в том числе 614 GTests, две
 > Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router size и kernel storage. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
@@ -106,30 +106,30 @@ tests, отклоняет parameterized macros и дубликаты. Семь u
 
 ## Текущее покрытие
 
-**Измерение (2026-12-22):** GCC 16.2.1, ASan, gcov JSON, union уникальных исполняемых строк по 40 fixture TU. Множественные include и template-инстанцирования не учитываются повторно. Все 581 GTest прошли без ошибок и пропусков. Предыдущее историческое измерение от 2026-08-23 составляло 2262/2398 = 94.33%.
+**Измерение (2026-12-22, после оптимизации):** GCC 16.2.1, ASan, gcov JSON, union уникальных исполняемых строк по 40 fixture TU. Множественные include и template-инстанцирования не учитываются повторно. Все 614 GTest прошли без ошибок и пропусков. Предыдущее измерение до закрытия TODO составляло 3108/3206 = 96.94%; историческое измерение от 2026-08-23 — 2262/2398 = 94.33%.
 
-**Итог: 3108/3206 = 96.94%**
+**Итог: 3232/3333 = 96.97%**
 
 | Модуль | Покрыто / исполняемо | Покрытие |
 |--------|-----------------------|----------|
 | `console` | 43/43 | 100% |
-| `arena` | 196/202 | 97.03% |
-| `async` | 204/205 | 99.51% |
+| `arena` | 197/202 | 97.52% |
+| `async` | 155/155 | 100% |
 | `async_handle` | 73/84 | 86.90% |
-| `compose` | 139/152 | 91.45% |
+| `compose` | 171/183 | 93.44% |
 | `control` | 74/74 | 100% |
-| `dispatcher` | 177/182 | 97.25% |
-| `runner` | 250/264 | 94.70% |
+| `dispatcher` | 178/183 | 97.27% |
+| `runner` | 288/305 | 94.43% |
 | `signal` | 10/10 | 100% |
 | `id_alloc` | 12/12 | 100% |
 | `lifetime` | 11/11 | 100% |
 | `omniptr` | 29/29 | 100% |
 | `queue` | 120/122 | 98.36% |
 | `future` | 9/9 | 100% |
-| `promise` | 74/76 | 97.37% |
-| `routing` | 35/39 | 89.74% |
+| `promise` | 126/129 | 97.67% |
+| `routing` | 79/89 | 88.76% |
 | `service` | 53/54 | 98.15% |
-| `fs` | 50/51 | 98.04% |
+| `fs` | 52/52 | 100% |
 | `backup` | 43/44 | 97.73% |
 | `channel` | 133/135 | 98.52% |
 | `cutex` | 73/73 | 100% |
@@ -141,11 +141,11 @@ tests, отклоняет parameterized macros и дубликаты. Семь u
 | `spawn` | 9/9 | 100% |
 | `timeout` | 35/36 | 97.22% |
 | `io` | 501/521 | 96.16% |
-| `net` | 309/315 | 98.10% |
+| `net` | 313/316 | 99.05% |
 | `clock` | 192/199 | 96.48% |
-| `kernelic` | 214/215 | 99.53% |
+| `kernelic` | 213/214 | 99.53% |
 
-Осталось 98 непокрытых исполняемых строк. Наибольшее число — `io.h` (20), `runner.h` (14), `compose.h` (13), `async_handle.h` (11). В числе оставшихся путей обработка ошибок/нехватки памяти, отмена отдельных роутеров и специальные ветви scheduler. Отдельная метрика branch coverage не измерялась.
+Осталась 101 непокрытая исполняемая строка. Наибольшее число — `io.h` (20), `runner.h` (17), `compose.h` (12), `async_handle.h` (11), `routing.h` (10). В числе оставшихся путей обработка ошибок/нехватки памяти, отмена отдельных роутеров и специальные ветви scheduler. Отдельная метрика branch coverage не измерялась.
 
 B32/B33 проверяют отмену owning/direct `close_query`, move-assignment и self-move
 для `io::link` и net entities. В тесте повторно используется номер закрытого FD.
@@ -1058,7 +1058,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 29 |
 | `tests/channel_fixture.cpp` | `channel_fixture` | 1 |
 | `tests/clock_initialization_fixture.cpp` | `clock_initialization_fixture` | 2 |
-| `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 23 |
+| `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 26 |
 | `tests/console_fixture.cpp` | `console_fixture` | 9 |
 | `tests/context_fixture.cpp` | `context_fixture` | 33 |
 | `tests/control_block_fixture.cpp` | `control_block_fixture` | 14 |
@@ -1080,7 +1080,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 14 |
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 15 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 20 |
-| `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 15 |
+| `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 16 |
 | `tests/runner_fixture.cpp` | `runner_fixture` | 27 |
 | `tests/service_fixture.cpp` | `service_fixture` | 10 |
 | `tests/signal_fixture.cpp` | `signal_fixture` | 7 |
@@ -1092,15 +1092,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **610** |
+| **Итого: 40 файлов** | | **614** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **619 ACE** tests:
-610 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **623 ACE** tests:
+614 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 618 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
+capability и содержит 622 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -1218,7 +1218,7 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 python3 discover_tests.py discover tests/*_fixture.cpp
 ```
 
-Команда возвращает 610 уникальных имён GTest. Meson выполняет эту же
+Команда возвращает 614 уникальных имён GTest. Meson выполняет эту же
 команду при setup, регистрирует каждый name отдельным `--gtest_filter`, а
 `ace_tests.discovery_consistency` через `verify` подтверждает совпадение списка
 source declarations с `ace_tests --gtest_list_tests`.
@@ -1779,3 +1779,11 @@ meson test -C "$build" --suite ace --no-rebuild --print-errorlogs --num-processe
 GCC 16.2.1, ASan+UBSan с LSan и `ace_entry=true`: 626/626. GCC TSan, default entry: 618/618. Clang 22.1.8 ASan+UBSan с LSan: 619/619. Все три профиля прошли по пять shuffled повторов всех 610 GTest, 3050/3050 каждый. Doxygen: 0 предупреждений. Журналы `/tmp/ace-bug-final-{asan-entry,tsan,clang}-suite.log` и соответствующие `-shuffle.log`.
 
 Проверено семь optional-entry сценариев (`ace_entry.*`), в том числе раннее и отложенное исключение для обоих overloads. До исправления оба ранних исключения воспроизводимо возвращали код 0.
+
+## Оптимизация после глубокого ревью — 2026-12-22
+
+Добавлены четыре GTest: вложенный async-результат обычного pipe callable, cleanup временного responder при отмене во время ожидания sender и при ожидании async responder, placement construction router после заполнения сырого storage ненулевыми байтами. Существующие проверки всех шести overloads, rvalue-only callable, immovable future и move-only composition results сохранены. Отдельное включение `ace/core/traits/routing.h` проверено GCC и Clang.
+
+GCC 16.2.1, ASan+UBSan с LSan и `ace_entry=true`: 630/630. GCC TSan, default entry: 622/622. Clang 22.1.8 ASan+UBSan с LSan: 623/623. Во всех трёх профилях `ace_tests --gtest_shuffle --gtest_repeat=5` — 3070/3070; семь проверок optional entry прошли. Doxygen: 0 предупреждений. Журналы `/tmp/ace-opt-final-{asan-entry,tsan,clang}-suite.log` и соответствующие `-shuffle.log`.
+
+Отдельный GCC ASan coverage-прогон — 614/614, seed 527. Union gcov JSON по 40 fixture TU: 3232/3333 = 96.97%. Журналы `/tmp/ace-opt-final-coverage-run.log`, `/tmp/ace-opt-final-coverage-union.json`, `/tmp/ace-opt-final-doxygen/warnings.log`.

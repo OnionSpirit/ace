@@ -867,3 +867,9 @@ scope и передаёт ссылки, сохраняя lifetime до completio
 Это ограниченный контракт, не поддержка произвольных over-aligned locals.
 UBSan alignment не отключён; arena и протокол cross-thread release сохранены.
 Дополнительные padding/cookie из версии B87 от01.11 удалены по запросу пользователя.
+
+## Оптимизация после ревью корректности — 2026-12-22
+
+Pipe `compose` создаёт один eager coroutine frame; storage-параметры владеют movable rvalue-операндами и заимствуют lvalues/immovable temporaries. Все шесть overloads сохраняют прежние return types и forwarding callable. Coroutine function pointer выполняет flatten, generic callable сохраняет вложенный тип результата.
+
+`router_slot` и CQE scratch array больше не обнуляют неиспользуемое raw storage. Router pointer metadata инициализируется, объект создаётся placement constructor; I/O poll читает только возвращённый `io_uring_peek_batch_cqe` префикс. Размер и вместимость slot сохраняются. Дублированное поле `promise_type::_locals` оставлено из-за требования сохранения существующих интерфейсов.

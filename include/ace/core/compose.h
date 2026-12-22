@@ -601,16 +601,32 @@ namespace ace::core {
     }
 
     namespace detail {
-        /** @brief Keep rvalue pipe operands alive until the eager operation completes. */
-        template <typename sender_t, typename responder_t>
-        auto compose_owned(sender_t sender, responder_t responder)
-            -> decltype(compose_borrowed(std::forward<sender_t>(sender), std::forward<responder_t>(responder))) {
-            using result_t = meta::resume_type<decltype(compose_borrowed(std::forward<sender_t>(sender), std::forward<responder_t>(responder)))>;
-            if constexpr (std::is_void_v<result_t>) {
-                co_await compose_borrowed(std::forward<sender_t>(sender), std::forward<responder_t>(responder));
-                co_return;
+        /**
+         * @brief Execute a pipe using one coroutine frame that holds its operands.
+         * @tparam result_t Declared result type of the public overload.
+         * @tparam flatten Whether to await the responder's coroutine result.
+         * @tparam sender_t Value or borrowed reference to the sender.
+         * @tparam responder_t Value or borrowed reference to the responder.
+         * @param sender Upstream future, awaited before invoking the responder.
+         * @param responder Callable invoked with the upstream result, if any.
+         * @return Eager operation that owns its movable temporary operands.
+         */
+        template <typename result_t, bool flatten, typename sender_t, typename responder_t>
+        promise<result_t> compose_owned(sender_t sender, responder_t responder) {
+            if constexpr (std::is_void_v<meta::resume_type<std::remove_reference_t<sender_t>>>) {
+                co_await sender;
+                if constexpr (flatten)
+                    co_return co_await std::forward<responder_t>(responder)();
+                else
+                    co_return std::forward<responder_t>(responder)();
             } else {
-                co_return co_await compose_borrowed(std::forward<sender_t>(sender), std::forward<responder_t>(responder));
+                using input_t = meta::resume_type<std::remove_reference_t<sender_t>>;
+                if constexpr (flatten)
+                    co_return co_await std::forward<responder_t>(responder)(
+                        std::forward<input_t>(co_await sender));
+                else
+                    co_return std::forward<responder_t>(responder)(
+                        std::forward<input_t>(co_await sender));
             }
         }
     }
@@ -620,11 +636,15 @@ namespace ace::core {
      * @details Lvalues and immovable temporaries are borrowed and must outlive completion
      * or cancellation. Movable rvalues are stored in the operation frame. An
      * immovable temporary is safe when directly awaited within its full expression.
+     * @tparam result_t Declared result type of the public overload.
+     * @tparam flatten Whether to await the responder's coroutine result.
+     * @tparam sender_t Forwarded upstream future type.
+     * @tparam responder_t Forwarded callable type.
      * @param sender Upstream future.
      * @param responder Callable invoked after the sender completes.
      * @return Eager operation owning its movable rvalue inputs.
      */
-    template <typename sender_t, typename responder_t>
+    template <typename result_t, bool flatten, typename sender_t, typename responder_t>
     requires meta::is_future<std::remove_reference_t<sender_t>>
     auto compose_store(sender_t&& sender, responder_t&& responder) {
         using stored_sender_t = std::conditional_t<
@@ -633,7 +653,7 @@ namespace ace::core {
         using stored_responder_t = std::conditional_t<
             std::is_lvalue_reference_v<responder_t> or not std::is_move_constructible_v<std::decay_t<responder_t>>,
             responder_t&&, std::decay_t<responder_t>>;
-        return detail::compose_owned<stored_sender_t, stored_responder_t>(
+        return detail::compose_owned<result_t, flatten, stored_sender_t, stored_responder_t>(
             std::forward<sender_t>(sender), std::forward<responder_t>(responder));
     }
 
@@ -643,7 +663,8 @@ namespace ace::core {
     requires (not std::same_as<meta::resume_type<sender_t>, void>)
     promise<async_return> compose(sender_t&& sender,
         async<async_return, async_promise_rule_t>(responder)(async_input)) {
-        return compose_store(std::forward<sender_t>(sender), std::move(responder));
+        static_assert(std::same_as<std::decay_t<async_input>, meta::resume_type<sender_t>>, ACE_INCOMPATIBLE_COMPOSE_ERROR);
+        return compose_store<async_return, true>(std::forward<sender_t>(sender), std::move(responder));
     }
 
     /// @brief Compose a void sender with a coroutine responder, owning temporary inputs.
@@ -652,21 +673,22 @@ namespace ace::core {
     requires std::same_as<meta::resume_type<sender_t>, void>
     promise<async_return> compose(sender_t&& sender,
         async<async_return, async_promise_rule_t>(responder)()) {
-        return compose_store(std::forward<sender_t>(sender), std::move(responder));
+        return compose_store<async_return, true>(std::forward<sender_t>(sender), std::move(responder));
     }
 
     /// @brief Compose a valued sender with a function responder, owning temporary inputs.
     template <meta::is_future sender_t, typename foo_return, typename foo_input>
     requires (not std::same_as<meta::resume_type<sender_t>, void>)
     promise<foo_return> compose(sender_t&& sender, foo_return(responder)(foo_input)) {
-        return compose_store(std::forward<sender_t>(sender), std::move(responder));
+        static_assert(std::same_as<std::decay_t<foo_input>, meta::resume_type<sender_t>>, ACE_INCOMPATIBLE_COMPOSE_ERROR);
+        return compose_store<foo_return, false>(std::forward<sender_t>(sender), std::move(responder));
     }
 
     /// @brief Compose a void sender with a function responder, owning temporary inputs.
     template <meta::is_future sender_t, typename foo_return>
     requires std::same_as<meta::resume_type<sender_t>, void>
     promise<foo_return> compose(sender_t&& sender, foo_return(responder)()) {
-        return compose_store(std::forward<sender_t>(sender), std::move(responder));
+        return compose_store<foo_return, false>(std::forward<sender_t>(sender), std::move(responder));
     }
 
     /// @brief Compose a valued sender with a callable, preserving its value category.
@@ -674,7 +696,8 @@ namespace ace::core {
     requires (not std::same_as<meta::resume_type<sender_t>, void>)
     auto compose(sender_t&& sender, callable_t&& responder)
         -> promise<std::invoke_result_t<std::decay_t<callable_t>, meta::resume_type<sender_t>&&>> {
-        return compose_store(std::forward<sender_t>(sender), std::forward<callable_t>(responder));
+        return compose_store<std::invoke_result_t<std::decay_t<callable_t>, meta::resume_type<sender_t>&&>, false>(
+            std::forward<sender_t>(sender), std::forward<callable_t>(responder));
     }
 
     /// @brief Compose a void sender with a callable, preserving its value category.
@@ -682,7 +705,8 @@ namespace ace::core {
     requires std::same_as<meta::resume_type<sender_t>, void>
     auto compose(sender_t&& sender, callable_t&& responder)
         -> promise<std::invoke_result_t<std::decay_t<callable_t>>> {
-        return compose_store(std::forward<sender_t>(sender), std::forward<callable_t>(responder));
+        return compose_store<std::invoke_result_t<std::decay_t<callable_t>>, false>(
+            std::forward<sender_t>(sender), std::forward<callable_t>(responder));
     }
 
 } // end namespace ace::core

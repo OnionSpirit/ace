@@ -1,4 +1,5 @@
 #include <stdexcept>
+#include <cstring>
 
 #include <gtest/gtest.h>
 
@@ -211,6 +212,20 @@ TEST_F(router_slot_fixture, forwarding_can_return_to_original_storage) {
     EXPECT_EQ(address, original.get());
     EXPECT_EQ(1, alive);
     original.release();
+    EXPECT_EQ(0, alive);
+}
+
+// Placement construction does not rely on the unused storage being zero-filled.
+TEST_F(router_slot_fixture, dirty_storage_supports_router_lifetime) {
+    int alive = 0;
+    slot_t source;
+    slot_t destination;
+    std::memset(source._area, 0xA5, sizeof(source._area));
+    std::memset(destination._area, 0x5A, sizeof(destination._area));
+    source = address_router(alive);
+    destination << source;
+    EXPECT_TRUE(destination->redirect({}));
+    destination.release();
     EXPECT_EQ(0, alive);
 }
 

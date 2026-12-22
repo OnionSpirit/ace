@@ -326,20 +326,33 @@ TEST_F(router_slot_fixture, copy_replacement_and_slot_copy) {
     EXPECT_TRUE(moved->redirect({}));
 }
 
-// A concrete router can move from a larger slot when it fits the destination capacity.
-TEST_F(router_slot_fixture, transfer_across_slot_capacities) {
-    int alive = 0;
-    ace::core::traits::router_slot<
-        ace::core::traits::runner_router_handle<ace::omni_node>, 128> source;
-    source = address_router(alive);
-    auto* address = source.get();
-    slot_t destination;
-    destination << source;
-    EXPECT_EQ(address, destination.get());
-    EXPECT_TRUE(destination->redirect({}));
-    EXPECT_FALSE(source);
-    destination.release();
-    EXPECT_EQ(0, alive);
+// A router larger than a pool chunk uses the arena's transient path and stays put.
+TEST_F(router_slot_fixture, transient_router_transfer_and_copy) {
+    struct alignas(16) large_router final : test_router {
+        std::byte padding[8192] {};
+        bool redirect(ace::omni_node) override { return padding[8191] == std::byte{42}; }
+    };
+    auto& arena = ace::core::arena::get_instance();
+    const auto baseline = arena.stats().malloc_count;
+    {
+        slot_t source, destination;
+        large_router value;
+        value.padding[8191] = std::byte{42};
+        source = value;
+        EXPECT_EQ(baseline + 1, arena.stats().malloc_count);
+        auto* address = source.get();
+        destination << source;
+        EXPECT_FALSE(source);
+        EXPECT_EQ(address, destination.get());
+        // The last byte must survive both ownership transfer and independent cloning.
+        source = destination;
+        EXPECT_NE(source.get(), destination.get());
+        EXPECT_EQ(baseline + 2, arena.stats().malloc_count);
+        EXPECT_TRUE(source->redirect({}));
+        EXPECT_TRUE(destination->redirect({}));
+    }
+    EXPECT_EQ(baseline, arena.stats().malloc_count);
+    EXPECT_EQ(0, test_router::alive_count);
 }
 
 // A move-only final router with an adjusted interface address transfers without cloning.
@@ -363,17 +376,18 @@ TEST_F(router_slot_fixture, move_only_multiple_inheritance) {
     EXPECT_EQ(0, test_router::alive_count);
 }
 
-// Narrowing transfer rejects an oversized router without mutating either owner.
-TEST_F(router_slot_fixture, rejected_narrowing_preserves_both_owners) {
-    struct large_router final : test_router { std::byte padding[80] {}; };
-    ace::core::traits::router_slot<ace::runner_router, 128> source;
+// Denying a large transient installation must preserve the previous router.
+TEST_F(router_slot_fixture, transient_allocation_failure_preserves_owner) {
+    struct large_router final : test_router { std::byte padding[8192] {}; };
     slot_t destination;
-    source = large_router{};
     destination = test_router{};
-    auto* first = source.get();
-    auto* second = destination.get();
-    EXPECT_THROW(destination << source, std::logic_error);
-    EXPECT_EQ(first, source.get());
-    EXPECT_EQ(second, destination.get());
-    EXPECT_EQ(2, test_router::alive_count);
+    auto* address = destination.get();
+    auto& config = ace::cfg::g_config;
+    const auto saved = config;
+    config._max_allocation_size = 1;
+    config._breach_memory_limit = false;
+    EXPECT_THROW(destination = large_router{}, std::bad_alloc);
+    config = saved;
+    EXPECT_EQ(address, destination.get());
+    EXPECT_EQ(1, test_router::alive_count);
 }

@@ -359,19 +359,19 @@ ace::task consume_numbers() {
 ACE futures install a router in the waiting coroutine. The runner forwards the
 coroutine node to that router instead of repeatedly polling the coroutine.
 
-A `router_slot` stores a single raw pointer and releases its router
-automatically. An empty slot allocates nothing. Installing a router allocates
-one chunk in the current thread's ACE arena and can throw `std::bad_alloc`.
-Nested coroutines transfer ownership up the await chain without reference
-counting. The router stays at the same address, and the source slot becomes
-empty. A regular slot copy still clones a copyable router. The concrete size
-limit remains `ACE_ROUTER_MEM_SIZE`.
+A `router_slot<Handle>` holds one `std::unique_ptr`. An empty slot allocates
+nothing. Installing a concrete router allocates one chunk in the current
+thread's ACE arena and can throw `std::bad_alloc`. Nested coroutines transfer
+ownership without reference counting or moving the router. Its address stays
+stable and the source slot becomes empty. Copying a populated slot clones
+the router if it is copyable.
 
-For custom futures, `slot.release()` destroys the router immediately.
+Custom futures no longer specify a slot capacity. Use `router_slot<Handle>`
+without a size argument. The router must fit the arena budget and require at
+most 16-byte alignment. Large routers use the arena's transient allocation
+path. Calling `slot.release()` destroys the router immediately.
 `auto owner = slot.reset()` detaches it until the returned owner is destroyed.
 Discarding the return value releases the router at the end of the expression.
-Moving a router into a smaller slot with insufficient capacity throws
-`std::logic_error` and preserves both slots.
 
 Rebuild all translation units and the entry library together after this layout
 change. The redundant `promise_type::_locals` member was removed. Extensions

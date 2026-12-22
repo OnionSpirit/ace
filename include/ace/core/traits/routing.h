@@ -37,7 +37,6 @@
 #include <type_traits>
 #include <utility>
 #include "ace/core/arena.h"
-#include "ace/core/tools/macro.h"
 
 namespace ace::core::traits {
 
@@ -160,7 +159,7 @@ namespace ace::core::traits {
     namespace detail {
 
         /**
-         * @brief Type-erased arena allocation shared by all slot capacities.
+         * @brief Type-erased owner of an arena-allocated router.
          * @tparam handle_t Interface exposed by the slot.
          * @details The interface may be a non-leading base of a final router.
          * Keep its adjusted address alongside the object, outside the promise.
@@ -181,8 +180,6 @@ namespace ace::core::traits {
 
             /// @brief Make an independent copy or throw if the router is move-only.
             virtual std::unique_ptr<router_owner> clone() const = 0;
-            /// @brief Concrete size for transfers to a smaller capacity.
-            virtual std::size_t size() const noexcept = 0;
             virtual ~router_owner() = default;
         };
 
@@ -207,8 +204,6 @@ namespace ace::core::traits {
                 else
                     throw std::logic_error("router is not copy constructible");
             }
-
-            std::size_t size() const noexcept override { return sizeof(router_t); }
         };
     }
 
@@ -217,34 +212,27 @@ namespace ace::core::traits {
      * @details An empty slot allocates nothing. Installing a concrete router or
      * copying a populated slot allocates one chunk. Moves and nesting transfer
      * only its owning pointer, so source storage can be reused immediately.
+     * The concrete router may have any size that fits the arena budget and
+     * must not require alignment greater than @c arena::kAlignment.
      * Borrowed references held by the router must still outlive its use.
      * @tparam router_handle_t Interface of the stored routers.
-     * @tparam slot_memsize_v Maximum concrete router size in bytes.
      * @warning Synchronize access to the slot. Ownership may pass to another
      * thread, which returns storage through the arena's foreign-release protocol.
      */
-    template<typename router_handle_t, std::size_t slot_memsize_v = ACE_ROUTER_MEM_SIZE>
+    template<typename router_handle_t>
     struct router_slot {
     private:
-        template<typename, std::size_t> friend struct router_slot;
         using owner_t = detail::router_owner<router_handle_t>;
-        owner_t* _owner {}; ///< Sole owner of the arena allocation, null in an empty slot.
-
-        /// @brief Adopt the new owner before destroying the previous router.
-        constexpr void replace(owner_t* next) noexcept {
-            if (auto* previous = std::exchange(_owner, next)) delete previous;
-        }
+        std::unique_ptr<owner_t> _owner; ///< One arena allocation, empty until installation.
 
         template<typename arg_t>
         router_slot& install(arg_t&& router) {
-            using router_t = std::remove_cvref_t<arg_t>;
-            static_assert(sizeof(router_t) <= slot_memsize_v,
-                "[router_carry]: router size can't be larger than passed slot memsize");
-            static_assert(alignof(router_t) <= ACE_BUS_SIZE,
-                "router alignment exceeds slot alignment");
+            using owned_t = detail::owned_router<router_handle_t, std::remove_cvref_t<arg_t>>;
+            static_assert(alignof(owned_t) <= arena::kAlignment,
+                "router alignment exceeds arena alignment");
+            // make_unique uses the owner's arena-specific allocation and rollback.
             if (get() != std::addressof(router))
-                replace(new detail::owned_router<router_handle_t, router_t>(
-                    std::forward<arg_t>(router)));
+                _owner = std::make_unique<owned_t>(std::forward<arg_t>(router));
             return *this;
         }
 
@@ -259,13 +247,10 @@ namespace ace::core::traits {
          * @throws std::bad_alloc if the arena cannot allocate a copy.
          */
         router_slot(const router_slot& source)
-            : _owner(source ? source._owner->clone().release() : nullptr) {}
+            : _owner(source ? source._owner->clone() : nullptr) {}
 
         /// @brief Transfer the pointer, leaving the source empty.
-        constexpr router_slot(router_slot&& source) noexcept : _owner(std::exchange(source._owner, nullptr)) {}
-
-        /// @brief Destroy the owned router, including after transfer to another thread.
-        constexpr ~router_slot() { release(); }
+        constexpr router_slot(router_slot&&) noexcept = default;
 
         /// @brief Replace the router with an independent copy, preserving the old one on failure.
         router_slot& operator=(const router_slot& source) {
@@ -274,10 +259,7 @@ namespace ace::core::traits {
         }
 
         /// @brief Take the source pointer, releasing any previous router.
-        constexpr router_slot& operator=(router_slot&& source) noexcept {
-            replace(std::exchange(source._owner, nullptr));
-            return *this;
-        }
+        constexpr router_slot& operator=(router_slot&&) noexcept = default;
 
         /**
          * @brief Install a copy of a concrete router.
@@ -303,21 +285,11 @@ namespace ace::core::traits {
 
         /**
          * @brief Transfer ownership without relocating the router.
-         * @tparam capacity Source slot capacity.
          * @param source Source slot. Empty and self transfers have no effect.
          * @return This slot.
-         * @throws std::logic_error if the concrete router exceeds the destination
-         * capacity. Both slots then retain their original owners.
          */
-        template<std::size_t capacity>
-        router_slot& operator<<(router_slot<router_handle_t, capacity>& source)
-            noexcept(capacity <= slot_memsize_v) {
-            if (not source) return *this;
-            if constexpr (capacity > slot_memsize_v) {
-                if (source._owner->size() > slot_memsize_v)
-                    throw std::logic_error("router exceeds destination capacity");
-            }
-            replace(std::exchange(source._owner, nullptr));
+        router_slot& operator<<(router_slot& source) noexcept {
+            if (source) _owner = std::move(source._owner);
             return *this;
         }
 
@@ -325,7 +297,7 @@ namespace ace::core::traits {
         void forward_from(router_slot& source) noexcept { *this << source; }
 
         /// @brief Destroy the active router and return its chunk to the arena.
-        constexpr void release() noexcept { replace(nullptr); }
+        constexpr void release() noexcept { _owner.reset(); }
 
         /**
          * @brief Detach the router and return its ownership without relocating it.

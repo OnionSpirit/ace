@@ -57,6 +57,8 @@ struct context_fixture : base_fixture {
 
     // Track the installed router only. Moving it into a slot leaves an inert temporary.
     struct traced_router final : ace::runner_router {
+        // Force real nested suspension and cancellation to carry a non-inline router.
+        [[maybe_unused]] std::byte payload[128] {};
         events* log;
         explicit traced_router(events& log) : log(&log) {}
         traced_router(traced_router&& other) noexcept : log(std::exchange(other.log, nullptr)) {}
@@ -608,5 +610,34 @@ TEST_F(context_fixture, join_queue_allocation_failure_is_catchable) {
     target.release_waiters();
     while (runner.run()) {}
     EXPECT_TRUE(joined);
+    EXPECT_TRUE(runner.empty());
+}
+
+// A second join reuses the first queue even when the arena cannot allocate a replacement.
+TEST_F(context_fixture, join_reuses_queue_with_exhausted_arena) {
+    ace::core::runner runner;
+    auto target = completed_task();
+    int resumed = 0;
+    runner.attach(joining_task(target.observe(), resumed));
+    while (runner.run()) {}
+    ASSERT_EQ(0, resumed);
+
+    auto waiter = joining_task(target.observe(), resumed);
+    // Install the second router first so the limit isolates queue registration.
+    waiter.awake();
+    runner.attach(std::move(waiter));
+    auto& config = ace::cfg::g_config;
+    const auto saved = config;
+    config._max_allocation_size = 1;
+    config._breach_memory_limit = false;
+    EXPECT_TRUE(runner.yank());
+    config = saved;
+    EXPECT_TRUE(runner.empty());
+    EXPECT_EQ(0, resumed);
+
+    target.awake();
+    target.release_waiters();
+    while (runner.run()) {}
+    EXPECT_EQ(2, resumed);
     EXPECT_TRUE(runner.empty());
 }

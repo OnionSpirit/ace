@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <array>
+#include <barrier>
 #include <cstdint>
 #include <future>
 #include <limits>
@@ -220,6 +221,45 @@ TEST_F(arena_fixture, owner_operation_and_upstream_accounting) {
             EXPECT_EQ(allocated.live_system_chunks, released.live_system_chunks);
         });
     }
+}
+
+// More producers than return stacks race repeated owner drains, then publish a final batch.
+TEST_F(arena_fixture, concurrent_foreign_returns_drain_every_chunk) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    on_fresh_arena([] {
+        constexpr std::size_t producers = 16;
+        constexpr std::size_t batch = 128;
+        std::barrier phase(producers + 1);
+        std::array<std::array<void*, batch>, producers> blocks;
+        auto& owner = ace::core::arena::get_instance();
+        std::vector<std::jthread> workers;
+        for (auto& row : blocks) {
+            workers.emplace_back([&phase, &row] {
+                auto& local = ace::core::arena::get_instance();
+                for (int round = 0; round < 8; ++round) {
+                    phase.arrive_and_wait();
+                    for (void* block : row) local.deallocate(block, 0);
+                    phase.arrive_and_wait();
+                }
+            });
+        }
+        for (int round = 0; round < 8; ++round) {
+            for (auto& row : blocks)
+                for (auto& block : row) block = owner.allocate(144);
+            phase.arrive_and_wait();
+            // The final round leaves every producer's stack for a single drain.
+            if (round != 7) {
+                for (std::size_t i = 0; i < batch; ++i)
+                    owner.deallocate(owner.allocate(32), 0);
+            }
+            phase.arrive_and_wait();
+            // After the barrier, even a return racing the last detach must be visible.
+            owner.deallocate(owner.allocate(32), 0);
+            EXPECT_EQ(0u, owner.stats().in_use_bytes) << round;
+        }
+    });
+    EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
 }
 
 // Verifies the max/occupied release-channel drain cadence at utilization N=2.

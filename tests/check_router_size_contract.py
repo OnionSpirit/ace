@@ -1,4 +1,4 @@
-"""Verify constexpr empty ownership and compile-time router size checks."""
+"""Verify constexpr empty ownership and large router support up to arena alignment."""
 
 from pathlib import Path
 import subprocess
@@ -19,10 +19,10 @@ static_assert([] {
     second = std::move(third);
     return true;
 }());
-struct router : base {
-    unsigned char padding[(ACE_ROUTER_MEM_SIZE) - sizeof(base) + EXTRA];
+struct alignas(ALIGNMENT) router : base {
+    unsigned char padding[8192];
 };
-static_assert(sizeof(router) >= (ACE_ROUTER_MEM_SIZE));
+static_assert(sizeof(ace::core::traits::router_slot<base>) == sizeof(void*));
 void assign() {
     ace::core::traits::router_slot<base> slot;
 #ifdef COPY
@@ -41,15 +41,15 @@ def main():
     nukes = root / "subprojects/nukes/include"
     compiler = sys.argv[2:] + ["-std=c++23", "-fsyntax-only", f"-I{include}", f"-I{nukes}", "-x", "c++", "-"]
     for form in ([], ["-DCOPY"]):
-        for extra in (0, 1):
-            result = subprocess.run(compiler + form + [f"-DEXTRA={extra}"], input=source,
+        for alignment in (16, 32):
+            result = subprocess.run(compiler + form + [f"-DALIGNMENT={alignment}"], input=source,
                                     text=True, capture_output=True, timeout=30)
-            if extra == 0:
+            if alignment == 16:
                 valid = result.returncode == 0
             else:
-                valid = result.returncode != 0 and "router size can't be larger" in result.stderr
+                valid = result.returncode != 0 and "router alignment exceeds arena alignment" in result.stderr
             if not valid:
-                print(form, extra, result.stderr)
+                print(form, alignment, result.stderr)
                 return 1
     return 0
 

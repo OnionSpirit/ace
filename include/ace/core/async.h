@@ -195,7 +195,7 @@ namespace ace::core {
         typedef tools::omniptr<runner, runner_pool_t>                          omni_runner;
         /// @brief Abstract router interface for this async type.
         typedef traits::runner_router_handle<omni_node>                        runner_router;
-        /// @brief In-place storage slot for a router object.
+        /// @brief Single-pointer slot for an arena-allocated router.
         typedef traits::router_slot<runner_router>                             runner_router_slot_t;
 
         coroutine_t _coroutine; ///< Underlying coroutine handle.  Null after move.

@@ -4,8 +4,8 @@
 
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения router_slot. Текущая
-> default-конфигурация регистрирует 671 проверок ACE, в том числе 662 GTests, две
-> Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router size и kernel storage. B29/B38/B66/B68
+> default-конфигурация регистрирует 673 проверки ACE, в том числе 664 GTests, две
+> Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router alignment и kernel storage. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
 
@@ -338,7 +338,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | R5 | `router_slot_release` | release() вызывает виртуальный деструктор, get() = nullptr после | ✅ |
 | R6 | `router_slot_reset` | reset() возвращает владельца, уничтожение происходит при его освобождении | ✅ |
 | R7 | `router_slot_release_twice` | Двойной release() — без последствий | ✅ |
-| R8 | `router.size_contract` | Компилятор принимает граничный размер и выдаёт ожидаемую диагностику static_assert за пределом для копирования и перемещения. | ✅ |
+| R8 | `router.size_contract` | Крупный router с выравниванием 16 байт поддерживает копирование и перемещение, выравнивание 32 байта отклоняется при компиляции. | ✅ |
 | R9 | `runner_router_handle_default_cancel` | cancel() по умолчанию — no-op | ✅ |
 | R10 | `redirect_not_overridden` | redirect() по умолчанию бросает logic_error | ✅ |
 
@@ -1052,7 +1052,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 
 | Fixture source | Fixture | GTests |
 |----------------|---------|-------:|
-| `tests/arena_fixture.cpp` | `arena_fixture` | 29 |
+| `tests/arena_fixture.cpp` | `arena_fixture` | 30 |
 | `tests/backup_fixture.cpp` | `backup_fixture` | 26 |
 | `tests/base_fixture.cpp` | `base_fixture` | 19 |
 | `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 29 |
@@ -1060,7 +1060,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/clock_initialization_fixture.cpp` | `clock_initialization_fixture` | 2 |
 | `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 27 |
 | `tests/console_fixture.cpp` | `console_fixture` | 9 |
-| `tests/context_fixture.cpp` | `context_fixture` | 34 |
+| `tests/context_fixture.cpp` | `context_fixture` | 35 |
 | `tests/control_block_fixture.cpp` | `control_block_fixture` | 14 |
 | `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 15 |
 | `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 23 |
@@ -1092,15 +1092,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **662** |
+| **Итого: 40 файлов** | | **664** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **671 ACE** tests:
-662 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **673 ACE** tests:
+664 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 670 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
+capability и содержит 672 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -1904,3 +1904,42 @@ io_uring, loopback и LSan. Отдельно повторена последов
 | GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 678/678 | 3310/3310 |
 | GCC 16.2.1, TSan | 670/670 | 3310/3310 |
 | Clang 23.1.7, ASan + UBSan + LSan | 671/671 | 3310/3310 |
+
+## Schedule и владение router — 2026-12-23
+
+- `arena_fixture.cross_thread_free_returns_to_owner` проверяет повторное
+  использование одиночного возврата. `owner_storage_outlives_departed_thread`
+  проверяет освобождение после выхода владельца.
+- `arena_fixture.concurrent_foreign_returns_drain_every_chunk` запускает 16
+  потоков по 128 возвратов в восьми раундах. Проверяются одиночная ячейка,
+  конкуренция за один стек и одновременное чтение владельцем. После каждого раунда проверяются
+  занятые байты, после завершения потоков проверяется число системных блоков.
+  В диагностической версии с обработкой только одного бита тест обнаружил
+  неучтённые возвраты. При отключении обработки одиночной ячейки в отдельной
+  сборке упали и этот тест, и `cross_thread_free_returns_to_owner`.
+  Исправленная версия прошла 100 повторов конкурентного теста.
+- `context_fixture.join_reuses_queue_with_exhausted_arena` регистрирует
+  первого ожидающего и устанавливает второй router до уменьшения лимита.
+  При повторном использовании очереди оба join завершаются успешно. В
+  диагностической копии, пытавшейся выделять очередь при каждом join,
+  завершился только один.
+- `router_slot_fixture.transient_router_transfer_and_copy` проверяет
+  последний байт данных, стабильность адреса, независимость копии и возврат
+  двух transient-блоков. `transient_allocation_failure_preserves_owner`
+  проверяет сохранение старого объекта при отказе замены.
+- `router.size_contract` сохраняет constexpr-проверки пустого slot, проверяет
+  размер указателя, поддерживает 8192 байта данных и отклоняет чрезмерное
+  выравнивание в обоих способах установки. Прежняя версия отклоняла объект
+  размером 8208 байт при лимите 56. Вложенные регистрация и отмена теперь
+  используют router со 128 байтами дополнительных данных.
+
+Выполнены `meson compile`, `meson test --suite ace --no-rebuild
+--print-errorlogs --num-processes 6` и пять повторов `ace_tests --gtest_shuffle
+--gtest_repeat=5` через `sanitized_test_runner.py` на хосте. Тесты io_uring,
+loopback и проверка LSan в профилях ASan не пропускались.
+
+| Профиль | Meson | Перемешанные GTests |
+|---|---:|---:|
+| GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 680/680 | 3320/3320 |
+| GCC 16.2.1, TSan | 672/672 | 3320/3320 |
+| Clang 23.1.7, ASan + UBSan + LSan | 673/673 | 3320/3320 |

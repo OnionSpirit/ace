@@ -17,8 +17,9 @@
 /// channel.
 ///
 /// The chunk header stores a pointer to the owner's @c extern_release context.
-/// A pooled chunk deallocated on a foreign thread is handed back through an
-/// intrusive atomic MPSC stack. A transient chunk is freed immediately and
+/// The first foreign pooled return uses a single atomic pointer. Further
+/// returns use eight intrusive MPSC stacks until the pointer is cleared.
+/// A transient chunk is freed immediately and
 /// atomically reports its size through @c extern_release::_released_bytes; the
 /// owner subtracts all reported bytes while processing the release context.
 /// Every chunk also holds one lifetime reference to that context, so queued
@@ -35,6 +36,7 @@
 /// allocation operation.
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
@@ -60,7 +62,10 @@ namespace ace::core {
 
     /// @brief Per-chunk header: owner release context + size/flags.
     struct chunk_header {
-        extern_release* _release { nullptr };
+        union {
+            extern_release* _release { nullptr }; ///< Owner while allocated or cached.
+            chunk_header* _next; ///< Intrusive link after a foreign pooled return.
+        };
         std::size_t _size { 0 };
     };
 
@@ -68,10 +73,21 @@ namespace ace::core {
 
     /// @brief State accessed by foreign threads when they release arena-owned chunks.
     struct extern_release_base {
-        std::atomic<chunk_header*> _released_chunks { nullptr };
+        static constexpr unsigned kLanes = 8; ///< Bound per-arena space independently of runner count.
+
+        /// @brief Independent producer groups publish to separate cache lines.
+        struct alignas(ACE_CACHE_LINE_SIZE) lane {
+            std::atomic<chunk_header*> head { nullptr };
+        };
+
+        static inline std::atomic<unsigned> _next_lane {};
+        const unsigned _lane { _next_lane.fetch_add(1, std::memory_order_relaxed) % kLanes };
+        std::atomic<chunk_header*> _single {}; ///< One return needs no stack or mask update.
+        std::atomic<unsigned> _pending {}; ///< One bit per stack that may need draining.
         std::atomic<std::size_t> _released_bytes { 0 };
         std::atomic<std::size_t> _references { 1 };
         arena* _owner { nullptr };
+        lane _released_chunks[kLanes];
     };
 
     /** @brief Debug-only transient-allocation accounting shared with foreign releasers. */
@@ -165,9 +181,12 @@ namespace ace::core {
         static constexpr std::size_t kTransientFlag = std::size_t{1} << 63;
 
         /// @brief Returns the thread-local arena singleton.
-        static arena& get_instance() {
+        ACE_INLINE static arena& get_instance() {
             struct owner {
-                arena* _instance { new arena };
+                arena* _instance;
+
+                // Keep pool construction out of the per-allocation TLS lookup.
+                [[gnu::cold, gnu::noinline]] owner() : _instance(new arena) {}
 
                 ~owner() { _instance->retire(); }
             };
@@ -245,13 +264,28 @@ namespace ace::core {
                 }
                 release_reference(*release, release == &_extern_release);
             } else if (release != &_extern_release) {
-                // NOTE: The freed header becomes an intrusive stack node. Its
-                // owner pointer is no longer needed after `release` is saved.
-                auto* head = release->_released_chunks.load(std::memory_order_relaxed);
-                do {
-                    chunk->_release = reinterpret_cast<extern_release*>(head);
-                } while (not release->_released_chunks.compare_exchange_weak(
-                    head, chunk, std::memory_order_release, std::memory_order_relaxed));
+                // A lone return between drains needs just one publication. Under
+                // contention, avoid writing the shared pointer while it is full.
+                chunk_header* empty = nullptr;
+                if (release->_single.load(std::memory_order_relaxed) != nullptr or
+                    not release->_single.compare_exchange_strong(empty, chunk,
+                        std::memory_order_release, std::memory_order_relaxed)) {
+                    // Select by returning thread so concurrent runners usually write different heads.
+                    const auto index = _extern_release._lane;
+                    auto& stack = release->_released_chunks[index].head;
+                    auto* head = stack.load(std::memory_order_relaxed);
+                    do {
+                        chunk->_next = head;
+                    } while (not stack.compare_exchange_weak(
+                        head, chunk, std::memory_order_acq_rel, std::memory_order_relaxed));
+
+                    // Do not touch the chunk after publication. A CAS following a detach
+                    // acquires that exchange (or its release sequence), so this load
+                    // cannot see a stale set bit from before the owner's mask clear.
+                    const auto bit = 1u << index;
+                    if ((release->_pending.load(std::memory_order_relaxed) & bit) == 0)
+                        release->_pending.fetch_or(bit, std::memory_order_relaxed);
+                }
                 release_reference(*release, false);
             } else {
                 // Small routers and their coroutine frames alternate at suspension.
@@ -425,9 +459,9 @@ namespace ace::core {
         }
 
         /**
-         * @brief Drains the incoming intrusive stack, returning every chunk to the pool.
+         * @brief Drain pending foreign returns at the configured cadence.
          * @details First accounts for transient chunks freed by foreign threads,
-         * then atomically detaches and returns all pooled chunks. Stack order is
+         * then detaches the single return and pending stacks. Stack order is
          * irrelevant because every chunk returns to the same PMR pool.
          */
         void drain_channel() {
@@ -439,16 +473,37 @@ namespace ace::core {
             // snapshot stays published for the next drain, including teardown.
             if (_extern_release._released_bytes.load(std::memory_order_relaxed) != 0)
                 _occupied -= _extern_release._released_bytes.exchange(0, std::memory_order_relaxed);
-            if (_extern_release._released_chunks.load(std::memory_order_relaxed) == nullptr)
-                return;
-            auto* chunk = _extern_release._released_chunks.exchange(
-                nullptr, std::memory_order_acquire);
-            while (chunk) {
-                auto* const next = reinterpret_cast<chunk_header*>(chunk->_release);
+            if (_extern_release._single.load(std::memory_order_relaxed) != nullptr) {
+                // Only this consumer clears the pointer. The producer no longer touches the chunk.
+                auto* chunk = _extern_release._single.exchange(nullptr, std::memory_order_acquire);
                 const auto size = chunk_size_of(chunk->_size);
                 _occupied -= size;
                 _small_pool.deallocate(chunk, size);
-                chunk = next;
+            }
+            if (_extern_release._pending.load(std::memory_order_relaxed) != 0)
+                drain_pooled();
+        }
+
+        /**
+         * @brief Detach only the stacks advertised by returning threads.
+         * @details Clear the mask before exchanging each head. The release part
+         * of each exchange publishes that clear to later producers, while the
+         * acquire part makes every detached link visible. A late notification
+         * for an already drained stack simply yields an empty list next time.
+         */
+        [[gnu::noinline]] void drain_pooled() noexcept {
+            auto mask = _extern_release._pending.exchange(0, std::memory_order_relaxed);
+            while (mask != 0) {
+                auto& stack = _extern_release._released_chunks[std::countr_zero(mask)].head;
+                mask &= mask - 1;
+                auto* chunk = stack.exchange(nullptr, std::memory_order_acq_rel);
+                while (chunk) {
+                    auto* const next = chunk->_next;
+                    const auto size = chunk->_size;
+                    _occupied -= size;
+                    _small_pool.deallocate(chunk, size);
+                    chunk = next;
+                }
             }
         }
 

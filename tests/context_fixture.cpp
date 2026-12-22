@@ -514,6 +514,15 @@ TEST_F(context_fixture, rule_selects_control_router) {
     using lazy = ace::async<int>;
     using eager = ace::promise<int>;
     using yielding = ace::automaton<int>;
+    // A second locals object would duplicate the router and every rule-specific field.
+    constexpr auto compact = []<class A>() {
+        using promise = typename A::promise_type;
+        return sizeof(promise) <= sizeof(typename promise::promise_traits_t)
+            + sizeof(typename A::promise_locals) + alignof(promise) - 1;
+    };
+    static_assert(compact.operator()<lazy>());
+    static_assert(compact.operator()<eager>());
+    static_assert(compact.operator()<yielding>());
     static_assert(std::same_as<lazy::async_router,
         lazy::rule_t::async_router<lazy, int, ace::core::lazy_rule>>);
     static_assert(std::same_as<eager::async_router,
@@ -566,3 +575,38 @@ TEST_F(context_fixture, nested_router_forwarding_cancels_once) {
     EXPECT_EQ(log, (events{event::canceled, event::released}));
 }
 } // namespace
+
+// A failed first join registration must reattach the waiter and allow a fresh attempt.
+TEST_F(context_fixture, join_queue_allocation_failure_is_catchable) {
+    auto target = completed_task();
+    ace::core::runner runner;
+    bool caught = false;
+    bool joined = false;
+    auto join = [&]() -> ace::task {
+        ace::core::join_handler<> wait(target.observe());
+        try {
+            joined = co_await wait;
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+        if (caught) joined = co_await wait;
+    };
+    auto waiter = join();
+    // Install the router before denying allocation specifically for the waiters queue.
+    waiter.awake();
+    runner.attach(std::move(waiter));
+    auto& config = ace::cfg::g_config;
+    const auto saved = config;
+    config._max_allocation_size = 1;
+    config._breach_memory_limit = false;
+    EXPECT_TRUE(runner.yank());
+    config = saved;
+    while (runner.run()) {}
+    EXPECT_TRUE(caught);
+    EXPECT_FALSE(joined);
+    target.awake();
+    target.release_waiters();
+    while (runner.run()) {}
+    EXPECT_TRUE(joined);
+    EXPECT_TRUE(runner.empty());
+}

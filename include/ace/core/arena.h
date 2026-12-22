@@ -23,8 +23,9 @@
 /// owner subtracts all reported bytes while processing the release context.
 /// Every chunk also holds one lifetime reference to that context, so queued
 /// coroutine frames remain valid after their producer thread exits.
-/// One locally returned pool chunk keeps its reference until exact-size reuse,
-/// replacement or thread exit. Reuse observes the same memory limit and drain
+/// One locally returned chunk per small size class (up to 64 bytes total)
+/// and one larger pool chunk retain their references until reuse, replacement
+/// or thread exit. Reuse observes the same memory limit and drain
 /// cadence as a fresh allocation and never includes transient chunks.
 /// The owner drains its channel according to the utilization formula:
 ///     N = max_allocation_size / occupied_bytes
@@ -252,8 +253,8 @@ namespace ace::core {
                     head, chunk, std::memory_order_release, std::memory_order_relaxed));
                 release_reference(*release, false);
             } else {
-                // Keep one free chunk and its lifetime reference on the owner.
-                // Repeated same-size frames bypass both PMR and reference churn.
+                // Small routers and their coroutine frames alternate at suspension.
+                // Keep them from evicting each other on every local return.
                 _occupied -= size;
                 // An earlier TLS holder may still own this chunk after retire().
                 // The last release can delete this arena, so do no further work.
@@ -262,11 +263,12 @@ namespace ace::core {
                     release_reference(*release, false);
                     return;
                 }
-                if (_cached) {
-                    _small_pool.deallocate(_cached, _cached->_size);
+                auto& cached = cache_slot(size);
+                if (cached) {
+                    _small_pool.deallocate(cached, cached->_size);
                     release_reference(*release, true);
                 }
-                _cached = chunk;
+                cached = chunk;
             }
             maybe_drain(false);
         }
@@ -285,9 +287,10 @@ namespace ace::core {
         /// @brief Releases the thread owner's lifetime reference at thread exit.
         void retire() noexcept {
             _retired = true;
-            if (_cached) {
-                _small_pool.deallocate(_cached, _cached->_size);
-                _cached = nullptr;
+            for (auto& cached : _cached) {
+                if (not cached) continue;
+                _small_pool.deallocate(cached, cached->_size);
+                cached = nullptr;
                 release_reference(_extern_release, true);
             }
             release_reference(_extern_release, false);
@@ -357,7 +360,7 @@ namespace ace::core {
          *        and fills its header.
          */
         [[nodiscard]] chunk_header* obtain_chunk(std::size_t total) {
-            const auto transient = (total > kMaxSize) or breach_required(total);
+            const bool transient = breach_required(total) or (total > kMaxSize);
             void* mem = nullptr;
             if (transient) {
                 mem = std::malloc(total);
@@ -369,9 +372,9 @@ namespace ace::core {
                     }
                 }(_extern_release);
             } else {
-                if (_cached != nullptr and _cached->_size == total) {
-                    auto* chunk = _cached;
-                    _cached = nullptr;
+                auto& cached = cache_slot(total);
+                if (cached != nullptr and cached->_size == total) {
+                    auto* chunk = std::exchange(cached, nullptr);
                     // Re-establish implicit-lifetime storage for a new payload
                     // type, as a fresh memory_resource allocation would.
                     ::new (static_cast<void*>(chunk + 1)) std::byte[total - kHeaderSize];
@@ -478,7 +481,14 @@ namespace ace::core {
         }
 
         extern_release _extern_release;                                 ///< Cross-thread release state.
-        chunk_header* _cached { nullptr };                              ///< One free local pooled chunk, excluded from occupancy.
+        static constexpr std::size_t kSmallCacheLimit = 64;
+        chunk_header* _cached[kSmallCacheLimit / kAlignment + 1] {}; ///< Free chunks excluded from occupancy.
+
+        /// @brief Select a local exact-size entry, sharing entry zero for larger frames.
+        chunk_header*& cache_slot(std::size_t total) noexcept {
+            return _cached[total <= kSmallCacheLimit ? total / kAlignment : 0];
+        }
+
         std::size_t _occupied { 0 };                                    ///< Bytes in use (pool + transient).
         std::size_t _op_counter { 0 };                                  ///< Operation counter.
         bool _retired { false };                                       ///< Late TLS releases must bypass the cache.

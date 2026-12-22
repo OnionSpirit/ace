@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstddef>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -144,6 +146,27 @@ struct timer_fixture : base_fixture {
         co_return;
     }
 
+    static ace::task catch_deadline_overflow(bool& caught, bool& continued) {
+        try {
+            co_await ace::timeout(ace::services::duration_t::max());
+        } catch (const std::overflow_error&) {
+            caught = true;
+        }
+        co_await ace::timeout(1ms);
+        continued = true;
+    }
+
+    static ace::task race_large_relative_duration(int& winner) {
+        // This duration fits the wheel's millisecond timeline but cannot be
+        // converted to the steady clock's nanosecond representation.
+        const auto duration = ace::services::duration_t {1LL << 50};
+        winner = co_await (ace::timeout(duration) or ace::timeout(1ms));
+    }
+
+    static ace::task race_absolute_deadline(ace::services::timepoint_t expires, int& winner) {
+        winner = co_await (ace::expire(expires) or ace::timeout(1ms));
+    }
+
     void TearDown() override {
         ace::cfg::g_config._runners_amount = 1;
         ace::reload();
@@ -151,6 +174,109 @@ struct timer_fixture : base_fixture {
 
     ace::bus<int> _int_channel {};
 };
+
+// Verifies invalid tick durations fail before constructing an unusable hierarchy.
+TEST_F(timer_fixture, wheel_rejects_nonpositive_and_submillisecond_ticks) {
+    using wheel = ace::services::hierarchical_time_wheel;
+    EXPECT_THROW(wheel(0ms, 256), std::invalid_argument);
+    EXPECT_THROW(wheel(-1ms, 256), std::invalid_argument);
+    EXPECT_THROW(wheel(500us, 256), std::invalid_argument);
+    EXPECT_THROW(wheel(-500us, 256), std::invalid_argument);
+}
+
+// Verifies duration conversion rejects non-finite and out-of-range millisecond counts.
+TEST_F(timer_fixture, wheel_rejects_unrepresentable_ticks) {
+    using wheel = ace::services::hierarchical_time_wheel;
+    using floating_ms = std::chrono::duration<double, std::milli>;
+    EXPECT_THROW(wheel(std::chrono::seconds::max(), 256), std::invalid_argument);
+    EXPECT_THROW(wheel(floating_ms(std::numeric_limits<double>::infinity()), 256),
+                 std::invalid_argument);
+    EXPECT_THROW(wheel(floating_ms(std::numeric_limits<double>::quiet_NaN()), 256),
+                 std::invalid_argument);
+}
+
+// Verifies the slot count cannot produce an invalid logarithm or overflowing bit_ceil.
+TEST_F(timer_fixture, wheel_rejects_invalid_slot_counts) {
+    using wheel = ace::services::hierarchical_time_wheel;
+    EXPECT_THROW(wheel(1ms, 0), std::invalid_argument);
+    EXPECT_THROW(wheel(1ms, 1), std::invalid_argument);
+    EXPECT_THROW(wheel(1ms, std::numeric_limits<std::size_t>::max()),
+                 std::invalid_argument);
+}
+
+// Verifies second and microsecond tick units produce usable wheels without arithmetic overflow.
+TEST_F(timer_fixture, wheel_normalizes_valid_duration_units) {
+    for (const auto tick : {1000ms, 1ms}) {
+        SCOPED_TRACE(tick.count());
+        ace::services::hierarchical_time_wheel wheel(tick, 3);
+        EXPECT_EQ(0u, wheel.advance(std::chrono::steady_clock::now() + tick * 2));
+        EXPECT_TRUE(wheel.empty());
+    }
+    // These have the same normalized values as above, but different count() units.
+    EXPECT_NO_THROW((ace::services::hierarchical_time_wheel(1s, 3)));
+    EXPECT_NO_THROW((ace::services::hierarchical_time_wheel(1000us, 3)));
+}
+
+// Verifies a representable tick can construct a hierarchy even if one round exceeds duration_t.
+TEST_F(timer_fixture, wheel_accepts_maximum_tick) {
+    ace::services::hierarchical_time_wheel wheel(ace::services::duration_t::max(), 256);
+    // No full tick has elapsed, so this must not index a missing finest level.
+    EXPECT_EQ(0u, wheel.advance(std::chrono::steady_clock::now()));
+    EXPECT_TRUE(wheel.empty());
+}
+
+// Verifies direct wheel-level construction enforces the same safe configuration contract.
+TEST_F(timer_fixture, wheel_level_validates_configuration) {
+    using level = ace::services::time_wheel;
+    int budget = 10;
+    EXPECT_THROW(level(0ms, 256, &budget, nullptr), std::invalid_argument);
+    EXPECT_THROW(level(500us, 256, &budget, nullptr), std::invalid_argument);
+    EXPECT_THROW(level(1ms, 0, &budget, nullptr), std::invalid_argument);
+    EXPECT_THROW(level(1ms, 1, &budget, nullptr), std::invalid_argument);
+    EXPECT_THROW(level(1ms, std::numeric_limits<std::size_t>::max(), &budget, nullptr),
+                 std::invalid_argument);
+    level valid(1s, 3, &budget, nullptr);
+    EXPECT_EQ(2u, valid.advance(2000ms));
+}
+
+// Verifies an unrepresentable relative deadline reports overflow and permits a later timeout.
+TEST_F(timer_fixture, timeout_deadline_overflow_rethrows_and_allows_retry) {
+    bool caught = false;
+    bool continued = false;
+    ace::schedule(catch_deadline_overflow(caught, continued));
+    ace::run();
+    EXPECT_TRUE(caught);
+    EXPECT_TRUE(continued);
+    // Failed registration must not leave a phantom timer after the retry.
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies a relative duration beyond steady_clock's native range remains pending until canceled.
+TEST_F(timer_fixture, timeout_beyond_native_clock_range_can_be_canceled) {
+    int winner = -1;
+    ace::schedule(race_large_relative_duration(winner));
+    ace::run();
+    EXPECT_EQ(1, winner);
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies the maximum millisecond deadline stays pending and can be canceled without conversion overflow.
+TEST_F(timer_fixture, expire_maximum_deadline_can_be_canceled) {
+    int winner = -1;
+    ace::schedule(race_absolute_deadline(ace::services::timepoint_t::max(), winner));
+    ace::run();
+    EXPECT_EQ(1, winner);
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies the minimum millisecond deadline is immediately due without conversion overflow.
+TEST_F(timer_fixture, expire_minimum_deadline_is_immediate) {
+    int winner = -1;
+    ace::schedule(race_absolute_deadline(ace::services::timepoint_t::min(), winner));
+    ace::run();
+    EXPECT_EQ(0, winner);
+    EXPECT_TRUE(ace::empty());
+}
 
 // Verifies that an or-composition completes when its shorter timer expires.
 TEST_F(timer_fixture, do_or_await_test) {

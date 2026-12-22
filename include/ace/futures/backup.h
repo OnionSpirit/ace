@@ -27,7 +27,9 @@
  *
  * ### Execution on fire
  *
- * All records are moved into a single fire task scheduled on the cancelled
+ * The first registration reserves a fire task; removing the last record releases
+ * that reservation. Cancellation transfers the ready task without allocating
+ * another arena frame. The fire task is scheduled on the cancelled
  * coroutine's runner (or via @c ace::schedule() when no runner is assigned).
  * The task pops the records in LIFO order: callables are invoked
  * directly, tasks are co_awaited to completion before the next record.
@@ -212,12 +214,23 @@ namespace ace::futures {
     };
 
     /**
-     * @brief Task that executes backup records in LIFO order.
-     * @details Callables are invoked directly; tasks are co_awaited to
-     * completion before the next record is processed.
-     * @param records  Backup records moved out of the cancelled promise.
+     * @brief Reserve a task that executes backup records in LIFO order.
+     * @details The first resume publishes frame-local storage and suspends before
+     * running callbacks. The second resume, after cancellation schedules the
+     * task, invokes callables and awaits tasks to completion in LIFO order.
+     * @param state Records held for the lifetime of the execution frame.
+     * @param destination Receives the frame-local context during the first resume;
+     *                    it is never accessed again after that suspension.
      */
-    inline ace::task fire_backups_task(core::backup_stack records) {
+    inline ace::task fire_backups_task_impl(
+        core::backup_storage::context state,
+        core::backup_storage::context** destination)
+    {
+        if (destination) {
+            *destination = &state;
+            co_await std::suspend_always{};
+        }
+        auto& records = state.records;
         while (not records.empty()) {
             auto record = std::move(records.top());
             records.pop();
@@ -230,6 +243,15 @@ namespace ace::futures {
             }
         }
         co_return;
+    }
+
+    /**
+     * @brief Execute the supplied backup stack in LIFO order.
+     * @param records Records moved into the execution task.
+     * @return Lazy task that awaits task payloads and invokes callable payloads.
+     */
+    inline ace::task fire_backups_task(core::backup_stack records) {
+        return fire_backups_task_impl({std::move(records), {}}, nullptr);
     }
 
 } // end namespace ace::futures
@@ -250,6 +272,21 @@ namespace ace {
 
 
 //==============================- DEFINITIONS -==================================
+
+inline void ace::core::backup_storage::push(backup_record record) {
+    if (_context) {
+        _context->records.push(std::move(record));
+        return;
+    }
+    backup_storage prepared;
+    auto fire = futures::fire_backups_task_impl({}, &prepared._context);
+    fire.awake();
+    // The local owner rolls back both the frame and any record if node allocation
+    // fails. Only a fully registered stack is published to the calling promise.
+    prepared._context->fire = std::exchange(fire._coroutine, {});
+    prepared._context->records.push(std::move(record));
+    *this = std::move(prepared);
+}
 
 
 template <typename returnT, template <typename> typename promise_rule_t>
@@ -278,9 +315,8 @@ requires ace::core::is_rule<promise_rule_t>
 void ace::core::async<returnT, promise_rule_t>::promise_type::fire_backups() {
     using namespace ace;
     if (promise_locals::_backups.empty()) [[unlikely]] return;
-    auto records = std::move(promise_locals::_backups);
     try {
-        task fire = futures::fire_backups_task(std::move(records));
+        task fire(task::coroutine_t::from_address(promise_locals::_backups.release().address()));
         // NOTE: Attaching the fire task to the coroutine's own runner (the
         // pool pointer reinterpreted as the runner — pool is the first member)
         if (auto* rnr = promise_locals::_runner.template as<core::runner>())

@@ -98,8 +98,62 @@ namespace ace::core {
 
     /// @brief Arena-backed storage for backup stack nodes.
     using backup_list = std::list<backup_record, arena_allocator<backup_record>>;
-    /// @brief LIFO backup storage used by every coroutine promise.
+    /// @brief LIFO records owned by a reserved backup execution frame.
     using backup_stack = std::stack<backup_record, backup_list>;
+
+    /**
+     * @brief Lazy owner of backup records and their reserved execution frame.
+     * @details Empty promises allocate no backup storage. The first push reserves
+     * the fire task before publishing a record, so cancellation does not allocate
+     * another coroutine frame. Removing the last record releases that reservation.
+     * The allocating push operation is defined in @c <ace/futures/backup.h>.
+     */
+    class backup_storage {
+    public:
+        /// @brief Frame-local records and the reserved task handle.
+        struct context;
+
+    private:
+        context* _context { nullptr }; ///< Records live inside their reserved frame.
+
+    public:
+        /// @brief Create empty storage without allocating.
+        backup_storage() noexcept = default;
+        /// @brief Discard registered records and release any reserved frame.
+        ~backup_storage();
+        /// @brief Transfer the reserved frame, leaving the source empty.
+        backup_storage(backup_storage&& other) noexcept
+            : _context(std::exchange(other._context, nullptr)) {}
+        /// @brief Discard current records and adopt the source reservation.
+        backup_storage& operator=(backup_storage&& other) noexcept;
+        /// @brief Storage ownership cannot be copied.
+        backup_storage(const backup_storage&) = delete;
+        /// @brief Storage ownership cannot be copied.
+        backup_storage& operator=(const backup_storage&) = delete;
+
+        /// @brief Whether any backup record is registered.
+        [[nodiscard]] bool empty() const noexcept { return _context == nullptr; }
+        /// @brief Number of registered records.
+        [[nodiscard]] std::size_t size() const noexcept;
+        /// @brief Access the most recently registered record; requires nonempty storage.
+        backup_record& top() noexcept;
+        /// @brief Remove the newest record, releasing an empty reserved frame.
+        void pop() noexcept;
+        /**
+         * @brief Append a record, reserving execution storage on the first push.
+         * @param record Payload transferred into this stack.
+         * @throws std::bad_alloc if the reservation or record node cannot be allocated.
+         */
+        void push(backup_record record);
+        /// @brief Discard all records and release their reserved frame.
+        void clear() noexcept;
+        /**
+         * @brief Transfer the reserved frame and all records to an owning task.
+         * @return Type-erased coroutine handle; the caller must adopt ownership.
+         * @warning Requires nonempty storage. This stack is empty after the call.
+         */
+        std::coroutine_handle<> release() noexcept;
+    };
 
     /**
      * @brief Core coroutine async type.
@@ -224,7 +278,7 @@ namespace ace::core {
             *_outer_roaming = _coroutine.promise()._roaming;
             // NOTE: Storing local value of status into outer
             _outer_block->_status = _coroutine.promise().status();
-            // NOTE: Just coping router ptr. Outer task will destroy router before current promise stack
+            // NOTE: Transfer only the arena owner. The router may still borrow the inner awaiter.
             _outer_router->forward_from(_coroutine.promise()._runner_router);
         }
 
@@ -356,14 +410,14 @@ namespace ace::core {
          * @brief Mandatory promise type fields
          */
         struct mandatory_locals {
-            runner_router_slot_t   _runner_router {};        ///< In-place router slot.  Set by the awaited future; read by the runner.
+            runner_router_slot_t   _runner_router {};        ///< Arena-backed router owner.  Set by the awaited future; read by the runner.
             omni_runner            _runner {nullptr};     ///< Pointer to the owning runner's MPSC task queue.  Set by @c runner::attach().
             // NOTE: Router to manage promise on suspended state.
             // NOTE: Context owns only one promise. Extra slot object is unnecessary
             /// @brief Router installed into the control block for join / cancel.  Optional because the context owns only one promise.
             std::optional<async_router> _self_router;
             /// @brief Arena-backed backup callbacks executed in LIFO order on cancel.
-            backup_stack _backups {};
+            backup_storage _backups {};
             /// @brief When @c true the balancer may migrate the task to another runner.
             bool _roaming { false };
             /// @brief When @c true the runner holds the task in the low priority service pool.
@@ -376,6 +430,7 @@ namespace ace::core {
             /// @brief Snapshot of @c _insured taken at the previous co_await start.
             ///        Used to defer the insure removal past synchronously completed (ready) operations.
             bool _insured_prev { false };
+            bool _observer_visit { false }; ///< A bare reattach operand visits its target without moving shared observer state.
             bool _channel_parked { false }; ///< The runner owns a parked channel registration.
         };
 
@@ -426,12 +481,13 @@ namespace ace::core {
          * @brief C++20 promise type for @c async<returnT, promise_rule_t>.
          *
          * @details Inherits return-value machinery and @c await_transform
-         * overloads from @c promise_traits<returnT>.  The concrete fields held
+         * overloads from @c promise_traits<returnT>. A single @c promise_locals
+         * base holds the rule-dependent state. The concrete fields held
          * by this type (in declaration order, cache-line optimised) are:
          *
          *  | Field | Type | Purpose |
          *  |---|---|---|
-         *  | @c _runner_router | @c runner_router_slot_t | In-place storage for the active router. |
+         *  | @c _runner_router | @c runner_router_slot_t | Owning pointer to the active router. |
          *  | @c _runner | @c omni_runner | Pointer to the owning runner / runner pool. |
          *  | @c _self_router | @c optional<async_router> | Router installed into the control block. |
          *  | @c _roaming | @c bool | When @c true the balancer may migrate the task to another runner. |
@@ -595,8 +651,6 @@ namespace ace::core {
              */
             void fire_backups();
 
-            /// @brief Rule-dependent locals instance (see @c promise_locals).
-            promise_locals _locals;
         };
 
         // -----------------------------------------------------------------------
@@ -720,6 +774,51 @@ namespace ace::core {
         /// @brief Payload: index 0 — callable, index 1 — task.
         std::variant<std::function<void()>, async<>> _payload {};
     };
+
+    /**
+     * @brief Backup records held directly in their preallocated execution frame.
+     * @details The storage owns @c fire until firing transfers the handle to a task.
+     * The raw handle has no destructor, so the frame never owns itself.
+     */
+    struct backup_storage::context {
+        backup_stack records; ///< Records owned directly by the execution frame.
+        std::coroutine_handle<> fire {}; ///< Non-owning self handle, adopted on fire.
+    };
+
+    inline backup_storage::~backup_storage() { clear(); }
+
+    inline backup_storage& backup_storage::operator=(backup_storage&& other) noexcept {
+        if (this == &other) return *this;
+        clear();
+        _context = std::exchange(other._context, nullptr);
+        return *this;
+    }
+
+    inline std::size_t backup_storage::size() const noexcept {
+        return _context ? _context->records.size() : 0;
+    }
+
+    inline backup_record& backup_storage::top() noexcept {
+        return _context->records.top();
+    }
+
+    inline void backup_storage::pop() noexcept {
+        _context->records.pop();
+        if (_context->records.empty()) clear();
+    }
+
+    inline void backup_storage::clear() noexcept {
+        if (not _context) return;
+        const auto frame = release();
+        // A reserved executor is suspended before processing any record. It has
+        // no router, observers or waiters requiring the normal async teardown.
+        auto* block = control_block::get_block_from_address(frame.address());
+        if (control_block::untrack(block)) detail::destroy_frame(frame);
+    }
+
+    inline std::coroutine_handle<> backup_storage::release() noexcept {
+        return std::exchange(_context, nullptr)->fire;
+    }
 
 }
 

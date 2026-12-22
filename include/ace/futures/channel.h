@@ -147,6 +147,7 @@ class channel {
         bool linked = false;
         bool notified = false;
         bool producer = false;
+        bool allocation_failed = false; ///< Router allocation error deferred to await_resume.
     };
     wait_state* _heads[2] {};
     wait_state* _tails[2] {};
@@ -166,6 +167,13 @@ class channel {
 
     struct channel_router;
     friend channel_router;
+
+    /**
+     * @brief Installs a router while deferring allocation failure to the coroutine.
+     * @param state Awaitable-owned registration with its promise slot selected.
+     * @return @c false when allocation failed and @c await_resume must throw.
+     */
+    bool install_router(wait_state& state);
 
     mutable std::atomic_flag _waiter_gate = ATOMIC_FLAG_INIT; ///< Couples waiter registration with notification.
 
@@ -237,6 +245,8 @@ public:
 
     /**
      * @brief Owns the payload while waiting for capacity.
+     * @details Failure to allocate a waiting router terminates the operation
+     * with failed coroutine status before delivery.
      * @param data Value transferred into the coroutine frame before suspension.
      * @return Eager operation that completes after delivery.
      * @throws std::bad_alloc If the coroutine frame cannot be allocated.
@@ -415,7 +425,7 @@ public:
     data_storage_t* _container;   ///< Data queue of the owning channel.
 
     /**
-     * @brief @c true when data is already available (no suspension).
+     * @brief Reports a buffered value or a registration error ready for delivery.
      */
     bool await_ready() override;
 
@@ -429,12 +439,14 @@ public:
     /**
      * @brief Returns the pulled value.
      * @return The value moved out of the pull storage.
+     * @throws std::bad_alloc If registration could not allocate its router.
      */
     auto await_resume() {
         // A named pull can be awaited again, possibly by a different coroutine.
         _done = false;
         _state.notified = false;
         _state.slot = nullptr;
+        if (std::exchange(_state.allocation_failed, false)) throw std::bad_alloc{};
         return std::move(_output_data);
     }
 
@@ -507,6 +519,21 @@ struct ACE_FUTURE_CHANNEL_SPACE channel_router : runner_router {
     }
 };
 
+ACE_FUTURE_CHANNEL_MEMBER(bool)
+install_router(wait_state& state) {
+    try {
+        *state.slot = channel_router{this, &state};
+        return true;
+    } catch (const std::bad_alloc&) {
+        // await_ready can be called from the noexcept runner after a lost
+        // notification race. Resume the coroutine to deliver the exception.
+        state.slot = nullptr;
+        state.notified = false;
+        state.allocation_failed = true;
+        return false;
+    }
+}
+
 ACE_FUTURE_CHANNEL_MEMBER(void)
 notify(bool producer) {
     // A single slot cannot hide a second ready ticket behind a reservation.
@@ -563,6 +590,7 @@ public:
     /** @brief Binds the payload owned by pending_push. */
     push_impl(channel* owner, data_t* data) : _owner(owner), _data(data) { _state.producer = true; }
     bool await_ready() override {
+        if (_state.allocation_failed) return true;
         if (_done) return true;
         // The eager entry already attempted delivery. Retry only after
         // await_suspend has installed a slot for a possible second wait.
@@ -571,16 +599,23 @@ public:
         if (not _done) {
             // Reattachment clears the previous router. A failed retry must
             // register again instead of remaining on the runner's polling path.
-            if (not *_state.slot) *_state.slot = channel_router{_owner, &_state};
+            if (not *_state.slot) {
+                if (not _owner->install_router(_state)) return true;
+            }
         }
         return _done;
     }
     bool await_suspend(auto ctx) {
         _state.slot = &ctx.promise()._runner_router;
-        ctx.promise()._runner_router = channel_router{_owner, &_state};
-        return true;
+        return _owner->install_router(_state);
     }
-    void await_resume() noexcept {}
+    /**
+     * @brief Completes the send or reports failure inside the pending_push coroutine.
+     * @throws std::bad_alloc If registration could not allocate its router.
+     */
+    void await_resume() {
+        if (_state.allocation_failed) throw std::bad_alloc{};
+    }
 
 };
 
@@ -606,13 +641,17 @@ ACE_FUTURE_CHANNEL_SPACE pull() {
 ACE_FUTURE_CHANNEL_MEMBER(bool)
 /**
  * @brief Pops data immediately when available.
- * @return @c true when data was popped, @c false when the caller must suspend.
+ * @return @c true when a value or registration error is ready, @c false when
+ * the caller must suspend.
  */
 pull_impl::await_ready() {
+    if (_state.allocation_failed) return true;
     if (_done) return true;
     if (not _container->pop(_output_data)) {
         if (_state.slot) {
-            if (not *_state.slot) *_state.slot = channel_router{_owner, &_state};
+            if (not *_state.slot) {
+                if (not _owner->install_router(_state)) return true;
+            }
         }
         return false;
     }

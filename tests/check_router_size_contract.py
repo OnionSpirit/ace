@@ -29,8 +29,10 @@ void assign() {
 
 
 def main():
-    include = Path(sys.argv[1]) / "include"
-    compiler = sys.argv[2:] + ["-std=c++23", "-fsyntax-only", f"-I{include}", "-x", "c++", "-"]
+    root = Path(sys.argv[1])
+    include = root / "include"
+    nukes = root / "subprojects/nukes/include"
+    compiler = sys.argv[2:] + ["-std=c++23", "-fsyntax-only", f"-I{include}", f"-I{nukes}", "-x", "c++", "-"]
     for form in ([], ["-DCOPY"]):
         for extra in (0, 1):
             result = subprocess.run(compiler + form + [f"-DEXTRA={extra}"], input=source,

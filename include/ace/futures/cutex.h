@@ -6,19 +6,14 @@
  * primitive designed for use inside ACE coroutines.
  *
  * ### Fast path (uncontended)
- * @c try_lock() performs a single @c fetch_add(1) on @c _users.  If the result
- * is 0, the lock is acquired immediately — no suspension, no kernel call.
+ * @c await_ready() acquires a free lock with one compare-exchange.
+ * No router is allocated on this path.
  *
  * ### Slow path (contended)
- * If @c try_lock() fails, @c await_suspend() installs a @c cutex_router into
- * the caller's promise.  The runner forwards the task into @c _waiters.  When
- * the current owner calls @c release(), it does a @c fetch_sub(1) and calls
- * @c notify() which pops the next waiter and reattaches it to its runner.
- *
- * ### Deadlock recovery
- * A rare race (OS interrupts the waiter between failed @c try_lock() and the
- * enqueue) can leave the mutex unlocked with a waiter stuck in the queue.
- * @c pending_notify() detects this and retries until the notification succeeds.
+ * @c await_suspend() prepares a router. At dispatch, the router retries
+ * acquisition and publishes a waiter under the same gate used by an unlocking
+ * owner. Unlock never has to allocate a retry task. A wait abandoned before
+ * dispatch has no queue entry or counted reservation to undo.
  *
  * ### Usage
  * @code{.cpp}
@@ -37,6 +32,7 @@
 #ifndef ACE_FUTURE_CUTEX_H
 #define ACE_FUTURE_CUTEX_H
 
+#include <thread>
 #include <nukes/dynamic/roaming_mpsc_queue.h>
 
 #include <ace/core/traits/future.h>
@@ -60,6 +56,16 @@ namespace ace::futures {
         std::atomic<long>                           _users            {0};            ///< Number of active users (0 = unlocked).
         nukes::dynamic::roaming_mpsc_queue<task>    _waiters          { };            ///< Tasks waiting to acquire the mutex.
 
+        std::atomic_flag _gate = ATOMIC_FLAG_INIT; ///< Serializes waiter registration with dequeue.
+
+        /// @brief Enter the short publication section, never held over reattachment.
+        void lock_waiters() noexcept {
+            while (_gate.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        }
+
+        /// @brief Publish the queue state to the next participant.
+        void unlock_waiters() noexcept { _gate.clear(std::memory_order_release); }
+
         /**
          * @brief Attempt to acquire the mutex without suspending.
          * @details Atomically increments @c _users.  If the pre-increment value
@@ -78,25 +84,7 @@ namespace ace::futures {
          */
         bool notify();
 
-        /**
-         * @brief Deadlock resolution coroutine.
-         *
-         * @details The cutex can enter a deadlock state when an OS preemption
-         * interrupts a waiter between a failed @c try_lock() and its enqueue
-         * into @c _waiters.  The sequence is:
-         *
-         *  1. Thread @b A owns the cutex.
-         *  2. Thread @b B calls @c try_lock() — fails (returns @c false).
-         *  3. OS interrupts thread @b B before it enqueues into @c _waiters.
-         *  4. Thread @b A calls @c release() → @c notify() — queue is empty → no one woken.
-         *  5. Thread @b B resumes and enqueues itself → permanently stuck.
-         *
-         * @c pending_notify() detects this by retrying @c notify() while
-         * @c _users > 0 (meaning at least one waiter exists), suspending between
-         * retries.
-         *
-         * @return An @c ace::task coroutine that retries notification.
-         */
+        /// @brief Explicitly retry notification until a waiter arrives or no users remain.
         task pending_notify() noexcept;
     };
 
@@ -127,6 +115,8 @@ namespace ace::futures {
         struct return_state {
             core::runner* runner {}; ///< Original runner for a contended sync.
             bool roaming {};         ///< Caller policy before suspension.
+            bool released {true};    ///< No acquisition in progress on the associated guard.
+            bool registered {};      ///< The guard has acquired or entered the waiter queue.
         };
 
     private:
@@ -151,14 +141,21 @@ namespace ace::futures {
             , _roaming(roaming), _return(state) {}
 
         /// @brief C++20 awaitable protocol — attempt fast-path acquire.
-        bool await_ready() override { return _control->try_lock(); }
+        bool await_ready() override {
+            long expected = 0;
+            if (not _control->_users.compare_exchange_strong(expected, 1,
+                    std::memory_order_acquire, std::memory_order_relaxed)) return false;
+            if (_return) _return->registered = true;
+            return true;
+        }
 
         /**
          * @brief C++20 awaitable protocol — suspend and enqueue for wakeup.
          * @details Installs a @c cutex_router so the runner forwards the
          * calling context into @c _waiters.
          * @param coroutine  Handle to the suspending coroutine's promise.
-         * @return Always @c true (always suspends on the slow path).
+         * @return False if the lock became available during router construction.
+         * @throws std::bad_alloc if registration failed. The guard remains unlocked.
          */
         bool await_suspend(auto coroutine);
 
@@ -179,13 +176,6 @@ namespace ace::futures {
      * must outlive all guards and waiters.
      */
     class cutex {
-
-        /**
-         * @brief Creates the lock future.
-         * @param roaming Whether the waiting task may migrate runners.
-         * @return The @c capture_future to @c co_await.
-         */
-        [[nodiscard]] auto capture(bool roaming) noexcept -> capture_future;
 
         /**
          * @brief Unlocks the cutex and wakes the next waiter.
@@ -222,7 +212,6 @@ namespace ace::futures {
 
         cutex& _cutex;                    ///< Managed mutex.
         capture_future::return_state _return {};
-        bool _is_released { true };    ///< No acquisition in progress.
         bool _is_synced { false };     ///< Explicit release required.
 
     public:
@@ -246,11 +235,11 @@ namespace ace::futures {
          * @throws std::logic_error on duplicate acquisition.
          */
         ACE_AWAIT_NODISCARD auto capture(this auto& self) -> capture_future {
-            if (not self._is_released)
+            if (not self._return.released)
                 throw std::logic_error {"duplicated 'capture()/sync()' operation before 'release()'"};
-            self._is_released = false;
+            self._return.released = false;
             self._is_synced = false;
-            return self._cutex.capture(false);
+            return capture_future{&self._cutex._control, false, &self._return};
         }
 
         /**
@@ -260,9 +249,9 @@ namespace ace::futures {
          * @warning Await release before leaving scope. Avoid thread-local data while locked.
          */
         ACE_AWAIT_NODISCARD auto sync(this auto& self) -> capture_future {
-            if (not self._is_released)
+            if (not self._return.released)
                 throw std::logic_error {"duplicated 'capture()/sync()' operation before 'release()'"};
-            self._is_released = false;
+            self._return.released = false;
             self._is_synced = true;
             self._return.runner = nullptr;
             return capture_future{&self._cutex._control, true, &self._return};
@@ -273,9 +262,11 @@ namespace ace::futures {
          * @return Eager completion, also safe to await on an unlocked guard.
          */
         ACE_AWAIT_NODISCARD promise<> release(this auto& self) noexcept {
-            if (self._is_released) co_return;
+            if (self._return.released) co_return;
+            self._return.released = true;
+            if (not self._return.registered) co_return;
+            self._return.registered = false;
             self._cutex.release();
-            self._is_released = true;
             const bool synced = self._is_synced;
             self._is_synced = false;
             if (synced and self._return.runner != nullptr) {
@@ -294,7 +285,7 @@ namespace ace::futures {
          * @warning A second exception during stack unwinding terminates the process.
          */
         ~proxy() noexcept(false) {
-            if (not _is_released) {
+            if (_return.registered) {
                 _cutex.release();
                 if (_is_synced and not core::detail::destroying_local(this))
                     throw std::logic_error {"manual 'release()' required on 'sync()' type of lock"};
@@ -361,10 +352,21 @@ struct ACE_FUTURE_CAPTURE_FUTURE_SPACE cutex_router : runner_router {
      * @param node Task node of the suspended waiter.
      */
     bool redirect(omni_node node) override {
+        auto* control = _cutex->_control;
+        control->lock_waiters();
+        // A release observing this reservation must also observe the enqueued
+        // node. If the previous owner already left, continue without parking.
+        if (_cutex->_return) _cutex->_return->registered = true;
+        if (control->try_lock()) {
+            control->unlock_waiters();
+            // The runner immediately reattaches this node without parking it.
+            return false;
+        }
         // The dispatcher may become idle while an external guard owns the lock.
         auto* source = node->_data._coroutine.promise()._runner.as<core::runner>();
         source->_parked_cutex_waiters.fetch_add(1, std::memory_order_relaxed);
-        _cutex->_control->_waiters.push_node(node);
+        control->_waiters.push_node(node);
+        control->unlock_waiters();
         return true;
     }
 
@@ -399,13 +401,10 @@ inline ACE_FUTURE_CUTEX_CONTROL_MEMBER(bool)
  * @return @c true when a waiter was notified, @c false when the queue was empty.
  */
 notify() {
-    typedef nukes::dynamic::roaming_mpsc_queue<task>::node_t waiter_node_t;
-    waiter_node_t* waiter_node = _waiters.pop_node();
-
-    // NOTE: Trying to fetch next waiter and reattach it to the runner.
-    // NOTE: If it has failed to fetch then pending notification needed
-    if (not waiter_node)
-        return false;
+    lock_waiters();
+    auto* waiter_node = _waiters.pop_node();
+    unlock_waiters();
+    if (not waiter_node) return false;
 
     // Publication transfers ownership, so retain the original address before migration.
     auto* source = waiter_node->_data._coroutine.promise()._runner.as<core::runner>();
@@ -442,15 +441,26 @@ ACE_FUTURE_CAPTURE_FUTURE_MEMBER(bool)
 /**
  * @brief Installs the cutex router and stores the caller's context.
  * @param coroutine Caller coroutine promise accessor.
- * @return Always @c true — the caller always suspends on the slow path.
+ * @return True only if another owner still holds the lock.
+ * @throws std::bad_alloc before registering the waiter if router allocation fails.
  */
 await_suspend(auto coroutine) {
-    // NOTE: Setting router for dispatch to the cutex waiters queue
-    coroutine.promise()._runner_router = cutex_router{this};
+    // The guard remains unregistered until acquisition or queue publication.
+    auto& slot = coroutine.promise()._runner_router;
+    try {
+        slot = cutex_router{this};
+    } catch (...) {
+        if (_return) _return->released = true;
+        throw;
+    }
+    if (_control->_users.load(std::memory_order_relaxed) == 0 and await_ready()) {
+        slot.release();
+        return false;
+    }
     _runner = coroutine.promise()._runner;
     _roaming_state = coroutine.promise()._roaming;
     _caller_roaming = &coroutine.promise()._roaming;
-    if (_return) {
+    if (_return != nullptr and _roaming) {
         // A nested lazy task may suspend before async::await_suspend binds its runner.
         auto active = core::runner::get();
         _return->runner = active ? active : _runner;
@@ -470,24 +480,13 @@ ace::futures::cutex::
 returnT ACE_FUTURE_CUTEX_SPACE
 
 
-inline ACE_FUTURE_CUTEX_MEMBER(ace::futures::capture_future)
-/**
- * @brief Creates the lock future for this cutex.
- * @param roaming Whether the waiting task may migrate runners.
- * @return The @c capture_future to @c co_await.
- */
-capture(const bool roaming) noexcept { return capture_future{&_control, roaming}; }
-
 inline ACE_FUTURE_CUTEX_MEMBER(void)
 /**
  * @brief Unlocks the cutex and wakes the next waiter.
  */
 release() noexcept {
-    // NOTE: Subtract users because leaving cutex
-    // NOTE: If there are some waiters but fetching is failed
-    // NOTE: then scheduling delayed notification
-    if (_control._users.fetch_sub(1, std::memory_order_acq_rel) > 1 and not _control.notify())
-        schedule(_control.pending_notify());
+    if (_control._users.fetch_sub(1, std::memory_order_acq_rel) > 1)
+        _control.notify();
 }
 
 #undef ACE_FUTURE_CUTEX_MEMBER

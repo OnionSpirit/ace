@@ -372,8 +372,8 @@ namespace ace::core::traits {
          * existing queue so earlier joiners remain registered until
          * @c release_waiters(). No-op for eager coroutines.
          * @param undefined_waiter  Waiter node (@c omni_node) to register.
-         * @return @c false if the router is unbound or the waiter is null,
-         *         @c true otherwise.
+         * @return @c false if unbound, the waiter is null or queue allocation fails.
+         * A rejected node remains with the runner for immediate reattachment.
          */
         bool redirect(void* undefined_waiter) noexcept override {
             if constexpr (is_spawnable_rule<promise_rule_t>) {
@@ -381,7 +381,14 @@ namespace ace::core::traits {
                 auto handle = coroutine_t::from_address(_address);
                 auto waiter = omni_node(undefined_waiter);
                 auto& waiters = handle.promise()._waiters;
-                if (not waiters) waiters = std::make_shared<runner_pool_t>();
+                if (not waiters) {
+                    try {
+                        waiters = std::allocate_shared<runner_pool_t>(arena_allocator<runner_pool_t>{});
+                    } catch (const std::bad_alloc&) {
+                        // The runner calls redirect outside the coroutine exception boundary.
+                        return false;
+                    }
+                }
                 waiters->push_node(std::forward<omni_node>(waiter));
             }
             return true;

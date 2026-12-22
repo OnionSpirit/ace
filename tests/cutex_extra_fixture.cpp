@@ -438,3 +438,121 @@ TEST_F(cutex_extra_fixture, reload_preserves_waiting_runner) {
     }
 }
 }
+
+namespace {
+ace::task fail_contended_registration(ace::cutex& mutex, bool migrate, bool& failed) {
+    ace::guard guard(mutex);
+    auto& config = ace::cfg::g_config;
+    const auto saved = config;
+    config._max_allocation_size = 1;
+    config._breach_memory_limit = false;
+    try {
+        if (migrate) co_await guard.sync();
+        else co_await guard.capture();
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    config = saved;
+    // A failed guard must neither unlock someone else's lock nor diagnose a missed sync release.
+}
+
+// A failed registration must not transfer the current owner's lock to an existing waiter.
+TEST_F(cutex_extra_fixture, router_allocation_failure_preserves_exclusion) {
+    for (bool migrate : {false, true}) {
+        ace::guard owner(cutex);
+        ASSERT_TRUE(owner.capture().await_ready());
+        ace::core::runner runner;
+        ace::bus<int> result;
+        runner.attach(send_locked(cutex, result, 42));
+        ASSERT_TRUE(runner.yank());
+        bool failed = false;
+        auto rejected = fail_contended_registration(cutex, migrate, failed);
+        rejected.awake();
+        EXPECT_TRUE(failed);
+        // Running an already queued waiter here would violate mutual exclusion.
+        EXPECT_FALSE(runner.yank());
+        EXPECT_TRUE(result.empty());
+        auto unlock = owner.release();
+        EXPECT_TRUE(runner.yank());
+        EXPECT_EQ(fetch(result), std::vector<int>{42});
+    }
+}
+}
+
+// If the owner releases during router setup, the waiter acquires without parking.
+TEST_F(cutex_extra_fixture, unlock_between_ready_and_suspend) {
+    ace::guard owner(cutex), waiter(cutex);
+    ASSERT_TRUE(owner.capture().await_ready());
+    auto acquisition = waiter.capture();
+    ASSERT_FALSE(acquisition.await_ready());
+    auto unlock = owner.release();
+    // Supply a real promise to the split await protocol and verify no router remains.
+    auto task = []() -> ace::task { co_return; }();
+    EXPECT_FALSE(acquisition.await_suspend(task._coroutine));
+    EXPECT_TRUE(task.is_resumable());
+    acquisition.await_resume();
+}
+
+// Unlock between registration and redirect must hand off without allocating a retry task.
+TEST_F(cutex_extra_fixture, unlock_before_redirect_needs_no_allocation) {
+    ace::bus<int> result;
+    ace::core::runner runner;
+    auto waiter = send_locked(cutex, result, 42);
+    auto& arena = ace::core::arena::get_instance();
+    std::size_t before = 0;
+    {
+        ace::guard owner(cutex);
+        ASSERT_TRUE(owner.capture().await_ready());
+        // Direct resume installs the router but leaves its queue publication pending.
+        waiter.awake();
+        ASSERT_FALSE(waiter.is_resumable());
+        before = arena.stats().op_counter;
+    }
+    EXPECT_EQ(before, arena.stats().op_counter);
+    runner.attach(std::move(waiter));
+    while (runner.run()) {}
+    // Drain any legacy scheduled recovery before inspecting the final result.
+    ace::run();
+    while (runner.run()) {}
+    EXPECT_EQ(fetch(result), std::vector<int>{42});
+}
+
+// Dropping a suspended waiter before redirect must not leave a wakeup for the next owner.
+TEST_F(cutex_extra_fixture, abandoned_waiter_does_not_grant_next_lock) {
+    ace::bus<int> result;
+    {
+        ace::guard owner(cutex);
+        ASSERT_TRUE(owner.capture().await_ready());
+        auto discarded = send_locked(cutex, result, 1);
+        discarded.awake();
+        ASSERT_FALSE(discarded.is_resumable());
+        auto unlock = owner.release();
+    }
+    ace::guard next(cutex);
+    ASSERT_TRUE(next.capture().await_ready());
+    ace::core::runner runner;
+    runner.attach(send_locked(cutex, result, 2));
+    while (runner.run()) {}
+    EXPECT_TRUE(result.empty());
+    auto unlock = next.release();
+    while (runner.run()) {}
+    EXPECT_EQ(fetch(result), std::vector<int>{2});
+}
+
+// Merely creating a capture future must not release a lock held by another guard.
+TEST_F(cutex_extra_fixture, unawaited_capture_never_unlocks_another_owner) {
+    ace::guard owner(cutex);
+    ASSERT_TRUE(owner.capture().await_ready());
+    {
+        ace::guard abandoned(cutex);
+        auto unused = abandoned.capture();
+    }
+    ace::bus<int> result;
+    ace::core::runner runner;
+    runner.attach(send_locked(cutex, result, 1));
+    while (runner.run()) {}
+    EXPECT_TRUE(result.empty());
+    auto unlock = owner.release();
+    while (runner.run()) {}
+    EXPECT_EQ(fetch(result), std::vector<int>{1});
+}

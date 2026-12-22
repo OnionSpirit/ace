@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <system_error>
 #include <utility>
 #include <unistd.h>
 
@@ -20,7 +19,6 @@
 namespace {
 
 struct fs_fixture : base_fixture {
-    static constexpr const char* rewrite_path = "test_open_rewrite_truncates.txt";
     static constexpr const char* self_move_path = "test_file_self_move.txt";
 
     static ace::task fs_testing(std::string path, bool& completed) {
@@ -80,11 +78,6 @@ struct fs_fixture : base_fixture {
         co_return;
     }
 
-    void TearDown() override {
-        std::error_code error;
-        std::filesystem::remove(rewrite_path, error);
-        std::filesystem::remove(self_move_path, error);
-    }
 };
 
 // Verifies that an open query takes its pathname when created.
@@ -465,6 +458,9 @@ TEST_F(fs_fixture, file_open_fail) {
 
 // Verifies open_rewrite truncates an existing file before returning its link.
 TEST_F(fs_fixture, open_rewrite_truncates_existing_file) {
+    // Meson runs fixtures concurrently. Only this test may unlink its input.
+    temporary_fs_path temporary;
+    const auto* rewrite_path = temporary.path.c_str();
     {
         std::ofstream existing(rewrite_path, std::ios::binary | std::ios::trunc);
         ASSERT_TRUE(existing.is_open());
@@ -532,15 +528,16 @@ TEST_F(fs_fixture, file_move_assignment_transfers_path) {
 
 // Verifies that a self-moved file still opens its original path when io_uring is available.
 TEST_F(fs_fixture, file_self_move_still_opens_original_path) {
+    temporary_fs_path temporary;
     {
-        std::ofstream existing(self_move_path, std::ios::binary | std::ios::trunc);
+        std::ofstream existing(temporary.path, std::ios::binary | std::ios::trunc);
         ASSERT_TRUE(existing.is_open());
         existing << "self-move target";
     }
 
     bool io_available = false;
     bool opened = false;
-    ace::schedule(self_move_open_task(self_move_path, io_available, opened));
+    ace::schedule(self_move_open_task(temporary.path, io_available, opened));
     ace::run();
     ASSERT_TRUE(ace::empty());
     if (not io_available)

@@ -37,6 +37,8 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 
 #include "ace/core/tools/testing_toolkit.h"
 #include "ace/core/async.h"
@@ -212,11 +214,51 @@ namespace ace::services {
      */
     struct time_wheel {
 
+    private:
+        friend struct hierarchical_time_wheel;
+
+        /**
+         * @brief Converts a constructor tick to a positive, representable millisecond duration.
+         * @tparam rep_t Duration representation type.
+         * @tparam period_t Duration period type.
+         * @param tick_duration Requested tick, truncated to whole milliseconds.
+         * @return Tick duration of at least one millisecond.
+         * @throws std::invalid_argument if the tick is too small, non-finite or out of range.
+         */
+        template <typename rep_t, typename period_t>
+        static duration_t checked_tick_duration(
+            const std::chrono::duration<rep_t, period_t> tick_duration) {
+            const auto milliseconds =
+                std::chrono::duration<long double, duration_t::period>(tick_duration).count();
+            // Convert in floating point first: duration_cast can overflow its
+            // integral intermediate before an invalid input can be rejected.
+            const auto upper_bound = -static_cast<long double>(duration_t::min().count());
+            if (not (milliseconds >= 1.0L) or milliseconds >= upper_bound)
+                throw std::invalid_argument("wheel tick must be representable as positive milliseconds");
+            return duration_t(static_cast<duration_t::rep>(milliseconds));
+        }
+
+        /**
+         * @brief Rounds a valid constructor slot count up to a power of two.
+         * @param slot_count Requested slot count, at least two.
+         * @return Representable power-of-two slot count.
+         * @throws std::invalid_argument if the count is too small or rounding would overflow.
+         */
+        static std::size_t checked_slot_count(const std::size_t slot_count) {
+            constexpr auto highest_power = std::size_t {1}
+                << (std::numeric_limits<std::size_t>::digits - 1);
+            if (slot_count < 2 or slot_count > highest_power)
+                throw std::invalid_argument("wheel slot count must round to a representable power of two >= 2");
+            return std::bit_ceil(slot_count);
+        }
+
+    public:
+
         ACE_CACHE_LINE(0)
 
-        const std::size_t   _slot_count;         ///< Number of slots (power of two).
-        std::vector<time_slot> _slots;           ///< The slots themselves.
+        const std::size_t   _slot_count;         ///< Number of slots (power of two, at least two).
         const duration_t    _tick_duration;      ///< Duration covered by one hand step.
+        std::vector<time_slot> _slots;           ///< The slots themselves.
         int*                _release_budget_ptr; ///< Shared release budget for this advance.
         std::size_t         _hand {0};           ///< Current hand position.
 
@@ -232,11 +274,14 @@ namespace ace::services {
          * @brief Constructs one wheel level.
          * @tparam rep_t     Duration representation type.
          * @tparam period_t  Duration period type.
-         * @param tick_duration    Duration of one hand step.
-         * @param slot_count       Number of slots (rounded up to a power of two).
+         * @param tick_duration    Duration of one hand step, truncated to whole milliseconds (at least 1ms).
+         * @param slot_count       Number of slots, at least two (rounded up to a power of two).
          * @param release_budget_ptr Shared budget pointer (points into the owning wheel).
          * @param hierarchical     Owning hierarchical wheel.
          * @param upper_time_wheel Coarser wheel; @c nullptr for the top level.
+         * @throws std::invalid_argument if the tick is non-finite, below 1ms or out of range,
+         * or if slot_count is below two or cannot round to a representable power of two.
+         * @throws std::bad_alloc if slot storage cannot be allocated.
          */
         template <typename rep_t, typename period_t>
         explicit time_wheel(const std::chrono::duration<rep_t, period_t> tick_duration,
@@ -244,9 +289,9 @@ namespace ace::services {
                             int* release_budget_ptr,
                             hierarchical_time_wheel* hierarchical,
                             time_wheel* upper_time_wheel = nullptr)
-            : _slot_count((slot_count > 0) && ((slot_count & (slot_count - 1)) == 0) ? slot_count : std::bit_ceil(slot_count))
+            : _slot_count(checked_slot_count(slot_count))
+            , _tick_duration(checked_tick_duration(tick_duration))
             , _slots(_slot_count)
-            , _tick_duration(std::chrono::duration_cast<duration_t>(tick_duration))
             , _release_budget_ptr(release_budget_ptr)
             , _upper_time_wheel(upper_time_wheel)
             , _hierarchical(hierarchical)
@@ -491,8 +536,10 @@ namespace ace::services {
          * @brief Constructs the full hierarchical wheel.
          * @tparam rep_t     Duration representation type.
          * @tparam period_t  Duration period type.
-         * @param tick_duration Duration of one finest tick.
-         * @param slot_count    Number of slots per level (rounded up to a power of two).
+         * @param tick_duration Duration of one finest tick, truncated to whole milliseconds (at least 1ms).
+         * @param slot_count    Number of slots per level, at least two (rounded up to a power of two).
+         * @throws std::invalid_argument if the tick is non-finite, below 1ms or out of range,
+         * or if slot_count is below two or cannot round to a representable power of two.
          * @throws std::bad_alloc if level or slot storage cannot be allocated.
          */
         template <typename rep_t, typename period_t>
@@ -500,17 +547,14 @@ namespace ace::services {
                                          const std::size_t slot_count)
             : _current_ts(floor_to_tick(std::chrono::steady_clock::now()))
             , _release_bound(_current_ts)
-            , _tick_duration(std::chrono::duration_cast<duration_t>(tick_duration))
-            , _slot_count((slot_count > 0) && ((slot_count & (slot_count - 1)) == 0)
-                              ? slot_count
-                              : std::bit_ceil(slot_count)) {
+            , _tick_duration(time_wheel::checked_tick_duration(tick_duration))
+            , _slot_count(time_wheel::checked_slot_count(slot_count)) {
 
-            const auto ticks_amount = UINT64_MAX / tick_duration.count();
-            // NOTE: Cap the amount of wheels so the top wheel's round (tick * count^n)
-            // cannot overflow the int64 duration_t (signed overflow is UB).
-            const auto max_round_ticks = INT64_MAX / tick_duration.count();
-            const auto wheels_amount = std::min(fast_log(ticks_amount, _slot_count) + 1,
-                                                fast_log(max_round_ticks, _slot_count));
+            // Use normalized milliseconds, independent of the caller's duration units.
+            // Keep at least the finest level even when one full round cannot fit.
+            const auto max_round_ticks = duration_t::max().count() / _tick_duration.count();
+            const auto wheels_amount = std::max<std::size_t>(
+                1, fast_log(max_round_ticks, _slot_count));
             []<typename toolkit_t = hierarchical_time_wheel_testing::debug_tools> {
                 if constexpr (is_debug) {
                     if (toolkit_t::_initialization_hook)
@@ -520,7 +564,7 @@ namespace ace::services {
             _time_wheels.reserve(wheels_amount);
 
             auto tick = _tick_duration;
-            for (std::size_t i = 0; i < wheels_amount; ++i, tick *= static_cast<long>(_slot_count)) {
+            for (std::size_t i = 0; i < wheels_amount; ++i) {
                 []<typename toolkit_t = hierarchical_time_wheel_testing::debug_tools>(std::size_t index) {
                     if constexpr (is_debug) {
                         if (toolkit_t::_initialization_hook)
@@ -528,6 +572,10 @@ namespace ace::services {
                     }
                 }(i);
                 _time_wheels.emplace_back(tick, _slot_count, &_release_budget, this);
+                // There is no next level after the last iteration; multiplying
+                // there could overflow even for a valid finest tick.
+                if (i + 1 < wheels_amount)
+                    tick *= static_cast<duration_t::rep>(_slot_count);
             }
 
             for (std::size_t i = 0; i < (wheels_amount - 1); ++i)
@@ -558,6 +606,7 @@ namespace ace::services {
          * @brief Subscribes a task using a deadline sampled at registration.
          * @param [in] node Task to subscribe
          * @param [in] duration Subscription duration
+         * @throws std::overflow_error if the rounded absolute deadline cannot fit timepoint_t.
          * @throws std::bad_alloc on insertion failure; no timer is counted or owned.
          * @return Inserted node ptr
          */
@@ -572,8 +621,13 @@ namespace ace::services {
             }
 
             const auto timestamp = std::chrono::steady_clock::now();
+            // An integral millisecond duration commutes with rounding up. Add
+            // it after rounding so large waits never convert to nanoseconds.
+            const auto rounded_timestamp = ceil_to_tick(timestamp);
+            if (rounded_timestamp.time_since_epoch() > duration_t::max() - duration) [[unlikely]]
+                throw std::overflow_error("timer deadline exceeds the millisecond timeline");
             synchronize_if_stopped(timestamp);
-            auto* inserted = insert_timer(node, ceil_to_tick(timestamp + duration));
+            auto* inserted = insert_timer(node, rounded_timestamp + duration);
             ++_timer_count;
             return inserted;
         }
@@ -582,6 +636,8 @@ namespace ace::services {
          * @brief Subscribes a task to an absolute monotonic deadline.
          * @param node Task to subscribe.
          * @param expires Absolute millisecond deadline.
+         * @details Deadline comparisons use millisecond precision without
+         * converting @p expires to the finer native clock duration.
          * @throws std::bad_alloc on insertion failure; no timer is counted or owned.
          * @return Timer node used for cancellation, or @c nullptr if already due.
          */
@@ -589,7 +645,10 @@ namespace ace::services {
             const auto timestamp = std::chrono::steady_clock::now();
             synchronize_if_stopped(timestamp);
 
-            if (expires <= timestamp) [[unlikely]] {
+            // An integral millisecond deadline is due exactly when it is no
+            // later than the floored timestamp. Avoid converting expires to
+            // the finer native duration, which may overflow at either limit.
+            if (expires <= std::chrono::floor<duration_t>(timestamp)) [[unlikely]] {
                 core::runner::reattach(node);
                 return nullptr;
             }
@@ -723,6 +782,7 @@ namespace ace::services {
          * @brief Subscribes a task to expire after the given duration.
          * @param node     Task node to wake.
          * @param duration Wait duration.
+         * @throws std::overflow_error if the rounded absolute deadline cannot fit timepoint_t.
          * @return The inserted timer node, or @c nullptr for immediate expiry.
          */
         [[nodiscard]] static timer_node* subscribe(omni_node node, const duration_t duration) {
@@ -734,6 +794,8 @@ namespace ace::services {
          * @brief Subscribes a task to an absolute monotonic deadline.
          * @param node Task node to wake.
          * @param expires Absolute millisecond deadline.
+         * @details Deadline comparisons use millisecond precision without
+         * converting @p expires to the finer native clock duration.
          * @throws std::bad_alloc on insertion failure; no timer is counted or owned.
          * @return Timer node used for cancellation, or @c nullptr if already due.
          */

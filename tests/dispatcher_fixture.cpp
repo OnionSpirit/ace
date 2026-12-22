@@ -531,3 +531,33 @@ TEST_F(dispatcher_fixture, reattach_during_timeout) {
     EXPECT_GE(elapsed, interval);
     EXPECT_TRUE(ace::empty());
 }
+
+// Migrated AND/OR observers must complete on the parent runner before it can destroy their frames.
+TEST_F(dispatcher_fixture, composed_observers_return_after_explicit_migration) {
+    ace::cfg::g_config._runners_amount = 3;
+    ASSERT_TRUE(ace::reload());
+    std::vector<ace::core::runner*> targets(3);
+    for (std::size_t i = 0; i < targets.size(); ++i)
+        ace::schedule(report_runner(targets, i));
+    ace::run();
+    ASSERT_NE(targets[0], targets[1]);
+    ASSERT_NE(targets[0], targets[2]);
+    ASSERT_NE(targets[1], targets[2]);
+
+    int completed = 0;
+    auto run = [&]() -> ace::task {
+        for (int i = 0; i < 50; ++i) {
+            co_await (ace::reattach(targets[1]) and ace::reattach(targets[2]));
+            co_await (ace::reattach(targets[1]) and ace::reattach(targets[2]) and ace::reattach(targets[0]));
+            // The losing OR branch may still be travelling to a foreign queue.
+            co_await (ace::reattach(targets[1]) or ace::reattach(targets[2]));
+            co_await (ace::reattach(targets[1]) or ace::reattach(targets[2]) or ace::reattach(targets[0]));
+            if (co_await ace::get_runner{} == targets[0]) ++completed;
+        }
+    };
+    ace::schedule(run(), targets[0]);
+    ace::run();
+    // Lost completion would leave the parent parked despite an idle dispatcher.
+    EXPECT_EQ(completed, 50);
+    EXPECT_TRUE(ace::empty());
+}

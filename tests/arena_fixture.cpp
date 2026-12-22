@@ -706,3 +706,43 @@ TEST_F(arena_fixture, typed_reuse_after_transient_fallback) {
     });
 }
 }
+
+// A transient chunk must respect the same hard budget as a pooled allocation.
+TEST_F(arena_fixture, large_allocation_respects_hard_limit) {
+    ace::cfg::g_config._runners_amount = 1;
+    ace::cfg::g_config._breach_memory_limit = false;
+    ace::cfg::g_config._max_allocation_size = 8192;
+    on_fresh_arena([] {
+        auto& arena = ace::core::arena::get_instance();
+        void* unexpected = nullptr;
+        // The header places an otherwise exact-fit payload over budget.
+        EXPECT_THROW(unexpected = arena.allocate(8192), std::bad_alloc);
+        arena.deallocate(unexpected, 0);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
+        auto* allowed = arena.allocate(8192 - arena.kHeaderSize);
+        EXPECT_EQ(8192u, arena.stats().in_use_bytes);
+        arena.deallocate(allowed, 0);
+    });
+}
+
+// Alternating router-sized chunks and frames can be reused without pinning a retired owner.
+TEST_F(arena_fixture, alternating_small_chunks_and_frames_retire_together) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    on_fresh_arena([] {
+        auto& arena = ace::core::arena::get_instance();
+        constexpr std::array<std::size_t, 5> payloads{0, 16, 32, 48, 320};
+        std::array<void*, payloads.size()> chunks{};
+        for (std::size_t i = 0; i < chunks.size(); ++i)
+            chunks[i] = arena.allocate(payloads[i]);
+        for (auto* ptr : chunks) arena.deallocate(ptr, 0);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            void* ptr = arena.allocate(payloads[i]);
+            // Different sizes may alternate within the same suspension cycle.
+            EXPECT_EQ(chunks[i], ptr);
+            arena.deallocate(ptr, 0);
+        }
+    });
+    EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+}

@@ -575,3 +575,22 @@ TEST_F(runner_fixture, carrier_allocation_failure_rolls_back_attachment) {
         EXPECT_TRUE(runner.empty());
     }
 }
+
+// Attaching a task that was already driven to a wait must dispatch its existing router.
+TEST_F(runner_fixture, attach_preserves_preinstalled_router) {
+    for (bool front : {false, true}) {
+        ace::core::runner owner;
+        std::vector<int> order;
+        ace::omni_node parked;
+        auto task = park_marker(parked, order, 7);
+        task.awake();
+        if (front) owner.attach_front(std::move(task));
+        else owner.attach(std::move(task));
+        ASSERT_TRUE(owner.yank());
+        ASSERT_TRUE(parked);
+        EXPECT_TRUE(order.empty());
+        ace::core::runner::reattach(parked);
+        while (owner.run()) {}
+        EXPECT_EQ((std::vector<int>{7}), order);
+    }
+}

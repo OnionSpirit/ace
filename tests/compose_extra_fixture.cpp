@@ -444,6 +444,59 @@ TEST_F(compose_extra_fixture, compositions_move_results) {
 }
 
 
+struct exhausted_router_wait : ace::core::traits::future_traits<exhausted_router_wait> {
+    IMPORT_FUTURE_ENV(exhausted_router_wait)
+    bool await_suspend(auto caller) {
+        auto& config = ace::cfg::g_config;
+        const auto limit = config._max_allocation_size;
+        const auto breach = config._breach_memory_limit;
+        config._max_allocation_size = ace::core::arena::get_instance().stats().in_use_bytes;
+        config._breach_memory_limit = false;
+        try {
+            caller.promise()._runner_router = ace::runner_router{};
+        } catch (...) {
+            config._max_allocation_size = limit;
+            config._breach_memory_limit = breach;
+            throw;
+        }
+        config._max_allocation_size = limit;
+        config._breach_memory_limit = breach;
+        return false;
+    }
+    int await_resume() { return 0; }
+};
+
+// A router allocation failure inside an observer must wake its caller and cancel parked siblings.
+TEST_F(compose_extra_fixture, operand_router_failure_reaches_caller) {
+    for (int mode = 0; mode < 4; ++mode) {
+        ace::bus<int> a, b;
+        int caught = 0;
+        auto run = [&]() -> ace::task {
+            exhausted_router_wait wait;
+            try {
+                if (mode == 0) co_await (wait and a.pull());
+                if (mode == 1) co_await (wait or a.pull());
+                if (mode == 2) co_await (wait and a.pull() and b.pull());
+                if (mode == 3) co_await (wait or a.pull() or b.pull());
+            } catch (const std::bad_alloc&) {
+                ++caught;
+            }
+        };
+        auto task = run();
+        auto parent = task.observe();
+        runner.attach(std::move(task));
+        drain();
+        EXPECT_EQ(caught, 1) << mode;
+        // A stranded caller would otherwise keep references to the local channels.
+        if (not parent.done()) parent.cancel();
+        drain();
+        a << 1;
+        b << 2;
+        drain();
+        EXPECT_EQ(caught, 1) << mode;
+    }
+}
+
 struct counted_ready : ace::core::traits::future_traits<counted_ready> {
     IMPORT_FUTURE_ENV(counted_ready)
     int& starts;

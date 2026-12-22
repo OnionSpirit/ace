@@ -207,7 +207,15 @@ Variadic chains из трёх и более operands представлены
 Результаты composition могут быть move-only. Variadic OR использует уникальные
 типы variant, а победа void-operation выбирает `std::monostate` при смешанных
 типах. При частичной публикации observers и исключении уже созданные handle
-отменяются. Pipe хранит movable rvalue-операнды и сохраняет категорию callable;
+отменяются. AND считает завершения на исходном runner без дополнительных
+join и очереди. Ошибка внутри операнда отменяет соседние ветви и доходит до
+await_resume вызывающей корутины. После миграции observer передаёт узел
+на исходный runner до записи результата. Для отдельного операнда
+`reattach(target)` целевой runner возвращает узел без вызова awake, чтобы
+отмена проигравшего OR на исходном runner не пересекалась с чтением статуса.
+Обычный `co_await reattach(target)` по-прежнему переносит выполнение на target.
+
+Pipe хранит movable rvalue-операнды и сохраняет категорию callable;
 время жизни заимствованных operands ограничивает время жизни операции.
 
 ## Управление задачами
@@ -284,7 +292,16 @@ O(1) и при необходимости передаёт пробуждени�
 полноценный завершённый promise. Для одного статического слота достаточно
 уведомить одну сторону. При нескольких слотах сохраняется проверка второй
 очереди на случай публикации с нарушением порядка резервирования.
-Dynamic pending_push сообщает отказ выделения через std::bad_alloc.
+При повторной парковке channel router передаёт ошибку выделения в ожидающую
+корутину через await_resume. Для pending_push действует контракт eager promise.
+Повторное ожидание pull после отказа допустимо.
+
+### Backup и insure
+
+В promise хранится указатель на ленивый backup_storage. Первая регистрация
+резервирует coroutine frame для LIFO-обработчика. Удаление последней записи
+освобождает резерв. При отмене готовая задача переходит планировщику без
+новой аллокации frame. Узлы очереди планировщика используют отдельный allocator.
 
 ### Cutex
 
@@ -302,10 +319,12 @@ lazy-задачи адрес активного runner доступен до п�
 пропущенного release. После sync guard вне уничтожаемого фрейма требует явного
 release до уничтожения, в том числе при косвенном владении через unique_ptr.
 
-Критический race между неуспешным `try_lock()` и enqueue закрывает
-`pending_notify()`: если release видит ожидающего, но queue ещё пуста, отдельная
-task повторяет notification. Изменения counter, queue или routing обязаны
-сохранять этот инвариант. После `sync()` обязателен ручной `release()`:
+Свободный cutex захватывается одним CAS без выделения router. При конкуренции
+router создаётся до регистрации. Увеличение счётчика для waiter и публикация
+узла сериализованы с извлечением через короткую секцию под atomic_flag.
+Если владелец уже вышел, redirect сразу возвращает задачу в runner.
+Отказ арены или уничтожение до redirect не освобождает чужой захват.
+Обычный unlock больше не создаёт задачу для `pending_notify()`. После `sync()` обязателен ручной `release()`:
 деструктор `noexcept(false)` сначала освобождает cutex, затем сообщает
 `std::logic_error`, если release пропущен. При обычном выходе исключение можно
 перехватить; бросать его во время раскрутки другого исключения небезопасно (B11).
@@ -314,6 +333,12 @@ task повторяет notification. Изменения counter, queue или r
 
 `include/ace/io.h` определяет общий ownership contract для `io::entity`,
 `io::link`, query types и `io::guard`.
+
+Ожидающий I/O готовит router до setup_query. При нехватке памяти возвращается
+`-ENOMEM` без публикации запроса. Для отложенного close дескриптор остаётся
+под RAII до принятия операции ядром или контроллером. Если задача не стартует
+или публикация не удалась, дескриптор закрывается синхронно. После принятия
+операции повторное закрытие по тому же номеру исключено.
 
 ### Entity и link
 
@@ -467,14 +492,21 @@ Reservation активного `run()` отделена от разрешени�
 ### Routing
 
 `include/ace/core/traits/routing.h` определяет `runner_router_handle`,
-control-block router interface и in-place `router_slot`. Конкретные routers
+control-block router interface и `router_slot`. Конкретные routers
 связывают runner с query, timeout, channel, cutex, compose и async handles.
 
-`router_slot` хранит один router inline с type-erased операцией переноса.
-`operator<<` перемещает объект с вызовом конкретного конструктора и
-деструктора. `forward_from()` передаёт указатель вверх по цепочке вложенных
-корутин, чьи frame живут до освобождения router. Размер доступного storage
-задаётся `ACE_ROUTER_MEM_SIZE`. Control-block router определяется в
+`router_slot` хранит один unique_ptr. Установка выделяет один блок арены для
+владельца и concrete router. Пустой slot ничего не выделяет. Обычная копия
+клонирует объект, для move-only router она бросает `std::logic_error`.
+Move, `operator<<` и `forward_from()` переносят указатель без изменения адреса
+объекта, оставляя исходный slot пустым. Заимствованные router-ом данные должны
+жить до окончания его использования. При сужении проверяется реальный размер.
+Если вместимости недостаточно, оба владельца сохраняются и возникает
+`std::logic_error`. Лимит по умолчанию задаёт `ACE_ROUTER_MEM_SIZE`.
+`release()` уничтожает объект, `reset()` возвращает отсоединённый slot.
+Первичный attach сохраняет уже установленный router. При отказе выделить
+очередь первых waiters обычный join сообщает `std::bad_alloc` через await_resume.
+Control-block router определяется в
 `traits/promise.h` и предоставляется через coroutine rule.
 
 ### Сигналы
@@ -544,6 +576,12 @@ ping. `_release_bound` остаётся логическим cursor wheel и н�
 новых deadline. `current_time()` возвращает последний обработанный millisecond
 snapshot, а не свежий timestamp.
 
+Для wheel необходим конечный tick от 1 ms в диапазоне duration_t и не менее
+двух slots с представимым округлением до степени двойки. Некорректное значение
+вызывает `std::invalid_argument`. Относительный deadline проверяется до
+вставки, переполнение вызывает `std::overflow_error`. Сравнение абсолютных
+deadline выполняется в миллисекундах, включая крайние значения timepoint_t.
+
 Scheduler load может задержать пробуждение: hard upper bound на lateness не
 гарантируется. `do_timer_on_runner_test` проверяет нижнюю границу по исходным
 длительностям, соответствие reported duration и однократную доставку каждого ID;
@@ -574,7 +612,7 @@ Local service привязан к вызывающему потоку, до run(
 ### Arena
 
 `include/ace/core/arena.h` реализует единую thread-local arena для coroutine
-frames, I/O/iovec и framework containers. Малые chunks идут в
+frames, routers, I/O/iovec и framework containers. Малые chunks идут в
 `std::pmr::unsynchronized_pool_resource`, большие - в transient malloc path.
 `arena_allocator<T>` адаптирует arena к стандартным containers.
 
@@ -599,8 +637,10 @@ Cross-thread release protocol:
 - каждый chunk удерживает lifetime reference; owner thread может завершиться,
   а pool уничтожается при освобождении последней ссылки после drain.
 
-Арена хранит последний локально освобождённый pooled chunk с одной ссылкой
-на владельца. Он не входит в занятые байты. Повторное использование требует
+Арена сохраняет по одному локально освобождённому pooled chunk каждого
+округлённого размера до 64 байт с заголовком и один общий для более крупных
+pooled chunks. Каждый удерживает ссылку на владельца и исключён из занятых
+байтов. Жёсткий лимит распространяется и на большие transient allocations. Повторное использование требует
 совпадения округлённого размера и обычной проверки лимита. При вытеснении
 или завершении потока арена возвращает блок в PMR и снимает ссылку.
 Поздний возврат из деструктора TLS через сохранённый указатель на арену
@@ -686,7 +726,7 @@ Source остаётся пустым и пригодным к повторном
 | `include/ace/core/arena.h` | Shared arena, `arena_allocator` и durable Nukes node arena. |
 | `include/ace/core/traits/future.h` | Future concepts и resume type traits. |
 | `include/ace/core/traits/promise.h` | Coroutine rules, promise traits и rule-provided control router. |
-| `include/ace/core/traits/routing.h` | Router interfaces и inline storage. |
+| `include/ace/core/traits/routing.h` | Router interfaces и владение объектом в арене. |
 | `include/ace/core/traits/service.h` | Background service CRTP. |
 | `include/ace/io.h` | Queries, entity/link ownership, buffer, guard и hanged I/O. |
 | `include/ace/net.h` | Socket state machine, transports и network queries. |
@@ -872,4 +912,4 @@ UBSan alignment не отключён; arena и протокол cross-thread re
 
 Pipe `compose` создаёт один eager coroutine frame; storage-параметры владеют movable rvalue-операндами и заимствуют lvalues/immovable temporaries. Все шесть overloads сохраняют прежние return types и forwarding callable. Coroutine function pointer выполняет flatten, generic callable сохраняет вложенный тип результата.
 
-`router_slot` и CQE scratch array больше не обнуляют неиспользуемое raw storage. Router pointer metadata инициализируется, объект создаётся placement constructor; I/O poll читает только возвращённый `io_uring_peek_batch_cqe` префикс. Размер и вместимость slot сохраняются. Дублированное поле `promise_type::_locals` оставлено из-за требования сохранения существующих интерфейсов.
+I/O poll читает только возвращённый `io_uring_peek_batch_cqe` префикс без обнуления остального scratch array. В promise осталась единственная база `promise_locals`. Дублирующее поле `promise_type::_locals` удалено. Расширения должны обращаться к унаследованным полям напрямую и пересобрать все единицы трансляции.

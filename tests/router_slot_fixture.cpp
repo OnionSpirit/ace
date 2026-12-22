@@ -1,5 +1,5 @@
 #include <stdexcept>
-#include <cstring>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -84,18 +84,21 @@ TEST_F(router_slot_fixture, router_slot_release) {
     EXPECT_EQ(0, test_router::alive_count);
 }
 
-// Verifies that reset clears the discriminant without destroying storage.
+// Reset transfers ownership without losing the arena allocation or destroying the router.
 TEST_F(router_slot_fixture, router_slot_reset) {
     test_router::reset_counter();
     slot_t slot;
     slot = test_router {};
     EXPECT_EQ(1, test_router::alive_count);
 
-    slot.reset();
+    auto detached = slot.reset();
     EXPECT_FALSE(slot);
     // reset is the ownership-transfer path, so destruction must not occur here.
     EXPECT_EQ(1, test_router::alive_count);
     slot.release();
+    EXPECT_TRUE(detached);
+    detached.release();
+    EXPECT_EQ(0, test_router::alive_count);
 }
 
 // Verifies that releasing an already empty slot is a safe no-op.
@@ -133,14 +136,16 @@ struct address_router : ace::core::traits::runner_router_handle<ace::omni_node> 
 };
 }
 
-// Relocation invokes the concrete constructor and survives the source storage lifetime.
-TEST_F(router_slot_fixture, relocation_survives_source) {
+// A pointer transfer keeps the same router alive after the source slot dies.
+TEST_F(router_slot_fixture, transfer_survives_source) {
     int alive = 0;
     slot_t destination;
     {
         slot_t source;
         source = address_router(alive);
+        auto* address = source.get();
         destination << source;
+        EXPECT_EQ(address, destination.get());
         EXPECT_FALSE(source);
         EXPECT_EQ(1, alive);
     }
@@ -167,7 +172,7 @@ TEST_F(router_slot_fixture, transfer_replaces_and_handles_self) {
     EXPECT_EQ(0, alive);
 }
 
-// Forwarding preserves object address until release, while relocation then owns new storage.
+// Both nested forwarding and operator<< preserve the original router address.
 TEST_F(router_slot_fixture, forwarding_chains_without_relocation) {
     int alive = 0;
     slot_t source;
@@ -183,23 +188,23 @@ TEST_F(router_slot_fixture, forwarding_chains_without_relocation) {
     EXPECT_TRUE(destination->redirect({}));
     slot_t relocated;
     relocated << destination;
-    EXPECT_NE(address, relocated.get());
+    EXPECT_EQ(address, relocated.get());
     EXPECT_TRUE(relocated->redirect({}));
     relocated.release();
     EXPECT_EQ(0, alive);
 }
 
-// Returning a forwarded router to its original storage transfers ownership only.
-TEST_F(router_slot_fixture, forwarding_can_return_to_original_storage) {
+// A forwarded router leaves the original slot free for an independent copy.
+TEST_F(router_slot_fixture, forwarding_allows_immediate_source_reuse) {
     int alive = 0;
     slot_t original;
     original = address_router(alive);
     auto* address = original.get();
     slot_t forwarded;
     forwarded.forward_from(original);
-    // Copy would construct a second live object over the existing forwarded one.
-    EXPECT_THROW(original = forwarded, std::logic_error);
-    EXPECT_EQ(1, alive);
+    original = forwarded;
+    EXPECT_NE(address, original.get());
+    EXPECT_EQ(2, alive);
     EXPECT_TRUE(forwarded->redirect({}));
 
     original << forwarded;
@@ -215,15 +220,78 @@ TEST_F(router_slot_fixture, forwarding_can_return_to_original_storage) {
     EXPECT_EQ(0, alive);
 }
 
-// Placement construction does not rely on the unused storage being zero-filled.
-TEST_F(router_slot_fixture, dirty_storage_supports_router_lifetime) {
-    int alive = 0;
-    slot_t source;
+// Empty slots occupy a pointer and a transfer performs no arena operations.
+TEST_F(router_slot_fixture, arena_allocates_only_for_live_routers) {
+    auto& arena = ace::core::arena::get_instance();
+    const auto before = arena.stats();
+    slot_t source, middle, destination;
+    EXPECT_EQ(sizeof(void*), sizeof(slot_t));
+    EXPECT_EQ(before.op_counter, arena.stats().op_counter);
+    source = test_router{};
+    const auto installed = arena.stats();
+    EXPECT_GT(installed.in_use_bytes, before.in_use_bytes);
+    EXPECT_EQ(before.op_counter + 1, installed.op_counter);
+    middle.forward_from(source);
+    destination << middle;
+    // A replacement allocation at each level would defeat pointer forwarding.
+    EXPECT_EQ(installed.op_counter, arena.stats().op_counter);
+    destination.release();
+    EXPECT_EQ(before.in_use_bytes, arena.stats().in_use_bytes);
+}
+
+// A failed allocation must leave the existing owner and its router intact.
+TEST_F(router_slot_fixture, allocation_failure_preserves_destination) {
+    slot_t source, destination;
+    source = test_router{};
+    destination = test_router{};
+    auto* address = destination.get();
+    auto& config = ace::cfg::g_config;
+    const auto saved = config;
+    config._max_allocation_size = 1;
+    config._breach_memory_limit = false;
+    EXPECT_THROW(destination = source, std::bad_alloc);
+    EXPECT_THROW(destination = test_router{}, std::bad_alloc);
+    // Transfer must succeed even with no room to allocate another router.
+    EXPECT_EQ(address, destination.get());
+    auto* transferred = source.get();
+    destination = std::move(source);
+    config = saved;
+    EXPECT_EQ(transferred, destination.get());
+    EXPECT_FALSE(source);
+    EXPECT_EQ(1, test_router::alive_count);
+}
+
+// A throwing copy constructor must return the new chunk and preserve both owners.
+TEST_F(router_slot_fixture, throwing_clone_rolls_back) {
+    struct throwing_router final : test_router {
+        throwing_router() = default;
+        throwing_router(throwing_router&&) noexcept = default;
+        throwing_router(const throwing_router&) { throw std::runtime_error("copy"); }
+    };
+    slot_t source, destination;
+    source = throwing_router{};
+    destination = test_router{};
+    auto* address = destination.get();
+    auto& arena = ace::core::arena::get_instance();
+    const auto before = arena.stats().in_use_bytes;
+    EXPECT_THROW(destination = source, std::runtime_error);
+    EXPECT_EQ(before, arena.stats().in_use_bytes);
+    EXPECT_EQ(address, destination.get());
+    EXPECT_EQ(2, test_router::alive_count);
+}
+
+// A router can outlive the thread whose arena supplied its storage.
+TEST_F(router_slot_fixture, owner_thread_can_exit_before_release) {
     slot_t destination;
-    std::memset(source._area, 0xA5, sizeof(source._area));
-    std::memset(destination._area, 0x5A, sizeof(destination._area));
-    source = address_router(alive);
-    destination << source;
+    int alive = 0;
+    std::thread([&] {
+        slot_t source;
+        source = address_router(alive);
+        auto* address = source.get();
+        destination.forward_from(source);
+        EXPECT_EQ(address, destination.get());
+    }).join();
+    ASSERT_EQ(1, alive);
     EXPECT_TRUE(destination->redirect({}));
     destination.release();
     EXPECT_EQ(0, alive);
@@ -241,7 +309,9 @@ TEST_F(router_slot_fixture, copy_replacement_and_slot_copy) {
     EXPECT_EQ(3, alive);
     EXPECT_NE(slot.get(), copy.get());
     EXPECT_TRUE(copy->redirect({}));
+    auto* address = copy.get();
     slot_t moved(std::move(copy));
+    EXPECT_EQ(address, moved.get());
     EXPECT_FALSE(copy);
     EXPECT_TRUE(moved->redirect({}));
 }
@@ -252,10 +322,48 @@ TEST_F(router_slot_fixture, transfer_across_slot_capacities) {
     ace::core::traits::router_slot<
         ace::core::traits::runner_router_handle<ace::omni_node>, 128> source;
     source = address_router(alive);
+    auto* address = source.get();
     slot_t destination;
     destination << source;
+    EXPECT_EQ(address, destination.get());
     EXPECT_TRUE(destination->redirect({}));
     EXPECT_FALSE(source);
     destination.release();
     EXPECT_EQ(0, alive);
+}
+
+// A move-only final router with an adjusted interface address transfers without cloning.
+TEST_F(router_slot_fixture, move_only_multiple_inheritance) {
+    struct prefix { virtual ~prefix() = default; };
+    struct router final : prefix, test_router {
+        router() = default;
+        router(router&&) noexcept = default;
+        router(const router&) = delete;
+    };
+    slot_t source, destination;
+    source = router{};
+    auto* address = source.get();
+    EXPECT_THROW(destination = source, std::logic_error);
+    EXPECT_FALSE(destination);
+    destination << source;
+    EXPECT_EQ(address, destination.get());
+    EXPECT_TRUE(destination->redirect({}));
+    EXPECT_EQ(1, test_router::alive_count);
+    destination.release();
+    EXPECT_EQ(0, test_router::alive_count);
+}
+
+// Narrowing transfer rejects an oversized router without mutating either owner.
+TEST_F(router_slot_fixture, rejected_narrowing_preserves_both_owners) {
+    struct large_router final : test_router { std::byte padding[80] {}; };
+    ace::core::traits::router_slot<ace::runner_router, 128> source;
+    slot_t destination;
+    source = large_router{};
+    destination = test_router{};
+    auto* first = source.get();
+    auto* second = destination.get();
+    EXPECT_THROW(destination << source, std::logic_error);
+    EXPECT_EQ(first, source.get());
+    EXPECT_EQ(second, destination.get());
+    EXPECT_EQ(2, test_router::alive_count);
 }

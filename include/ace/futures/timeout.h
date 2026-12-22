@@ -112,6 +112,7 @@ public:
     /**
      * @brief Completes the wait or rethrows a clock registration failure.
      * @throws std::bad_alloc if service startup or timer insertion ran out of memory.
+     * @throws std::overflow_error if the relative deadline cannot be represented.
      * The exception is delivered inside the awaiting coroutine and can be caught there.
      */
     void await_resume() {
@@ -214,7 +215,7 @@ struct ACE_FUTURE_TIMEOUT_SPACE timeout_router : runner_router {
      */
     void cancel() override {
         if (auto* injected = std::exchange(_injected_node, nullptr)) {
-            // detach() reattaches the task and destroys this in-place router.
+            // detach() reattaches the task and destroys this router.
             services::clock::detach(injected);
         }
     }

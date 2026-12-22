@@ -420,7 +420,7 @@ public:                                                                         
         omni_node _waiter;               ///< Awaited task storage
         int       _res       = INT_MIN;  ///< IO_URING operation result
         const int _fd;                   ///< FD to interact with
-        bool      _is_silent = false;    ///< Mark to detach and not suspend
+        bool      _is_silent = false;    ///< Detached submission mode, configured before awaiting.
 
         /**
          * @brief Queries defer completion to @c await_suspend().
@@ -436,7 +436,11 @@ public:                                                                         
          * @return @c true when the operation was submitted and the caller must suspend,
          *         @c false when the query is silent (@c _is_silent) or submission failed.
          * @details Allocation failure completes with @c -ENOMEM without suspending.
-         * A submitted await retains its coroutine frame until the operation and
+         * The router is allocated before publishing a non-silent request, so
+         * failure leaves the kernel without a borrowed query or buffer.
+         * Silent mode is sampled before @c setup_query(); a silent request
+         * allocates no router and does not retain the awaiting coroutine frame.
+         * A submitted non-silent await retains its coroutine frame until the operation and
          * any submitted cancellation have completed.
          * @warning Externally stored query objects and borrowed buffers must
          * remain stable until operation completion. A silent query is borrowed
@@ -460,15 +464,25 @@ public:                                                                         
                 _res = initialization_error;
                 return false;
             }
+            const bool silent = _is_silent;
+            core::traits::router_slot<runner_router> pending_router;
+            if (not silent) {
+                try {
+                    pending_router = query_router{this};
+                } catch (const std::bad_alloc&) {
+                    _res = -ENOMEM;
+                    return false;
+                }
+            }
             const bool submitted = static_cast<query_core_t*>(this)->setup_query(this);
             if (_submission_error not_eq 0) {
                 _res = _submission_error;
                 return false;
             }
-            if (submitted and not _is_silent) {
+            if (submitted and not silent) {
                 _submission_thread = &_ring_thread;
                 _submission_owner = core::control_block_handle{coroutine};
-                coroutine.promise()._runner_router = query_router{this};
+                coroutine.promise()._runner_router << pending_router;
                 return true;
             }
             return false;
@@ -768,7 +782,8 @@ namespace ace::io::detail {
             : io_query_t(query._fd)
             , _owns_fd(std::exchange(query._owns_fd, false))
             , _is_submitted(std::exchange(query._is_submitted, false))
-            , _is_noop(std::exchange(query._is_noop, false)) {
+            , _is_noop(std::exchange(query._is_noop, false))
+            , _direct_cleanup(std::exchange(query._direct_cleanup, false)) {
             _res = query._res;
         }
 
@@ -809,17 +824,19 @@ namespace ace::io::detail {
         /**
          * @brief Dispatches an owned close that was discarded before submission.
          * @details A submitted query never retries from its destructor, including
-         * when the kernel reports a close error.
+         * when the kernel reports a close error. Guard fallback queries close
+         * an unsubmitted descriptor directly, without allocating another task.
          */
         ~close_query() override;
 
     private:
 
-        /** @brief Constructs the owning form used exclusively by @c entity::close(). */
-        close_query(const int fd, const bool owns_fd) noexcept
+        /** @brief Constructs an entity-owned or guard-owned close query. */
+        close_query(const int fd, const bool owns_fd, const bool direct_cleanup = false) noexcept
             : io_query_t(fd)
             , _owns_fd(owns_fd and fd >= 0)
-            , _is_noop(fd < 0) {
+            , _is_noop(fd < 0)
+            , _direct_cleanup(direct_cleanup) {
             if (fd < 0)
                 _res = 0;
         }
@@ -827,9 +844,11 @@ namespace ace::io::detail {
         bool _owns_fd = false;      ///< This query has sole ownership of @c _fd.
         bool _is_submitted = false; ///< A close SQE or deferred kernel request owns the operation.
         bool _is_noop = false;      ///< Entity was already invalid; no kernel operation is needed.
+        bool _direct_cleanup = false; ///< Guard fallback closes locally if publication never succeeded.
 
         template <typename>
         friend struct entity;
+        friend struct guard;
     };
 
 
@@ -1698,13 +1717,35 @@ namespace ace::io::detail {
         const int& _fd;      ///< Referenced file descriptor
         const bool& _closed; ///< Referenced closed flag
 
+    private:
         /**
-         * @brief Busy-path close task: awaits @c close_query for @p fd.
+         * @brief Keeps close ownership in the coroutine frame before it starts.
+         * @param query Owning query that closes locally unless submission succeeds.
+         * @return Lazy cleanup task.
+         * @throws std::bad_alloc if the coroutine frame cannot be allocated.
+         */
+        static task pending_close_owned(close_query query) {
+            if (const int res = co_await query; res < 0)
+                std::cerr << strerror(-res) << std::endl;
+        }
+
+    public:
+        /**
+         * @brief Creates a fallback close task, retaining FD ownership before execution.
          * @param fd File descriptor to close.
+         * @return Lazy cleanup task, or an empty task if frame allocation failed
+         * and the descriptor was closed synchronously.
+         * @details An unsubmitted query closes locally when its task is discarded
+         * or router allocation fails. A submitted close is never retried, even
+         * after an error CQE, because Linux may already have reused the FD number.
          */
         static task pending_close(const int fd) noexcept {
-            if (const int res = co_await close_query{fd}; res < 0)
-                std::cerr << strerror(-res) << std::endl;
+            try {
+                return pending_close_owned(close_query{fd, true, true});
+            } catch (const std::bad_alloc&) {
+                // The owning argument closes the FD if frame creation fails.
+                return {};
+            }
         }
 
         /**
@@ -1712,24 +1753,37 @@ namespace ace::io::detail {
          * @param fd File descriptor whose ownership is being released.
          * @details Uses the @c io::outcast command pool when a runner identity is
          * available, otherwise falls back to scheduling @c pending_close().
+         * Allocation failures before publication close the descriptor locally.
          */
         static void dispatch_close(const int fd) noexcept {
             if (fd < 0) return;
             // NOTE: Trying to get current runner.
             // NOTE: Doing it manually for cases when classic 'runner::run()' is unused
-            auto* runner_identity = core::runner::get().as<runner_pool_t>();
-            // NOTE: Pushing data to slot, and setting identity for kernelic
-            if (outcast::command* cmd; runner_identity and outcast::_command_pool.capture(cmd)) [[likely]]
-            {
-                cmd->_runner_identity = runner_identity;
-                cmd->_description = "io::guard file descriptor lazy-close";
-                if (services::kernel_controller::close(cmd, fd))
-                    return;
-                // NOTE: Submission rejected; no completion will return the command to the pool.
-                outcast::_command_pool.raw_release(cmd);
+            try {
+                auto* runner_identity = core::runner::get().as<runner_pool_t>();
+                // NOTE: Pushing data to slot, and setting identity for kernelic
+                if (outcast::command* cmd; runner_identity and outcast::_command_pool.capture(cmd)) [[likely]]
+                {
+                    cmd->_runner_identity = runner_identity;
+                    cmd->_description = "io::guard file descriptor lazy-close";
+                    if (services::kernel_controller::close(cmd, fd))
+                        return;
+                    // Submission rejected; no completion will return this command.
+                    outcast::_command_pool.raw_release(cmd);
+                }
+            } catch (const std::bad_alloc&) {
+                (void)::close(fd);
+                return;
             }
             // NOTE: If can not get slot or identity not found -> using busy behavior
-            schedule(pending_close(fd));
+            auto pending = pending_close(fd);
+            if (not pending) return;
+            try {
+                schedule(std::move(pending));
+            } catch (const std::bad_alloc&) {
+                // The unpublished task still owns its query; destruction closes
+                // the FD without allocating or rescheduling another cleanup.
+            }
         }
 
         /** @brief Releases the referenced FD if it is still valid and open. */
@@ -1743,7 +1797,10 @@ namespace ace::io::detail {
     inline ace::io::close_query::~close_query() {
         if (_owns_fd and not _is_submitted) {
             _owns_fd = false;
-            guard::dispatch_close(_fd);
+            if (_direct_cleanup)
+                (void)::close(_fd);
+            else
+                guard::dispatch_close(_fd);
         }
     }
 

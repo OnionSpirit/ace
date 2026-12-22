@@ -38,6 +38,8 @@
 #include "ace/core/async.h"
 
 
+namespace ace::futures { class reattach; }
+
 namespace ace::core {
 
     /**
@@ -287,6 +289,20 @@ namespace ace::core {
 
     private:
 
+        friend class ace::futures::reattach;
+
+        /**
+         * @brief Send a bare reattach observer through this runner's queue.
+         * @param node Observer owned by the originating runner.
+         * @details The destination acknowledges the visit without executing the
+         * observer. Its control block can still be cancelled on the origin.
+         */
+        void visit(omni_node node) noexcept {
+            acquire_runnable();
+            node->_data.release_router();
+            if (not push_insert_node(node)) std::terminate();
+        }
+
         /// @brief Retire every runnable node through its insertion-node pool.
         void discard_queued_tasks() noexcept;
 
@@ -447,7 +463,7 @@ namespace ace::core {
          * @brief Returns task node into source @c runner
          * @param node Task node to be reattached into @c runner
          * @param local_runner_ptr Runner that requests reattach operation
-         * @param keep_router If true, defer channel router retirement until dequeue.
+         * @param keep_router Preserve a new task’s router or defer channel retirement until dequeue.
          */
         static void reattach_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router = false);
 
@@ -455,8 +471,9 @@ namespace ace::core {
          * @brief Returns task node into source @c runner
          * @param node Task node to be reattached into a front of the @c runner pool
          * @param local_runner_ptr Runner that requests reattach operation
+         * @param keep_router Preserve a new task’s preinstalled router for first dispatch.
          */
-        static void reattach_front_impl(omni_node& node, const omni_runner local_runner_ptr);
+        static void reattach_front_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router = false);
 
     };
 
@@ -589,7 +606,7 @@ namespace ace::core {
     }
 
 
-    inline void runner::reattach_front_impl(omni_node& node, const omni_runner local_runner_ptr) {
+    inline void runner::reattach_front_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router) {
         using namespace nukes::detail::nodes;
         if (not node or not node->_data.is_exist()) [[unlikely]]
             throw std::runtime_error { "trying to 'reattach_front' idle context" };
@@ -600,7 +617,7 @@ namespace ace::core {
                 "which are not running at the 'ace::core::runner'"
             };
         target_runner_ptr.as<runner>()->acquire_runnable();
-        node->_data.release_router();
+        if (not keep_router) node->_data.release_router();
         if (local_runner_ptr == target_runner_ptr) {
             node->_data.prefetch();
             local_runner_ptr->_pool.push_node_front(node);
@@ -674,7 +691,9 @@ namespace ace::core {
                 else
                     new_node->_data = carrier(std::move(new_task));
                 new_node->_data._coroutine.promise()._runner = this;
-                reattach(new_node, current_runner_ptr);
+                // Initial publication is not a wakeup. A manually started task may already be waiting.
+                omni_node node(new_node);
+                reattach_impl(node, current_runner_ptr, true);
             } catch (...) {
                 release_insert_node(new_node);
                 throw;
@@ -697,7 +716,9 @@ namespace ace::core {
                 else
                     new_node->_data = carrier(std::move(new_task));
                 new_node->_data._coroutine.promise()._runner = this;
-                reattach_front(new_node, current_runner_ptr);
+                // Initial publication is not a wakeup. A manually started task may already be waiting.
+                omni_node node(new_node);
+                reattach_front_impl(node, current_runner_ptr, true);
             } catch (...) {
                 release_insert_node(new_node);
                 throw;
@@ -723,6 +744,13 @@ namespace ace::core {
             head->_data.prefetch();
 
         auto& promise = task_unit->_data._coroutine.promise();
+        if (promise._observer_visit and promise._runner.as<runner>() != this) [[unlikely]] {
+            // Cancellation may be running on the origin. Do not inspect status
+            // or release its router here. Only the queue node changes hands.
+            reattach_impl(task_unit, current_runner_ptr, true);
+            release_runnable();
+            return true;
+        }
         if (promise._channel_parked) {
             promise._channel_parked = false;
             --_parked_channels;
@@ -755,6 +783,14 @@ namespace ace::core {
                 reattach(task_unit, current_runner_ptr);
             }
             // Keep the source counted until the destination owns the task.
+            release_runnable();
+            return true;
+        }
+
+        // A composed observer can yield directly back to its home runner,
+        // including when the arena cannot allocate a migration router.
+        if (task_unit->_data._coroutine.promise()._runner.as<runner>() != this) [[unlikely]] {
+            reattach(task_unit, current_runner_ptr);
             release_runnable();
             return true;
         }
@@ -806,6 +842,14 @@ namespace ace::core {
                 reattach(service_unit, current_runner_ptr);
             }
             // Polling tasks follow the same publication protocol as regular tasks.
+            release_runnable();
+            return true;
+        }
+
+        // A composed observer can yield directly back to its home runner,
+        // including when the arena cannot allocate a migration router.
+        if (service_unit->_data._coroutine.promise()._runner.as<runner>() != this) [[unlikely]] {
+            reattach(service_unit, current_runner_ptr);
             release_runnable();
             return true;
         }

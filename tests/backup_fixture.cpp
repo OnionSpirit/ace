@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -248,6 +249,145 @@ ace::task cancel_spawned_backup(std::vector<int>& order, ace::bus<int>& result) 
     co_await ace::timeout(std::chrono::milliseconds(10));
     handle.cancel();
     result << ((co_await handle.join()) ? 0 : 1);
+}
+
+ace::task budget_backup_payload(std::vector<int>& order) {
+    base_fixture::once_suspend blocker;
+    co_await blocker;
+    order.push_back(2);
+}
+
+ace::promise<void> budget_backup_guard(std::vector<int>& order) {
+    co_await ace::backup([&order] { order.push_back(1); });
+    co_await ace::backup(budget_backup_payload(order));
+    co_await ace::backup([&order] { order.push_back(3); });
+    co_await ace::insure([&order] { order.push_back(4); });
+    base_fixture::once_suspend blocker;
+    co_await blocker;
+}
+
+ace::promise<void> plain_eager_suspend() {
+    base_fixture::once_suspend blocker;
+    co_await blocker;
+}
+
+ace::promise<void> failing_router_backup(std::vector<int>& order, ace::bus<int>& bus) {
+    co_await ace::backup([&order] { order.push_back(1); });
+    ace::cfg::g_config._max_allocation_size = 1;
+    co_await bus.pull();
+    order.push_back(99);
+}
+
+ace::promise<void> passed_insure_guard(std::vector<int>& order) {
+    base_fixture::once_suspend before;
+    co_await before;
+    co_await ace::insure([&order] { order.push_back(1); });
+    co_await ace::roaming(false);
+    base_fixture::once_suspend after;
+    co_await after;
+}
+
+// Exhausting the arena during destruction must still schedule every backup in LIFO order.
+TEST_F(backup_fixture, exhausted_arena_destruction_preserves_mixed_backups) {
+    // Isolate termination so this regression reports a failed assertion on the
+    // old implementation instead of aborting the whole test executable.
+    ASSERT_EXIT({
+        auto& config = ace::cfg::g_config;
+        config._max_allocation_size = 0;
+        config._breach_memory_limit = false;
+        std::vector<int> order;
+        {
+            auto guarded = budget_backup_guard(order);
+            config._max_allocation_size = 1;
+        }
+        if (not order.empty()) std::_Exit(1);
+        config._max_allocation_size = 0;
+        ace::run();
+        const auto expected = std::vector<int>({4, 3, 2, 1});
+        std::_Exit(order == expected ? 0 : 2);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+// Explicit cancellation transfers the already reserved fire task when the arena is exhausted.
+TEST_F(backup_fixture, exhausted_arena_cancel_preserves_mixed_backups) {
+    ASSERT_EXIT({
+        auto& config = ace::cfg::g_config;
+        config._max_allocation_size = 0;
+        config._breach_memory_limit = false;
+        std::vector<int> order;
+        {
+            auto guarded = budget_backup_guard(order);
+            auto observer = guarded.observe();
+            config._max_allocation_size = 1;
+            observer.cancel();
+        }
+        // Backups remain scheduled rather than executing on the cancel stack.
+        if (not order.empty()) std::_Exit(1);
+        config._max_allocation_size = 0;
+        ace::run();
+        const auto expected = std::vector<int>({4, 3, 2, 1});
+        std::_Exit(order == expected ? 0 : 2);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+// A router allocation exception can unwind a coroutine without losing its earlier backup.
+TEST_F(backup_fixture, router_allocation_failure_fires_registered_backup) {
+    ASSERT_EXIT({
+        auto& config = ace::cfg::g_config;
+        config._max_allocation_size = 0;
+        config._breach_memory_limit = false;
+        std::vector<int> order;
+        ace::bus<int> bus;
+        {
+            auto guarded = failing_router_backup(order, bus);
+        }
+        config._max_allocation_size = 0;
+        ace::run();
+        // Marker 99 would mean the failed router operation resumed normally.
+        std::_Exit(order == std::vector<int>({1}) ? 0 : 1);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+// The standalone fire helper keeps accepting the original public stack alias.
+TEST_F(backup_fixture, standalone_fire_helper_preserves_stack_api) {
+    std::vector<int> order;
+    ace::core::backup_stack records;
+    records.push({std::function<void()>([&order] { order.push_back(1); })});
+    records.push({budget_backup_payload(order)});
+    records.push({std::function<void()>([&order] { order.push_back(3); })});
+    ace::schedule(ace::futures::fire_backups_task(std::move(records)));
+    EXPECT_TRUE(order.empty());
+    ace::run();
+    // The helper must await the asynchronous payload before the older callback.
+    EXPECT_EQ((std::vector<int>{3, 2, 1}), order);
+}
+
+// A coroutine that registers no backup allocates only its own frame.
+TEST_F(backup_fixture, no_backup_has_no_extra_arena_allocation) {
+    auto& arena = ace::core::arena::get_instance();
+    const auto before = arena.stats();
+    {
+        auto guarded = plain_eager_suspend();
+        EXPECT_EQ(before.op_counter + 1, arena.stats().op_counter);
+    }
+    EXPECT_EQ(before.in_use_bytes, arena.stats().in_use_bytes);
+}
+
+// Passing the last insure releases both its record and its reserved execution frame.
+TEST_F(backup_fixture, passed_insure_releases_all_reserved_storage) {
+    auto& arena = ace::core::arena::get_instance();
+    const auto before = arena.stats().in_use_bytes;
+    std::vector<int> order;
+    {
+        auto guarded = passed_insure_guard(order);
+        const auto suspended = arena.stats().in_use_bytes;
+        guarded.awake();
+        // The parent frame stays alive on both sides; no backup storage should
+        // remain once the synchronous protected operation has been passed.
+        EXPECT_EQ(suspended, arena.stats().in_use_bytes);
+    }
+    EXPECT_EQ(before, arena.stats().in_use_bytes);
+    EXPECT_TRUE(order.empty());
 }
 
 // Verifies that cancel fires three backup callbacks in LIFO order.

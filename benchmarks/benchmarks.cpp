@@ -82,12 +82,9 @@ ace::task channel_producer(int count, ace::bus<int>& ch) {
     co_return;
 }
 
-ace::task channel_consumer(int count, ace::bus<int>& ch) {
-    int sum = 0;
+ace::task channel_consumer(int count, ace::bus<int>& ch, std::int64_t& sum) {
     for (int i = 0; i < count; ++i)
         sum += co_await ch.pull();
-    if (sum != count * (count - 1) / 2)
-        std::cerr << "[bench] channel sum mismatch\n";
     co_return;
 }
 
@@ -489,12 +486,14 @@ static void bm_channel_push_pull(benchmark::State& state) {
         ace::bus<int> ch;
 
         // Register the consumer first so pull suspends before values are pushed.
-        ace::schedule(channel_consumer(messages, ch));
+        std::int64_t sum = 0;
+        ace::schedule(channel_consumer(messages, ch, sum));
         ace::schedule(channel_producer(messages, ch));
         ace::run();
 
-        if (not ace::empty()) {
-            state.SkipWithError("Dispatcher not empty after channel test");
+        if (not ace::empty() or sum != 1LL * messages * (messages - 1) / 2) {
+            state.SkipWithError("Incomplete channel delivery");
+            break;
         }
     }
 
@@ -525,6 +524,46 @@ static void bm_spawn_join(benchmark::State& state) {
     state.SetItemsProcessed(state.iterations() * tasks);
 }
 BENCHMARK(bm_spawn_join)->Unit(benchmark::kMillisecond);
+
+// BM8 companion: one suspension through a chain of lazy coroutine frames.
+// Drive the outer task directly to isolate forwarding from dispatcher queues.
+namespace {
+struct routing_wait : ace::core::traits::future_traits<routing_wait> {
+    IMPORT_FUTURE_ENV(routing_wait)
+    void await_suspend(auto caller) { caller.promise()._runner_router = ace::runner_router{}; }
+    void await_resume() const noexcept {}
+};
+
+ace::task nested_wait(int depth, bool& resumed) {
+    if (depth == 0) {
+        co_await routing_wait{};
+        resumed = true;
+    } else {
+        co_await nested_wait(depth - 1, resumed);
+    }
+}
+}
+
+static void bm_nested_router(benchmark::State& state) {
+    const auto depth = static_cast<int>(state.range(0));
+    for (auto _ : state) {
+        bool resumed = false;
+        auto task = nested_wait(depth, resumed);
+        task.awake();
+        if (resumed or task.is_resumable()) {
+            state.SkipWithError("Nested wait did not suspend");
+            break;
+        }
+        task.release_router();
+        task.awake();
+        if (not resumed) {
+            state.SkipWithError("Nested wait did not resume");
+            break;
+        }
+    }
+    state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(bm_nested_router)->Arg(0)->Arg(3)->Arg(16)->Unit(benchmark::kNanosecond);
 
 // ==========================================================================
 // BM9 - timeout_short: clock throughput for short timers

@@ -31,13 +31,17 @@
  *  - <b>OR</b>: the winner cancels all other observers, stores the result, and
  *    re-attaches the waiting caller.
  *  - <b>AND</b>: the last finishing observer re-attaches the waiting caller,
- *    after all others have completed.
+ *    after all others have completed. The runner-local completion counter
+ *    avoids allocating a join router or waiter queue.
+ *  - An operand exception cancels the other observers and is rethrown at
+ *    the caller's @c await_resume().
  *
  * @see ace::core::or_await, ace::core::and_await, ace::core::compose
  */
 #ifndef ACE_CORE_COMPOSE_H
 #define ACE_CORE_COMPOSE_H
 
+#include <exception>
 #include <optional>
 #include <variant>
 
@@ -47,6 +51,26 @@
 #include "ace/core/traits/future.h"
 
 namespace ace::core {
+
+    namespace detail {
+        /**
+         * @brief Restore observer affinity before touching shared composition state.
+         * @details An operand can explicitly migrate even when balancing is off.
+         * On a different runner, yield the existing node to its home queue without
+         * allocating another router. This also works after arena exhaustion.
+         */
+        struct observer_return final : traits::future_traits<observer_return> {
+            IMPORT_FUTURE_ENV(observer_return)
+            omni_runner home; ///< Runner on which the observer started.
+            explicit observer_return(omni_runner origin) : home(origin) {}
+            bool await_ready() override { return not home or home == runner::get(); }
+            void await_suspend(auto caller) const noexcept {
+                caller.promise()._runner = home;
+                caller.promise()._roaming = false;
+            }
+            void await_resume() const noexcept {}
+        };
+    }
 
     /**
      * @brief Awaitable that races two futures — the first to finish wins.
@@ -109,6 +133,7 @@ namespace ace::core {
         r_future_t& _r_future;                                        ///< Right operand future.
         std::optional<async_handle<>> _l_future_observer;             ///< Handle of the left observer task.
         std::optional<async_handle<>> _r_future_observer;             ///< Handle of the right observer task.
+        std::exception_ptr _failure; ///< Operand exception delivered to the suspended caller.
         return_t _result;                                             ///< Stored result of the winning future.
 
         /**
@@ -125,22 +150,31 @@ namespace ace::core {
 
             typedef decltype(std::declval<future_t>().await_resume()) future_ret_t;
 
-            if constexpr (std::same_as<return_t, std::variant<l_future_ret_t, r_future_ret_t>>)
-                _result.template emplace<observer_idx>(co_await future);
-            else if constexpr (std::same_as<return_t, std::optional<future_ret_t>>)
-                _result = co_await future;
-            else
-                co_await future;
+            const auto home = runner::get();
+            std::exception_ptr failure;
+            try {
+                if constexpr (std::same_as<void, future_ret_t>) {
+                    co_await future;
+                    co_await detail::observer_return{home};
+                    if constexpr (std::same_as<int, return_t>) _result = observer_idx;
+                } else {
+                    decltype(auto) value = co_await future;
+                    co_await detail::observer_return{home};
+                    if constexpr (std::same_as<return_t, std::variant<l_future_ret_t, r_future_ret_t>>)
+                        _result.template emplace<observer_idx>(std::forward<decltype(value)>(value));
+                    else
+                        _result = std::forward<decltype(value)>(value);
+                }
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (failure) {
+                co_await detail::observer_return{home};
+                _failure = std::move(failure);
+            }
 
-            if (opposite_observer)
-                opposite_observer->cancel();
-
-            if (_waiter)
-                runner::reattach(_waiter);
-
-            // NOTE: Setting finished operand ID if both operands are void awaitable
-            if constexpr (std::same_as<int, return_t>)
-                _result = observer_idx;
+            if (opposite_observer) opposite_observer->cancel();
+            if (_waiter) runner::reattach(_waiter);
         };
 
         /**
@@ -151,10 +185,13 @@ namespace ace::core {
         bool await_suspend(auto);
 
         /**
-         * @brief Returns the race result.
+         * @brief Return the race result or rethrow an operand exception.
          * @return @c int, @c std::optional<T> or @c std::variant — see class docs.
          */
-        return_t await_resume() { return std::move(_result); };
+        return_t await_resume() {
+            if (_failure) std::rethrow_exception(_failure);
+            return std::move(_result);
+        }
     };
 
     /**
@@ -217,36 +254,50 @@ namespace ace::core {
         r_future_t& _r_future;                                        ///< Right operand future.
         std::optional<async_handle<>> _l_future_observer;             ///< Handle of the left observer task.
         std::optional<async_handle<>> _r_future_observer;             ///< Handle of the right observer task.
+        std::exception_ptr _failure; ///< Operand exception delivered to the suspended caller.
+        int _remaining {}; ///< Unfinished observers on the caller's runner.
         return_t _result;                                             ///< Stored combined result.
 
         /**
          * @brief Observer task that awaits one operand.
-         * @details On completion stores its part of the result.  The second
-         * observer joins the first and re-attaches the waiting caller.
+         * @details On completion stores its part of the result.  The last
+         * completion re-attaches the waiting caller.
          * @tparam observer_idx      Index of this observer (0 = left, 1 = right).
          * @tparam future_t          Operand future type.
          * @param future             Operand future to await.
-         * @param opposite_observer  Handle of the other observer to join.
+         * @param opposite_observer  Handle of the sibling to cancel on failure.
          */
         template <size_t observer_idx, typename future_t>
         task observer(future_t& future, std::optional<async_handle<>>& opposite_observer) {
 
             typedef meta::resume_type<future_t> future_ret_t;
 
-            if constexpr (std::same_as<return_t, std::tuple<l_future_ret_t, r_future_ret_t>>)
-                std::get<observer_idx>(_result) = co_await future;
-            else if constexpr (std::same_as<return_t, future_ret_t>)
-                _result = co_await future;
-            else
-                co_await future;
+            const auto home = runner::get();
+            std::exception_ptr failure;
+            try {
+                if constexpr (std::same_as<void, future_ret_t>) {
+                    co_await future;
+                    co_await detail::observer_return{home};
+                } else {
+                    decltype(auto) value = co_await future;
+                    co_await detail::observer_return{home};
+                    if constexpr (std::same_as<return_t, std::tuple<l_future_ret_t, r_future_ret_t>>)
+                        std::get<observer_idx>(_result) = std::forward<decltype(value)>(value);
+                    else
+                        _result = std::forward<decltype(value)>(value);
+                }
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (failure) {
+                co_await detail::observer_return{home};
+                _failure = std::move(failure);
+            } else if (--_remaining != 0) co_return;
 
-            // NOTE: Only second observer joins and reattaches
-            if constexpr (observer_idx == 1)
-                if (not opposite_observer.value().done())
-                    co_await opposite_observer->join();
-
-            if constexpr (observer_idx == 1)
-                runner::reattach(_waiter);
+            if (_failure) {
+                if (opposite_observer) opposite_observer->cancel();
+            }
+            if (_waiter) runner::reattach(_waiter);
         };
 
         /**
@@ -256,14 +307,17 @@ namespace ace::core {
          */
         bool await_suspend(auto);
 
-        /// @brief No-result completion for void operands.
-        void await_resume() requires std::same_as<std::monostate, return_t> { }
+        /// @brief Complete void operands or rethrow an operand exception.
+        void await_resume() requires std::same_as<std::monostate, return_t> {
+            if (_failure) std::rethrow_exception(_failure);
+        }
 
         /**
-         * @brief Returns the combined result.
+         * @brief Return the combined result or rethrow an operand exception.
          * @return The non-void operand type or @c std::tuple — see class docs.
          */
         return_t await_resume() requires (not std::same_as<std::monostate, return_t>) {
+            if (_failure) std::rethrow_exception(_failure);
             return std::move(_result);
         };
     };
@@ -317,6 +371,7 @@ namespace ace::core {
         omni_node _waiter;                                                          ///< Suspended caller awaiting the race result.
         std::tuple<future_ts&...> _futures;                                         ///< Tuple of operand futures.
         std::array<std::optional<async_handle<>>, sizeof...(future_ts)> _observers; ///< Handles of the observer tasks.
+        std::exception_ptr _failure; ///< Operand exception delivered to the suspended caller.
         return_t _result;                                                           ///< Stored result of the winning future.
 
         /**
@@ -332,26 +387,32 @@ namespace ace::core {
 
             typedef meta::resume_type<future_t> future_ret_t;
 
-            if constexpr (not std::same_as<void, future_ret_t>)
-                _result = co_await future;
-            else {
-                co_await future;
-                if constexpr (not std::same_as<int, return_t>)
-                    _result = std::monostate{};
+            const auto home = runner::get();
+            std::exception_ptr failure;
+            try {
+                if constexpr (std::same_as<void, future_ret_t>) {
+                    co_await future;
+                    co_await detail::observer_return{home};
+                    if constexpr (std::same_as<int, return_t>) _result = observer_idx;
+                    else _result = std::monostate{};
+                } else {
+                    decltype(auto) value = co_await future;
+                    co_await detail::observer_return{home};
+                    _result = std::forward<decltype(value)>(value);
+                }
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (failure) {
+                co_await detail::observer_return{home};
+                _failure = std::move(failure);
             }
 
-            // NOTE: Only last observer joins and reattaches
             for (int i = 0; i < futures_amount; ++i) {
                 if (i not_eq observer_idx and _observers[i])
                     _observers[i]->cancel();
             }
-
-            if (_waiter.operator bool() and _waiter->_data.is_exist())
-                runner::reattach(_waiter);
-
-            // NOTE: Setting finished operand ID if both operands are void awaitable
-            if constexpr (std::same_as<int, return_t>)
-                _result = observer_idx;
+            if (_waiter) runner::reattach(_waiter);
         };
 
         /**
@@ -362,10 +423,13 @@ namespace ace::core {
         bool await_suspend(auto);
 
         /**
-         * @brief Returns the race result.
+         * @brief Return the race result or rethrow an operand exception.
          * @return @c int or @c std::variant — see class docs.
          */
-        return_t await_resume() { return std::move(_result); };
+        return_t await_resume() {
+            if (_failure) std::rethrow_exception(_failure);
+            return std::move(_result);
+        }
     };
 
     /**
@@ -416,12 +480,14 @@ namespace ace::core {
         omni_node _waiter;                                                          ///< Suspended caller awaiting all results.
         std::tuple<future_ts&...> _futures;                                         ///< Tuple of operand futures.
         std::array<std::optional<async_handle<>>, sizeof...(future_ts)> _observers; ///< Handles of the observer tasks.
+        std::exception_ptr _failure; ///< Operand exception delivered to the suspended caller.
+        int _remaining {}; ///< Unfinished observers on the caller's runner.
         return_t _result;                                                           ///< Stored combined result.
 
         /**
          * @brief Observer task that awaits one operand.
          * @details On completion stores its part of the result.  The last
-         * observer joins all others and re-attaches the waiting caller.
+         * completion re-attaches the waiting caller.
          * @tparam observer_idx  Index of this observer.
          * @tparam future_t      Operand future type.
          * @param future         Operand future to await.
@@ -431,21 +497,32 @@ namespace ace::core {
 
             typedef meta::resume_type<future_t> future_ret_t;
 
-            if constexpr (not std::same_as<void, future_ret_t>)
-                std::get<observer_idx>(_result) = co_await future;
-            else
-                co_await future;
+            const auto home = runner::get();
+            std::exception_ptr failure;
+            try {
+                if constexpr (std::same_as<void, future_ret_t>) {
+                    co_await future;
+                    co_await detail::observer_return{home};
+                } else {
+                    decltype(auto) value = co_await future;
+                    co_await detail::observer_return{home};
+                    std::get<observer_idx>(_result) = std::forward<decltype(value)>(value);
+                }
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (failure) {
+                co_await detail::observer_return{home};
+                _failure = std::move(failure);
+            } else if (--_remaining != 0) co_return;
 
-            // NOTE: Only last observer joins and reattaches
-            if constexpr (observer_idx == top_observer_idx) {
-                for (auto& opposite_observer : _observers | std::views::take(top_observer_idx) ) {
-                    if (not opposite_observer.value().done())
-                        co_await opposite_observer->join();
+            if (_failure) {
+                for (int i = 0; i < futures_amount; ++i) {
+                    if (i not_eq observer_idx and _observers[i])
+                        _observers[i]->cancel();
                 }
             }
-
-            if constexpr (observer_idx == top_observer_idx)
-                runner::reattach(_waiter);
+            if (_waiter) runner::reattach(_waiter);
         };
 
         /**
@@ -456,10 +533,11 @@ namespace ace::core {
         bool await_suspend(auto);
 
         /**
-         * @brief Returns the combined result.
+         * @brief Return the combined result or rethrow an operand exception.
          * @return @c void, a single type or @c std::tuple — see class docs.
          */
         auto await_resume() {
+            if (_failure) std::rethrow_exception(_failure);
             if constexpr (std::same_as<return_t, std::monostate>) return;
             else return std::move(_result);
         };
@@ -802,6 +880,7 @@ struct ACE_OR_AWAIT_FUTURE_SPACE or_await_router final : runner_router {
  */
 ACE_OR_AWAIT_FUTURE_MEMBER(bool)
 await_suspend(auto external_coro) {
+    _failure = nullptr;
     auto* runner_ptr = external_coro.promise()._runner.template as<runner>();
     try {
         // NOTE: Creating observers for each futures
@@ -812,8 +891,10 @@ await_suspend(auto external_coro) {
         _r_future_observer = async_handle {_r_observer.observe()};
         // NOTE: Posting observers
         _l_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+        _l_observer._coroutine.promise()._observer_visit = std::same_as<l_future_t, futures::reattach>;
         runner_ptr->attach_front(std::forward<task>(_l_observer));
         _r_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+        _r_observer._coroutine.promise()._observer_visit = std::same_as<r_future_t, futures::reattach>;
         runner_ptr->attach_front(std::forward<task>(_r_observer));
         // NOTE: Setting router for external waiter
         external_coro.promise()._runner_router = or_await_router {this};
@@ -878,6 +959,8 @@ struct ACE_AND_AWAIT_FUTURE_SPACE and_await_router final : runner_router {
  */
 ACE_AND_AWAIT_FUTURE_MEMBER(bool)
 await_suspend(auto external_coro) {
+    _failure = nullptr;
+    _remaining = 2;
     auto* runner_ptr = external_coro.promise()._runner.template as<runner>();
     try {
         // NOTE: Creating observers for each futures
@@ -888,8 +971,10 @@ await_suspend(auto external_coro) {
         _r_future_observer = async_handle {_r_observer.observe()};
         // NOTE: Posting observers
         _l_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+        _l_observer._coroutine.promise()._observer_visit = std::same_as<l_future_t, futures::reattach>;
         runner_ptr->attach_front(std::forward<task>(_l_observer));
         _r_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+        _r_observer._coroutine.promise()._observer_visit = std::same_as<r_future_t, futures::reattach>;
         runner_ptr->attach_front(std::forward<task>(_r_observer));
         // NOTE: Setting router for external waiter
         external_coro.promise()._runner_router = and_await_router {this};
@@ -952,6 +1037,8 @@ struct ACE_AND_AWAIT_COMPOSED_FUTURE_SPACE and_await_composed_router final : run
  */
 ACE_AND_AWAIT_COMPOSED_FUTURE_MEMBER(bool)
 await_suspend(auto external_coro) {
+    _failure = nullptr;
+    _remaining = futures_amount;
     auto* runner_ptr = external_coro.promise()._runner.template as<runner>();
     try {
         // NOTE: Creating observers for each futures
@@ -962,6 +1049,8 @@ await_suspend(auto external_coro) {
                 _observers[index] = async_handle {observer_inst.observe()};
                 // NOTE: Posting observer
                 observer_inst._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+                using operand = std::remove_cvref_t<decltype(std::get<index>(_futures))>;
+                observer_inst._coroutine.promise()._observer_visit = std::same_as<operand, futures::reattach>;
                 runner_ptr->attach_front(std::forward<task>(observer_inst));
             }());
         }(std::make_index_sequence<sizeof...(future_ts)>{});
@@ -1026,6 +1115,7 @@ struct ACE_OR_AWAIT_COMPOSED_FUTURE_SPACE or_await_composed_router final : runne
  */
 ACE_OR_AWAIT_COMPOSED_FUTURE_MEMBER(bool)
 await_suspend(auto external_coro) {
+    _failure = nullptr;
     auto* runner_ptr = external_coro.promise()._runner.template as<runner>();
     try {
         // NOTE: Creating observers for each futures
@@ -1036,6 +1126,8 @@ await_suspend(auto external_coro) {
                 _observers[index] = async_handle {observer_inst.observe()};
                 // NOTE: Posting observer
                 observer_inst._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+                using operand = std::remove_cvref_t<decltype(std::get<index>(_futures))>;
+                observer_inst._coroutine.promise()._observer_visit = std::same_as<operand, futures::reattach>;
                 runner_ptr->attach_front(std::forward<task>(observer_inst));
             }());
         }(std::make_index_sequence<sizeof...(future_ts)>{});

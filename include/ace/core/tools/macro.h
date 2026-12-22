@@ -21,8 +21,8 @@
 
 #ifndef ACE_ROUTER_MEM_SIZE
 /// @brief Maximum byte size for a concrete router stored in a @c router_slot.
-/// @details Derived so that a @c router_slot including its pointer fits within
-/// one cache line.
+/// @details Limits the concrete object only. Arena metadata is separate,
+/// and the slot itself holds one pointer regardless of capacity.
 #define ACE_ROUTER_MEM_SIZE std::hardware_constructive_interference_size - ACE_BUS_SIZE
 #endif
 

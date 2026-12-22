@@ -359,6 +359,26 @@ ace::task consume_numbers() {
 ACE futures install a router in the waiting coroutine. The runner forwards the
 coroutine node to that router instead of repeatedly polling the coroutine.
 
+An empty `router_slot` holds one pointer and allocates nothing. Installing a
+router allocates one chunk in the current thread's ACE arena and can throw
+`std::bad_alloc`. Nested coroutines pass ownership of that pointer up the
+await chain. The router stays at the same address, and the source slot becomes
+empty. A regular slot copy still clones a copyable router. The concrete size
+limit remains `ACE_ROUTER_MEM_SIZE`.
+
+For custom futures, `slot.release()` destroys the router immediately.
+`auto owner = slot.reset()` detaches it until the returned owner is destroyed.
+Discarding the return value releases the router at the end of the expression.
+Moving a router into a smaller slot with insufficient capacity throws
+`std::logic_error` and preserves both slots.
+
+Rebuild all translation units and the entry library together after this layout
+change. The redundant `promise_type::_locals` member was removed. Extensions
+that used `handle.promise()._locals._runner` should use
+`handle.promise()._runner` or access the inherited `promise_locals` base.
+The first `backup` or `insure` reserves a cleanup task so cancellation does
+not need to allocate its frame from an exhausted arena.
+
 ```mermaid
 sequenceDiagram
     participant C as Coroutine
@@ -382,6 +402,10 @@ queues. `ace::reattach()` can move a suspended coroutine to another runner.
 When multiple tasks await the same ordinary task through `join()`, completion
 wakes each registered waiter. Keep handle operations serialized on the owning
 runner. Sharing a move-only result still requires a single consumer.
+If allocating the first waiter queue fails, `join()` raises `std::bad_alloc`
+and can be retried. Awaited I/O reports a router allocation failure as
+`-ENOMEM` before submitting a request. A relative timer whose deadline
+exceeds the millisecond timeline raises `std::overflow_error`.
 
 Use one `ace::guard guard(mutex)` per coroutine. With `co_await guard.capture()`,
 the waiter stays on its runner and scope exit unlocks the mutex. A contended
@@ -413,6 +437,11 @@ ACE also overloads logical composition for futures:
 - `a or b` resumes when one operation wins.
 - `a and b` waits for both operations.
 - `sender >> responder` passes a result into another operation.
+
+If an operand throws while an AND or OR observer awaits it, ACE cancels its
+siblings and rethrows the exception at the caller's `co_await`. A bare
+`reattach(target)` operand visits the target queue and completes on the
+caller's runner. To move the calling coroutine, await `reattach` directly.
 
 Composition supports move-only results. A pipe owns movable temporary operands,
 so its returned operation can be stored and awaited later. Borrowed operands

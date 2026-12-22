@@ -32,6 +32,7 @@ namespace ace::core {
 
         /// @brief Handle to the spawned coroutine being awaited.
         control_block_handle _handle;
+        bool _registration_failed {}; ///< Deferred allocation error from runner dispatch.
         struct join_handler_router;
 
     public:
@@ -47,6 +48,7 @@ namespace ace::core {
 
         /// @brief @c true if the target is idle or already done — no suspension needed.
         bool await_ready() override {
+            _registration_failed = false;
             if (_handle.is_idle()) return true;
             return _handle.done();
         }
@@ -60,15 +62,25 @@ namespace ace::core {
         template<typename promise_u>
         bool await_suspend(std::coroutine_handle<promise_u> outer);
 
-        /// @brief Valued variant — extract the finished coroutine's result, if any.
+        /**
+         * @brief Extract the finished coroutine's result, if any.
+         * @throws std::bad_alloc if the waiter queue could not be created.
+         */
         [[nodiscard]] std::optional<resume_t> await_resume() const requires (not std::is_void_v<resume_t>) {
+            if (_registration_failed) throw std::bad_alloc{};
             if (resume_t res; _handle.return_value(&res))
                 return res;
             return std::nullopt;
         }
 
-        /// @brief @c void variant — @c true if the coroutine finished with @c e_finished.
-        bool await_resume() const { return _handle.finished(); }
+        /**
+         * @brief Report whether the target finished successfully.
+         * @throws std::bad_alloc if the waiter queue could not be created.
+         */
+        bool await_resume() const {
+            if (_registration_failed) throw std::bad_alloc{};
+            return _handle.finished();
+        }
     };
 
     // ── ping_handler (automaton — consume one co_yield via router) ─────
@@ -312,17 +324,21 @@ namespace ace::core {
     template <typename resume_t>
     struct join_handler<resume_t>::join_handler_router final : runner_router {
 
-        /// @brief Handle to the target coroutine's control block.
-        control_block_handle _handle;
+        join_handler* _wait; ///< Awaiter remains alive until the waiting task resumes.
 
         /// @brief Deleted — a router must wrap a valid control block.
         join_handler_router() = delete;
 
-        /// @brief Bind the router to the target coroutine.
-        explicit join_handler_router(const control_block_handle& handle) : _handle{handle} {}
+        /// @brief Bind the router to the suspended join operation.
+        explicit join_handler_router(join_handler* wait) : _wait(wait) {}
 
         /// @brief Forward the waiting node to the target's control block.
-        bool redirect(const omni_node node) override { return _handle.forward(node); }
+        bool redirect(const omni_node node) override {
+            if (_wait->_handle.forward(node)) return true;
+            // A completed target legitimately declines registration.
+            _wait->_registration_failed = not _wait->_handle.done();
+            return false;
+        }
 
         /// @brief No-op — cancellation is handled by the control block.
         void cancel() override {  }
@@ -399,7 +415,8 @@ namespace ace::core {
 /// @brief Definition of @c join_handler::await_suspend — installs the join router.
 ACE_JOIN_MEMBER(template<typename promise_u> bool)
 await_suspend(std::coroutine_handle<promise_u> outer) {
-    outer.promise()._runner_router = join_handler_router{_handle};
+    _registration_failed = false;
+    outer.promise()._runner_router = join_handler_router{this};
     return true;
 }
 

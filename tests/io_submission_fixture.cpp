@@ -289,6 +289,101 @@ TEST_F(io_submission_fixture, canceled_deferred_direct_close_preserves_borrowed_
 
 #include "kernel_ring_fixture.h"
 namespace {
+struct router_allocation_limit {
+    std::size_t saved_limit = ace::cfg::g_config._max_allocation_size;
+    bool saved_breach = ace::cfg::g_config._breach_memory_limit;
+
+    void reject() const {
+        ace::cfg::g_config._max_allocation_size = 1;
+        ace::cfg::g_config._breach_memory_limit = false;
+    }
+    void restore() const {
+        ace::cfg::g_config._max_allocation_size = saved_limit;
+        ace::cfg::g_config._breach_memory_limit = saved_breach;
+    }
+    ~router_allocation_limit() { restore(); }
+};
+
+ace::promise<void> read_with_router_allocation_failure(ace::io::read_query& query,
+    const router_allocation_limit& limit, int& result, bool& threw, bool& completed) {
+    // The eager coroutine frame already exists before the router allocation is rejected.
+    limit.reject();
+    try {
+        result = co_await query;
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    completed = true;
+}
+
+ace::task controlled_router_allocation_failure(bool silent) {
+    // Keep service startup outside the fault window: the refused allocation
+    // must belong to the query router, rather than the kernel polling frame.
+    controller::touch(nullptr);
+    char byte = 0;
+    ace::io::read_query query(42, &byte, 1);
+    query._is_silent = silent;
+    int result = 0;
+    bool threw = false, completed = false;
+    const auto bytes_before = ace::core::arena::get_instance().stats().in_use_bytes;
+    {
+        const router_allocation_limit limit;
+        auto pending = read_with_router_allocation_failure(query, limit, result, threw, completed);
+        // Restore before awaiting the eager result, which may need its own router.
+        limit.restore();
+        EXPECT_TRUE(completed);
+        EXPECT_FALSE(threw);
+        if (silent) {
+            EXPECT_EQ(INT_MIN, result);
+            EXPECT_EQ(1u, kernel_ring_fixture::active->sq.sqe_tail);
+        } else {
+            EXPECT_EQ(-ENOMEM, result);
+            EXPECT_EQ(0u, kernel_ring_fixture::active->sq.sqe_tail);
+        }
+        // Drain an unexpected submission as well, so a failing regression never
+        // leaves a kernel observer pointing into a destroyed coroutine frame.
+        if (kernel_ring_fixture::active->sq.sqe_tail != 0) {
+            const auto operation = kernel_ring_fixture::submitted(0);
+            EXPECT_EQ(IORING_OP_READ, operation.opcode);
+            kernel_ring_fixture::consume();
+            kernel_ring_fixture::complete(operation, 1);
+            EXPECT_FALSE(controller::inspect().ping());
+        }
+        co_await pending;
+    }
+    EXPECT_EQ(bytes_before, ace::core::arena::get_instance().stats().in_use_bytes);
+    if (silent) {
+        EXPECT_EQ(1, query.await_resume());
+    }
+}
+
+ace::task controlled_router_submission_rejection() {
+    char byte = 0;
+    const reject_scope reject(-EAGAIN);
+    const auto bytes_before = ace::core::arena::get_instance().stats().in_use_bytes;
+    for (int attempt = 0; attempt < 8; ++attempt)
+        EXPECT_EQ(-EAGAIN, co_await ace::io::read_query(42, &byte, 1));
+    // Every prepared router must be destroyed when setup rejects publication.
+    EXPECT_EQ(bytes_before, ace::core::arena::get_instance().stats().in_use_bytes);
+    EXPECT_EQ(0u, kernel_ring_fixture::active->sq.sqe_tail);
+}
+
+ace::task complete_guard_close_with_reused_fd(int fd, int& replacement) {
+    while (kernel_ring_fixture::active->sq.sqe_tail == 0)
+        co_await ace::suspend();
+    const auto operation = kernel_ring_fixture::submitted(0);
+    EXPECT_EQ(IORING_OP_CLOSE, operation.opcode);
+    EXPECT_EQ(fd, operation.fd);
+    kernel_ring_fixture::consume();
+    // Linux releases the descriptor even when close reports an error. Reuse
+    // that exact number before CQE delivery to expose an unsafe close retry.
+    EXPECT_EQ(0, ::close(fd));
+    replacement = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    EXPECT_EQ(fd, replacement);
+    kernel_ring_fixture::complete(operation, -EINTR);
+    EXPECT_FALSE(controller::inspect().ping());
+}
+
 ace::task wait_for_recv(ace::net::recv_query& receive, bool composed, bool& destroyed, bool& resumed) {
     close_lifetime lifetime{destroyed};
     if (composed)
@@ -431,6 +526,108 @@ ace::task controlled_socket_cancellation(int returned_fd, bool early) {
     EXPECT_EQ(EBADF, errno);
     co_return;
 }
+}
+
+// Verifies an arena failure returns -ENOMEM before publishing an awaited read.
+TEST_F(io_submission_fixture, router_allocation_failure_precedes_submission) {
+    kernel_ring_fixture ring;
+    ASSERT_TRUE(controller::available());
+    ace::schedule(controlled_router_allocation_failure(false));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies a silent query still submits when the arena cannot allocate a router.
+TEST_F(io_submission_fixture, silent_query_needs_no_router_allocation) {
+    kernel_ring_fixture ring;
+    ASSERT_TRUE(controller::available());
+    ace::schedule(controlled_router_allocation_failure(true));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies rejected I/O releases every router prepared before submission.
+TEST_F(io_submission_fixture, submission_rejection_releases_prepared_router) {
+    kernel_ring_fixture ring;
+    ASSERT_TRUE(controller::available());
+    ace::schedule(controlled_router_submission_rejection());
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies guard cleanup closes locally when its queued task cannot allocate a router.
+TEST_F(io_submission_fixture, guard_close_router_allocation_failure_closes_fd) {
+    kernel_ring_fixture ring;
+    ASSERT_TRUE(controller::available());
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    {
+        ace::fs::file_link file{fd, false};
+    }
+    {
+        const router_allocation_limit limit;
+        limit.reject();
+        ace::run();
+    }
+    EXPECT_EQ(0u, kernel_ring_fixture::active->sq.sqe_tail);
+    EXPECT_EQ(-1, ::fcntl(fd, F_GETFD));
+    EXPECT_EQ(EBADF, errno);
+    // Close only a leaked descriptor so the red regression leaves no OS resource behind.
+    if (::fcntl(fd, F_GETFD) != -1) {
+        EXPECT_EQ(0, ::close(fd));
+    }
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies a guard closes without allocating when even its fallback frame is refused.
+TEST_F(io_submission_fixture, guard_close_frame_allocation_failure_closes_fd) {
+    kernel_ring_fixture ring;
+    ASSERT_TRUE(controller::available());
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    {
+        const router_allocation_limit limit;
+        limit.reject();
+        ace::fs::file_link file{fd, false};
+    }
+    EXPECT_EQ(0u, kernel_ring_fixture::active->sq.sqe_tail);
+    EXPECT_EQ(-1, ::fcntl(fd, F_GETFD));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies an unstarted fallback task owns its FD through move and discard.
+TEST_F(io_submission_fixture, guard_close_unstarted_task_closes_fd_on_discard) {
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    {
+        auto pending = ace::io::guard::pending_close(fd);
+        auto moved = std::move(pending);
+        EXPECT_FALSE(pending);
+        EXPECT_GE(::fcntl(fd, F_GETFD), 0);
+        // Failed scheduling destroys this same unstarted owning frame.
+    }
+    EXPECT_EQ(-1, ::fcntl(fd, F_GETFD));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_TRUE(ace::empty());
+}
+
+// Verifies an error CQE never retries close against a reused descriptor number.
+TEST_F(io_submission_fixture, guard_close_error_does_not_close_reused_fd) {
+    kernel_ring_fixture ring;
+    ASSERT_TRUE(controller::available());
+    fd_pair descriptors;
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    {
+        ace::fs::file_link file{fd, false};
+    }
+    ace::schedule(complete_guard_close_with_reused_fd(fd, descriptors.fds[0]));
+    ace::run();
+    ASSERT_EQ(fd, descriptors.fds[0]);
+    EXPECT_GE(::fcntl(descriptors.fds[0], F_GETFD), 0);
+    EXPECT_EQ(1u, kernel_ring_fixture::active->sq.sqe_tail);
+    EXPECT_TRUE(ace::empty());
 }
 
 // Verifies cancel targets the spawned task's exact recv SQE and drains both CQEs.

@@ -594,3 +594,33 @@ TEST_F(runner_fixture, attach_preserves_preinstalled_router) {
         EXPECT_EQ((std::vector<int>{7}), order);
     }
 }
+
+// Cover a notification before wait, a parked worker, and the race between these paths.
+TEST_F(runner_fixture, wake_epoch_survives_wait_registration) {
+    ace::core::runner owner;
+    // The wait state occupies a former padding slot in the public decomposition.
+    [[maybe_unused]] auto& [pad0, pool, service, pad1, insert, waiting, load,
+                            wake, activity, cutex_pins, channels, pull] = owner;
+    std::atomic_int ready {};
+    std::atomic_int finished {};
+    constexpr int rounds = 2000;
+    std::thread worker([&] {
+        for (int i = 1; i <= rounds; ++i) {
+            const auto observed = owner.wake_epoch();
+            ready.store(i, std::memory_order_release);
+            if (i == 1) {
+                // Force notify to precede the waiter's first epoch check.
+                while (owner.wake_epoch() == observed) std::this_thread::yield();
+            }
+            owner.wait_for_work(observed);
+            finished.store(i, std::memory_order_release);
+        }
+    });
+    for (int i = 1; i <= rounds; ++i) {
+        while (ready.load(std::memory_order_acquire) != i) std::this_thread::yield();
+        if (i % 200 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        owner.notify_worker();
+    }
+    worker.join();
+    EXPECT_EQ(rounds, finished.load());
+}

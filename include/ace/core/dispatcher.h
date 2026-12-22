@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <functional>
 #include <thread>
+#include <sched.h>
 
 #include "ace/core/tools/testing_toolkit.h"
 #include "ace/core/tools/macro.h"
@@ -131,6 +132,7 @@ namespace ace::core {
         ACE_CACHE_LINE(1)
 
         std::atomic<std::uint64_t> _activity_epoch      { };  ///< Runner active/idle transition sequence.
+        std::atomic_uint _activity_waiters {}; ///< Main thread registered for a blocking epoch wait.
         std::atomic_bool           _run_active          { false }; ///< Whether a caller currently drives @c run().
 
         std::atomic_bool _execution_enabled { false }; ///< Workers may execute only after successful startup.
@@ -152,7 +154,12 @@ namespace ace::core {
          */
         void worker_tf(const std::stop_token &stoken, std::size_t worker_id) noexcept;
 
-        /// @brief Binds every runner to this dispatcher's activity notification.
+        /**
+         * @brief Bind new runners to the dispatcher and configure their idle waits.
+         * @details Disable active waiting when runners outnumber CPUs allowed
+         * by the calling thread's affinity. If the affinity query fails, keep
+         * the default budget. Later affinity changes do not reconfigure workers.
+         */
         void bind_runners() noexcept;
 
         /// @brief Creates persistent workers with rollback on thread-construction failure.
@@ -245,8 +252,16 @@ inline void ace::core::dispatcher::polling_backoff(std::uint32_t& rounds) noexce
 }
 
 inline void ace::core::dispatcher::bind_runners() noexcept {
-    for (auto& runner : _runners)
+    // Sample affinity only when creating the runner set. Spinning on a busy
+    // CPU can delay the very producer that should wake this runner.
+    cpu_set_t cpus;
+    const bool oversubscribed = sched_getaffinity(0, sizeof(cpus), &cpus) == 0
+        and _runners.size() > static_cast<std::size_t>(CPU_COUNT(&cpus));
+    for (auto& runner : _runners) {
+        if (oversubscribed) runner._waiting.spins = 0;
         runner.bind_activity_epoch(&_activity_epoch);
+        runner._waiting.activity = &_activity_waiters;
+    }
 }
 
 inline void ace::core::dispatcher::stop_workers() noexcept {
@@ -464,7 +479,8 @@ namespace ace {
                 continue;
             }
             if (main_runner.quiescent())
-                self._activity_epoch.wait(observed, std::memory_order_acquire);
+                core::detail::wait_for_epoch(self._activity_epoch, observed,
+                                             self._activity_waiters, main_runner._waiting.spins);
         }
 
         self._execution_enabled.store(false, std::memory_order_release);

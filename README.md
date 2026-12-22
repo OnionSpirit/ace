@@ -398,6 +398,11 @@ sequenceDiagram
 Timer futures route to the clock's hierarchical time wheel. I/O queries route to
 the current thread's `io_uring` controller. Channels and `cutex` maintain waiter
 queues. `ace::reattach()` can move a suspended coroutine to another runner.
+During a contended `cutex` acquisition the registering runner frees the
+temporary router before publishing the waiter. The queued node keeps the
+coroutine alive. A guard acquired with `co_await guard.sync()` can resume on
+the releasing runner. Use `co_await guard.release()` to return to the original
+runner before leaving the guard's scope.
 
 When multiple tasks await the same ordinary task through `join()`, completion
 wakes each registered waiter. Keep handle operations serialized on the owning

@@ -11,9 +11,10 @@
  *
  * ### Slow path (contended)
  * @c await_suspend() prepares a router. At dispatch, the router retries
- * acquisition and publishes a waiter under the same gate used by an unlocking
- * owner. Unlock never has to allocate a retry task. A wait abandoned before
- * dispatch has no queue entry or counted reservation to undo.
+ * acquisition and publishes a waiter through the roaming MPSC queue. The
+ * temporary router is retired on the registering runner before publication.
+ * A wait abandoned before dispatch has no counted reservation to undo.
+ * Unlock only retries during the gap between reservation and queue linkage.
  *
  * ### Usage
  * @code{.cpp}
@@ -56,7 +57,7 @@ namespace ace::futures {
         std::atomic<long>                           _users            {0};            ///< Number of active users (0 = unlocked).
         nukes::dynamic::roaming_mpsc_queue<task>    _waiters          { };            ///< Tasks waiting to acquire the mutex.
 
-        std::atomic_flag _gate = ATOMIC_FLAG_INIT; ///< Serializes waiter registration with dequeue.
+        std::atomic_flag _gate = ATOMIC_FLAG_INIT; ///< Publication gate for standalone low-level controls.
 
         /// @brief Enter the short publication section, never held over reattachment.
         void lock_waiters() noexcept {
@@ -82,10 +83,20 @@ namespace ace::futures {
          * otherwise a thread-safe cross-runner reattach is used.
          * @return @c true if a waiter was successfully notified.
          */
-        bool notify();
+        bool notify() { return notify_impl(false); }
 
         /// @brief Explicitly retry notification until a waiter arrives or no users remain.
         task pending_notify() noexcept;
+
+    private:
+        friend class cutex;
+
+        /**
+         * @brief Dequeue and reattach one waiter.
+         * @param managed Only the owner of a private cutex can initiate a handoff.
+         * @return True when a waiter was published to a runner.
+         */
+        bool notify_impl(bool managed);
     };
 
 
@@ -101,6 +112,7 @@ namespace ace::futures {
      */
     class ACE_AWAIT_NODISCARD capture_future : public core::traits::future_traits<capture_future> {
 
+        friend class cutex;
         struct cutex_router;
         friend cutex_router;
 
@@ -120,8 +132,13 @@ namespace ace::futures {
         };
 
     private:
+        bool _managed {}; ///< Guard-owned reservations use the queue's own consumer lock.
         volatile return_state* _return {}; ///< Guard storage valid through acquisition.
         bool* _caller_roaming {}; ///< Suspended caller's policy, restored on wakeup.
+
+        /// @brief Only a guard can provide a private control with balanced releases.
+        capture_future(cutex_control& control, bool roaming, volatile return_state& state) noexcept
+            : capture_future(&control, roaming, &state) { _managed = true; }
 
     public:
         IMPORT_FUTURE_ENV(capture_future)
@@ -154,7 +171,7 @@ namespace ace::futures {
          * @details Installs a @c cutex_router so the runner forwards the
          * calling context into @c _waiters.
          * @param coroutine  Handle to the suspending coroutine's promise.
-         * @return False if the lock became available during router construction.
+         * @return False if the lock became available before or during router construction.
          * @throws std::bad_alloc if registration failed. The guard remains unlocked.
          */
         bool await_suspend(auto coroutine);
@@ -239,7 +256,7 @@ namespace ace::futures {
                 throw std::logic_error {"duplicated 'capture()/sync()' operation before 'release()'"};
             self._return.released = false;
             self._is_synced = false;
-            return capture_future{&self._cutex._control, false, &self._return};
+            return capture_future{self._cutex._control, false, self._return};
         }
 
         /**
@@ -254,7 +271,7 @@ namespace ace::futures {
             self._return.released = false;
             self._is_synced = true;
             self._return.runner = nullptr;
-            return capture_future{&self._cutex._control, true, &self._return};
+            return capture_future{self._cutex._control, true, self._return};
         }
 
         /**
@@ -353,31 +370,28 @@ struct ACE_FUTURE_CAPTURE_FUTURE_SPACE cutex_router : runner_router {
      */
     bool redirect(omni_node node) override {
         auto* control = _cutex->_control;
-        control->lock_waiters();
-        // A release observing this reservation must also observe the enqueued
-        // node. If the previous owner already left, continue without parking.
-        if (_cutex->_return) _cutex->_return->registered = true;
+        auto* state = _cutex->_return;
+        const bool managed = _cutex->_managed;
+        // The router has no cancellation work once the queue owns the node.
+        // Destroy it locally before the reservation. Do not touch this afterwards.
+        node->_data.release_router();
+        if (not managed) control->lock_waiters();
+        if (state) state->registered = true;
         if (control->try_lock()) {
-            control->unlock_waiters();
+            if (not managed) control->unlock_waiters();
             // The runner immediately reattaches this node without parking it.
             return false;
         }
         // The dispatcher may become idle while an external guard owns the lock.
         auto* source = node->_data._coroutine.promise()._runner.as<core::runner>();
         source->_parked_cutex_waiters.fetch_add(1, std::memory_order_relaxed);
+        // No allocation, suspension or throwing work is allowed after reservation.
+        // A managed waiter can resume as soon as the producer links its node.
         control->_waiters.push_node(node);
-        control->unlock_waiters();
+        if (not managed) control->unlock_waiters();
         return true;
     }
 
-    // NOTE: Tasks is resuming with wiped router.
-    // NOTE: Placing into waiters queue is moving operation and also wont affect async handler inner state.
-    // NOTE: So we can cancel it by task handler
-    // NOTE: If task has handlers it means that task is thread local with canceling task.
-    // NOTE: No extra release needed.
-    // NOTE: Cutex can be interacted only via it's RAII proxy, so extra manual 'release()' not needed.
-    // NOTE: Maybe... Sometimes... I will add ejecting from mpsc queue by node handle.
-    // NOTE: But Im not sure that mpsc or mpmc would stay consistent
     /**
      * @brief Cancellation is a no-op — waiters are released via @c cutex_control::notify().
      */
@@ -398,12 +412,15 @@ try_lock() noexcept { return _users.fetch_add(1, std::memory_order_acq_rel) == 0
 inline ACE_FUTURE_CUTEX_CONTROL_MEMBER(bool)
 /**
  * @brief Wakes one waiter, migrating it if allowed.
+ * @param managed Whether the releasing guard owns the private control.
  * @return @c true when a waiter was notified, @c false when the queue was empty.
  */
-notify() {
-    lock_waiters();
+notify_impl(const bool managed) {
+    // Standalone users may call notify without a matching reservation.
+    // The managed queue already serializes its roaming consumer internally.
+    if (not managed) lock_waiters();
     auto* waiter_node = _waiters.pop_node();
-    unlock_waiters();
+    if (not managed) unlock_waiters();
     if (not waiter_node) return false;
 
     // Publication transfers ownership, so retain the original address before migration.
@@ -445,6 +462,9 @@ ACE_FUTURE_CAPTURE_FUTURE_MEMBER(bool)
  * @throws std::bad_alloc before registering the waiter if router allocation fails.
  */
 await_suspend(auto coroutine) {
+    // A previous owner may have left since await_ready. Avoid allocating in
+    // that case, even if the arena has reached its limit.
+    if (_control->_users.load(std::memory_order_relaxed) == 0 and await_ready()) return false;
     // The guard remains unregistered until acquisition or queue publication.
     auto& slot = coroutine.promise()._runner_router;
     try {
@@ -485,8 +505,10 @@ inline ACE_FUTURE_CUTEX_MEMBER(void)
  * @brief Unlocks the cutex and wakes the next waiter.
  */
 release() noexcept {
-    if (_control._users.fetch_sub(1, std::memory_order_acq_rel) > 1)
-        _control.notify();
+    if (_control._users.fetch_sub(1, std::memory_order_acq_rel) == 1) return;
+    // Each counted waiter has already secured its node. Only an in-flight
+    // MPSC producer can delay the link. Retain the handoff until it is visible.
+    while (not _control.notify_impl(true)) std::this_thread::yield();
 }
 
 #undef ACE_FUTURE_CUTEX_MEMBER

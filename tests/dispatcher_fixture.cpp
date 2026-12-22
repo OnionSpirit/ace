@@ -561,3 +561,43 @@ TEST_F(dispatcher_fixture, composed_observers_return_after_explicit_migration) {
     EXPECT_EQ(completed, 50);
     EXPECT_TRUE(ace::empty());
 }
+
+namespace {
+ace::task nested_hops(ace::core::runner* origin, ace::core::runner* target,
+                      int depth, int& completed) {
+    if (depth > 0) {
+        co_await nested_hops(origin, target, depth - 1, completed);
+    } else {
+        for (int i = 0; i < 128; ++i) {
+            co_await ace::reattach(target);
+            EXPECT_EQ(target, co_await ace::get_runner{});
+            co_await ace::reattach(origin);
+            EXPECT_EQ(origin, co_await ace::get_runner{});
+        }
+    }
+    // A forwarded router must restore the active runner at every level.
+    EXPECT_EQ(origin, co_await ace::get_runner{});
+    ++completed;
+}
+}
+
+// Repeated nested waits must survive both sleeping workers and rapid cross-runner handoffs.
+TEST_F(dispatcher_fixture, nested_migration_after_idle) {
+    ace::cfg::g_config._runners_amount = 2;
+    ASSERT_TRUE(ace::reload());
+    std::vector<ace::core::runner*> targets(2);
+    for (std::size_t i = 0; i < targets.size(); ++i)
+        ace::schedule(report_runner(targets, i));
+    ace::run();
+    ASSERT_NE(targets[0], targets[1]);
+    for (int i = 0; i < 8; ++i) {
+        int completed = 0;
+        // Allow idle workers to enter the blocking path, then alternate the origin.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        auto* origin = targets[i % 2];
+        ace::schedule(nested_hops(origin, targets[1 - i % 2], 16, completed), origin);
+        ace::run();
+        EXPECT_EQ(17, completed);
+        EXPECT_TRUE(ace::empty());
+    }
+}

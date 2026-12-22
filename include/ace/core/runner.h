@@ -42,6 +42,32 @@ namespace ace::futures { class reattach; }
 
 namespace ace::core {
 
+    namespace detail {
+        /**
+         * @brief Wait for an epoch transition, avoiding a blocking wait on short handoffs.
+         * @param epoch Sequence incremented before the publisher checks the waiter count.
+         * @param observed Sequence sampled before checking the work predicate.
+         * @param waiters Number of threads that may block on this epoch.
+         * @param spins Maximum number of active checks before registration.
+         * @details Registration and the final check are sequentially consistent
+         * with the publisher's increment and count check. Either the waiter sees
+         * the change or the publisher sees the waiter and issues a notification.
+         */
+        inline void wait_for_epoch(const std::atomic<std::uint64_t>& epoch,
+                                   std::uint64_t observed, std::atomic_uint& waiters, unsigned spins) noexcept {
+            for (unsigned retry = 0; retry < spins; ++retry) {
+                if (epoch.load(std::memory_order_acquire) != observed) return;
+#if defined(__i386__) || defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+            }
+            waiters.fetch_add(1, std::memory_order_seq_cst);
+            if (epoch.load(std::memory_order_seq_cst) == observed)
+                epoch.wait(observed, std::memory_order_acquire);
+            waiters.fetch_sub(1, std::memory_order_seq_cst);
+        }
+    }
+
     /**
      * @brief Per-thread coroutine execution manager.
      *
@@ -81,7 +107,16 @@ namespace ace::core {
 
         mutable insert_pool_t           _insert_pool        {}; ///< Pool for the interthread insertion
 
-        ACE_CACHE_LINE(6)
+        /**
+         * @brief Registrations for worker and dispatcher epoch notifications.
+         * @details Occupies the former padding marker's position so member
+         * decomposition keeps the task pools and load in their original order.
+         */
+        struct wait_state {
+            mutable std::atomic_uint workers {}; ///< Threads registered for a blocking wake epoch wait.
+            unsigned spins { 80 }; ///< Active checks before parking, disabled on oversubscribed dispatchers.
+            std::atomic_uint* activity {}; ///< Dispatcher wait count, null for externally bound epochs.
+        } _waiting {};
 
         std::atomic<std::size_t>         _runnable_load  {};                             ///< Runnable and currently executing nodes.
         std::atomic<std::uint64_t>       _wake_epoch     {};                             ///< Changes whenever work is published to this runner.
@@ -200,6 +235,7 @@ namespace ace::core {
          */
         void bind_activity_epoch(std::atomic<std::uint64_t>* activity_epoch) noexcept {
             _activity_epoch = activity_epoch;
+            _waiting.activity = nullptr;
         }
 
         /// @brief Returns the current per-runner wake sequence.
@@ -212,13 +248,13 @@ namespace ace::core {
          * @param observed Sequence value previously returned by @c wake_epoch().
          */
         void wait_for_work(const std::uint64_t observed) const noexcept {
-            _wake_epoch.wait(observed, std::memory_order_acquire);
+            detail::wait_for_epoch(_wake_epoch, observed, _waiting.workers, _waiting.spins);
         }
 
         /// @brief Wakes a worker waiting for this runner.
         void notify_worker() noexcept {
-            _wake_epoch.fetch_add(1, std::memory_order_release);
-            _wake_epoch.notify_one();
+            _wake_epoch.fetch_add(1, std::memory_order_seq_cst);
+            if (_waiting.workers.load(std::memory_order_seq_cst) != 0) _wake_epoch.notify_one();
         }
 
         /**
@@ -305,6 +341,14 @@ namespace ace::core {
 
         /// @brief Retire every runnable node through its insertion-node pool.
         void discard_queued_tasks() noexcept;
+
+        /// @brief Advance every transition, waking only a registered dispatcher or external listener.
+        void signal_activity() noexcept {
+            if (not _activity_epoch) return;
+            _activity_epoch->fetch_add(1, std::memory_order_seq_cst);
+            if (_waiting.activity == nullptr or _waiting.activity->load(std::memory_order_seq_cst) != 0)
+                _activity_epoch->notify_all();
+        }
 
         /// @brief Publishes one newly runnable node before queue insertion.
         void acquire_runnable() noexcept;
@@ -511,6 +555,8 @@ namespace ace::core {
             std::memory_order_relaxed);
         this->_activity_epoch = t._activity_epoch;
         t._activity_epoch = nullptr;
+        this->_waiting.spins = t._waiting.spins;
+        this->_waiting.activity = std::exchange(t._waiting.activity, nullptr);
         // Queued tasks retain their promise identity across queue movement.
         for (auto* node = const_cast<runner_pool_t::node_t*>(_pool.inspect_head()); node; node = node->_next)
             node->_data._coroutine.promise()._runner = this;
@@ -546,20 +592,14 @@ namespace ace::core {
         const std::size_t previous = _runnable_load.fetch_add(1, std::memory_order_seq_cst);
         if (previous == 0) {
             notify_worker();
-            if (_activity_epoch) {
-                _activity_epoch->fetch_add(1, std::memory_order_seq_cst);
-                _activity_epoch->notify_all();
-            }
+            signal_activity();
         }
     }
 
 
     inline void runner::release_runnable() noexcept {
         const std::size_t previous = _runnable_load.fetch_sub(1, std::memory_order_seq_cst);
-        if (previous == 1 and _activity_epoch) {
-            _activity_epoch->fetch_add(1, std::memory_order_seq_cst);
-            _activity_epoch->notify_all();
-        }
+        if (previous == 1) signal_activity();
     }
 
 

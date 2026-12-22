@@ -223,6 +223,8 @@ TEST_F(cutex_extra_fixture, fifo_channel_handoff) {
 // A second lock attempt registers contention, but there is no queued node yet.
 TEST_F(cutex_extra_fixture, busy_without_waiter) {
     ace::cutex_control control;
+    // Keep the three-element public aggregate usable by low-level callers.
+    [[maybe_unused]] auto& [users, waiters, gate] = control;
     ASSERT_TRUE(control.try_lock());
     EXPECT_FALSE(control.try_lock());
     EXPECT_FALSE(control.notify());
@@ -488,7 +490,11 @@ TEST_F(cutex_extra_fixture, unlock_between_ready_and_suspend) {
     auto unlock = owner.release();
     // Supply a real promise to the split await protocol and verify no router remains.
     auto task = []() -> ace::task { co_return; }();
+    const auto& arena = ace::core::arena::get_instance();
+    const auto before = arena.stats().op_counter;
     EXPECT_FALSE(acquisition.await_suspend(task._coroutine));
+    // A now-free cutex should need neither a router allocation nor its release.
+    EXPECT_EQ(before, arena.stats().op_counter);
     EXPECT_TRUE(task.is_resumable());
     acquisition.await_resume();
 }
@@ -555,4 +561,27 @@ TEST_F(cutex_extra_fixture, unawaited_capture_never_unlocks_another_owner) {
     auto unlock = owner.release();
     while (runner.run()) {}
     EXPECT_EQ(fetch(result), std::vector<int>{1});
+}
+
+// Parking transfers the node to the mutex. The transient router must already be gone.
+TEST_F(cutex_extra_fixture, parked_waiter_retires_router_on_source) {
+    for (bool migrate : {false, true}) {
+        ace::guard owner(cutex);
+        ASSERT_TRUE(owner.capture().await_ready());
+        ace::core::runner source;
+        bool finished = false;
+        source.attach(wait_across_run(cutex, migrate, finished));
+        const auto& arena = ace::core::arena::get_instance();
+        const auto before = arena.stats();
+        ASSERT_TRUE(source.yank());
+        const auto parked = arena.stats();
+        // Both the allocation and the return must happen before the owner can wake us.
+        EXPECT_EQ(before.op_counter + 2, parked.op_counter);
+        EXPECT_EQ(before.in_use_bytes, parked.in_use_bytes);
+        EXPECT_FALSE(finished);
+        auto unlock = owner.release();
+        while (source.run()) {}
+        EXPECT_TRUE(finished);
+        EXPECT_TRUE(source.quiescent());
+    }
 }

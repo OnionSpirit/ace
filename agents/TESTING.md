@@ -4,7 +4,7 @@
 
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения router_slot. Текущая
-> default-конфигурация регистрирует 666 проверок ACE, в том числе 657 GTests, две
+> default-конфигурация регистрирует 669 проверок ACE, в том числе 660 GTests, две
 > Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router size и kernel storage. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
@@ -1063,9 +1063,9 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/context_fixture.cpp` | `context_fixture` | 34 |
 | `tests/control_block_fixture.cpp` | `control_block_fixture` | 14 |
 | `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 15 |
-| `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 22 |
+| `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 23 |
 | `tests/cutex_fixture.cpp` | `cutex_fixture` | 5 |
-| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 24 |
+| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 25 |
 | `tests/fs_fixture.cpp` | `fs_fixture` | 20 |
 | `tests/future_traits_fixture.cpp` | `future_traits_fixture` | 8 |
 | `tests/get_runner_fixture.cpp` | `get_runner_fixture` | 1 |
@@ -1081,7 +1081,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 15 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 20 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 21 |
-| `tests/runner_fixture.cpp` | `runner_fixture` | 28 |
+| `tests/runner_fixture.cpp` | `runner_fixture` | 29 |
 | `tests/service_fixture.cpp` | `service_fixture` | 10 |
 | `tests/signal_fixture.cpp` | `signal_fixture` | 7 |
 | `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 14 |
@@ -1092,15 +1092,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **657** |
+| **Итого: 40 файлов** | | **660** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **666 ACE** tests:
-657 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **669 ACE** tests:
+660 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 665 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
+capability и содержит 668 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -1828,3 +1828,41 @@ GCC 16.2.1, ASan+UBSan с LSan и `ace_entry=true`: 630/630. GCC TSan, default e
 Doxygen не сообщил предупреждений по исходникам. При чтении Doxyfile
 сохраняется предупреждение об устаревшем параметре DOT_MULTI_TARGETS.
 Покрытие строк после этой доработки не измерялось.
+
+## Cutex и reattach — 2026-12-23
+
+- `cutex_extra_fixture.unlock_between_ready_and_suspend` проверяет нулевое
+  изменение счётчика операций арены, если владелец уже вышел.
+  `parked_waiter_retires_router_on_source` проверяет выделение и возврат
+  памяти до пробуждения для capture и sync. На `4d8e3c6` первая проверка
+  обнаруживала две лишние операции, вторая — 48 удерживаемых байт.
+  `busy_without_waiter` также проверяет компиляцию разбора публичного
+  агрегата `cutex_control` на три компонента.
+- `runner_fixture.wake_epoch_survives_wait_registration` повторяет 2000
+  уведомлений. Первое заведомо предшествует ожиданию, остальные проверяют
+  гонку регистрации с публикацией и пробуждение после пауз. Попадание
+  в конкретное окно планирования не гарантировано. Компиляция проверяет
+  разбор runner на исходные 12 имён.
+- `dispatcher_fixture.nested_migration_after_idle` выполняет восемь серий
+  по 128 переходов туда и обратно с чередованием исходного runner.
+  Проверяются обе точки каждой пары и возврат по 16 уровням вложенности.
+
+Выполнены `meson compile -C <build>`, `meson test -C <build> --suite ace
+--no-rebuild --print-errorlogs --num-processes 6` и полный запуск
+`ace_tests --gtest_shuffle --gtest_repeat=5` через sanitized_test_runner.py
+на хосте с io_uring и loopback. Пропусков и ошибок санитайзеров нет.
+
+| Профиль | Meson | Перемешанные GTests |
+|---|---:|---:|
+| GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 676/676 | 3300/3300 |
+| GCC 16.2.1, TSan | 668/668 | 3300/3300 |
+| Clang 23.1.7, ASan + UBSan + LSan | 669/669 | 3300/3300 |
+
+В отдельной проверке внешний наблюдатель `bind_activity_epoch()` после
+перемещения runner получил 6000 смен активности за 3000 циклов.
+После отвязки повторное использование обоих раннеров не меняло счётчик.
+
+Четыре проверки захвата, парковки, вложенной миграции и пробуждения
+дополнительно прошли по 20 перемешанных повторов с `taskset -c 0` и
+`taskset -c 0-1` (160/160). Для двух раннеров первая маска выключает
+активное ожидание, вторая оставляет его включённым.

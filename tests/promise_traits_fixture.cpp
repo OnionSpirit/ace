@@ -92,6 +92,13 @@ TEST_F(promise_traits_fixture, await_transform_future) {
     );
 }
 
+// A detached promise has no lifecycle storage for either reading or writing.
+TEST_F(promise_traits_fixture, unbound_status_access_throws) {
+    ace::core::promise_primitives detached;
+    EXPECT_THROW(static_cast<void>(detached.status()), std::runtime_error);
+    EXPECT_THROW(detached.status(ace::core::e_finished), std::runtime_error);
+}
+
 // Verifies that coroutine allocation stores the exact immutable frame size in the prefix block.
 TEST_F(promise_traits_fixture, operator_new_layout) {
     using promise_type = ace::task::promise_type;

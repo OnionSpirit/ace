@@ -359,10 +359,11 @@ ace::task consume_numbers() {
 ACE futures install a router in the waiting coroutine. The runner forwards the
 coroutine node to that router instead of repeatedly polling the coroutine.
 
-An empty `router_slot` holds one pointer and allocates nothing. Installing a
-router allocates one chunk in the current thread's ACE arena and can throw
-`std::bad_alloc`. Nested coroutines pass ownership of that pointer up the
-await chain. The router stays at the same address, and the source slot becomes
+A `router_slot` stores a single raw pointer and releases its router
+automatically. An empty slot allocates nothing. Installing a router allocates
+one chunk in the current thread's ACE arena and can throw `std::bad_alloc`.
+Nested coroutines transfer ownership up the await chain without reference
+counting. The router stays at the same address, and the source slot becomes
 empty. A regular slot copy still clones a copyable router. The concrete size
 limit remains `ACE_ROUTER_MEM_SIZE`.
 

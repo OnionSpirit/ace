@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "environment.h"
@@ -364,30 +365,36 @@ TEST_F(backup_fixture, standalone_fire_helper_preserves_stack_api) {
 
 // A coroutine that registers no backup allocates only its own frame.
 TEST_F(backup_fixture, no_backup_has_no_extra_arena_allocation) {
-    auto& arena = ace::core::arena::get_instance();
-    const auto before = arena.stats();
-    {
-        auto guarded = plain_eager_suspend();
-        EXPECT_EQ(before.op_counter + 1, arena.stats().op_counter);
-    }
-    EXPECT_EQ(before.in_use_bytes, arena.stats().in_use_bytes);
+    // A fresh arena keeps pending foreign returns from earlier tests out of the baseline.
+    std::thread([] {
+        auto& arena = ace::core::arena::get_instance();
+        const auto before = arena.stats();
+        {
+            auto guarded = plain_eager_suspend();
+            EXPECT_EQ(before.op_counter + 1, arena.stats().op_counter);
+        }
+        EXPECT_EQ(before.in_use_bytes, arena.stats().in_use_bytes);
+    }).join();
 }
 
 // Passing the last insure releases both its record and its reserved execution frame.
 TEST_F(backup_fixture, passed_insure_releases_all_reserved_storage) {
-    auto& arena = ace::core::arena::get_instance();
-    const auto before = arena.stats().in_use_bytes;
-    std::vector<int> order;
-    {
-        auto guarded = passed_insure_guard(order);
-        const auto suspended = arena.stats().in_use_bytes;
-        guarded.awake();
-        // The parent frame stays alive on both sides; no backup storage should
-        // remain once the synchronous protected operation has been passed.
-        EXPECT_EQ(suspended, arena.stats().in_use_bytes);
-    }
-    EXPECT_EQ(before, arena.stats().in_use_bytes);
-    EXPECT_TRUE(order.empty());
+    // A fresh arena keeps pending foreign returns from earlier tests out of the baseline.
+    std::thread([] {
+        auto& arena = ace::core::arena::get_instance();
+        const auto before = arena.stats().in_use_bytes;
+        std::vector<int> order;
+        {
+            auto guarded = passed_insure_guard(order);
+            const auto suspended = arena.stats().in_use_bytes;
+            guarded.awake();
+            // The parent frame stays alive on both sides; no backup storage should
+            // remain once the synchronous protected operation has been passed.
+            EXPECT_EQ(suspended, arena.stats().in_use_bytes);
+        }
+        EXPECT_EQ(before, arena.stats().in_use_bytes);
+        EXPECT_TRUE(order.empty());
+    }).join();
 }
 
 // Verifies that cancel fires three backup callbacks in LIFO order.

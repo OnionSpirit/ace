@@ -67,6 +67,17 @@ namespace ace::core {
         template <typename async_t, typename returnT, template <typename> typename promise_rule_t>
         using async_router = traits::async_router<async_t, returnT, promise_rule_t>;
 
+    private:
+        /**
+         * @brief Keep exception construction out of the hot lifecycle accessors.
+         * @param message Diagnostic for the attempted read or write.
+         * @throws std::runtime_error Always, as the promise has no control block.
+         */
+        [[noreturn, gnu::cold]] static void missing_block(const char* message) {
+            throw std::runtime_error(message);
+        }
+
+    public:
         control_block*     _block  { nullptr };  ///< Pointer to the intrusive control block (set on coroutine construction).
 
         /**
@@ -76,7 +87,7 @@ namespace ace::core {
          */
         [[nodiscard]] promise_lifecycle status() {
             if (not _block)
-                throw std::runtime_error("trying to get status from a frame control block that is null");
+                missing_block("trying to get status from a frame control block that is null");
             return _block->_status;
         }
 
@@ -88,7 +99,7 @@ namespace ace::core {
          */
         promise_lifecycle status(const promise_lifecycle status) {
             if (not _block)
-                throw std::runtime_error("trying to set status to a frame control block that is null");
+                missing_block("trying to set status to a frame control block that is null");
             return _block->_status = status;
         }
     };

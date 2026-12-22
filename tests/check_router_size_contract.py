@@ -1,4 +1,4 @@
-"""Verify router_slot accepts the size boundary and diagnoses oversized routers."""
+"""Verify constexpr empty ownership and compile-time router size checks."""
 
 from pathlib import Path
 import subprocess
@@ -12,6 +12,13 @@ source = r"""
 #include <utility>
 #include <ace/core/traits/routing.h>
 using base = ace::core::traits::runner_router_handle<int>;
+// Empty slots support constant initialization and move without consulting TLS.
+static_assert([] {
+    ace::core::traits::router_slot<base> first, second;
+    auto third = std::move(first);
+    second = std::move(third);
+    return true;
+}());
 struct router : base {
     unsigned char padding[(ACE_ROUTER_MEM_SIZE) - sizeof(base) + EXTRA];
 };

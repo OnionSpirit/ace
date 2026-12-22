@@ -631,8 +631,10 @@ TEST_F(arena_fixture, cached_chunk_and_concurrent_foreign_releases) {
             auto* transferred = arena.allocate(112);
             auto* transient = arena.allocate(5000);
             auto* retained = arena.allocate(256);
-            auto* cached = arena.allocate(64);
-            arena.deallocate(cached, 64);
+            // Exceed the frame cache capacity before racing owner retirement.
+            std::array<void*, 40> cached {};
+            for (auto& frame : cached) frame = arena.allocate(304);
+            for (auto* frame : cached) arena.deallocate(frame, 304);
             ready.set_value({transferred, transient, retained});
         });
         auto chunks = incoming.get();
@@ -743,6 +745,57 @@ TEST_F(arena_fixture, alternating_small_chunks_and_frames_retire_together) {
             EXPECT_EQ(chunks[i], ptr);
             arena.deallocate(ptr, 0);
         }
+    });
+    EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+}
+
+// Nested frames unwind in reverse order. A second chain should reuse the whole hot stack.
+TEST_F(arena_fixture, nested_frames_reuse_local_storage) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    ace::cfg::g_config._breach_memory_limit = false;
+    ace::cfg::g_config._runners_amount = 1;
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    on_fresh_arena([] {
+        auto& arena = ace::core::arena::get_instance();
+        constexpr std::size_t payload = 304;
+        std::array<void*, 12> frames {};
+        for (auto& frame : frames) frame = arena.allocate(payload);
+        // Pre-created children can be awaited in a different order from creation.
+        // Distinguish LIFO reuse from a PMR pool returning slots in address order.
+        std::swap(frames[1], frames[10]);
+        for (auto it = frames.rbegin(); it != frames.rend(); ++it) arena.deallocate(*it, payload);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
+
+        // A failed allocation must not consume the next cached frame.
+        ace::cfg::g_config._max_allocation_size = 320;
+        for (auto& frame : frames) {
+            const auto* expected = frame;
+            frame = arena.allocate(payload);
+            EXPECT_EQ(expected, frame);
+            EXPECT_THROW(static_cast<void>(arena.allocate(payload)), std::bad_alloc);
+            ace::cfg::g_config._max_allocation_size += 320;
+        }
+        // Keep the entire chain live until the second unwind.
+        for (auto* frame : frames) arena.deallocate(frame, payload);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
+    });
+    on_fresh_arena([] {
+        auto& arena = ace::core::arena::get_instance();
+        // The current entry can hold 528 bytes. Its predecessors include
+        // the 512-byte stack limit and the first size above the router bins.
+        constexpr std::array<std::size_t, 4> sizes {512, 496, 64, 304};
+        std::array<void*, sizes.size()> frames {};
+        for (std::size_t i = 0; i < sizes.size(); ++i) frames[i] = arena.allocate(sizes[i]);
+        for (std::size_t i = sizes.size(); i-- > 0;) arena.deallocate(frames[i], sizes[i]);
+        for (std::size_t i = 0; i < sizes.size(); ++i) {
+            const auto* expected = frames[i];
+            frames[i] = arena.allocate(sizes[i]);
+            EXPECT_EQ(expected, frames[i]);
+            static_cast<std::byte*>(frames[i])[sizes[i] - 1] = std::byte{0x5a};
+        }
+        EXPECT_EQ(1440u, arena.stats().in_use_bytes);
+        for (std::size_t i = 0; i < sizes.size(); ++i) arena.deallocate(frames[i], sizes[i]);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
     });
     EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
 }

@@ -167,7 +167,14 @@ TEST_F(router_slot_fixture, transfer_replaces_and_handles_self) {
     auto* address = destination.get();
     destination << destination;
     destination << source;
+    // Aliased move assignment must retain the router. Moving an empty owner
+    // replaces it, whereas forwarding an empty slot above was a no-op.
+    auto& alias = destination;
+    destination = std::move(alias);
     EXPECT_EQ(address, destination.get());
+    EXPECT_EQ(1, alive);
+    destination = std::move(source);
+    EXPECT_FALSE(destination);
     destination.release();
     EXPECT_EQ(0, alive);
 }
@@ -222,21 +229,24 @@ TEST_F(router_slot_fixture, forwarding_allows_immediate_source_reuse) {
 
 // Empty slots occupy a pointer and a transfer performs no arena operations.
 TEST_F(router_slot_fixture, arena_allocates_only_for_live_routers) {
-    auto& arena = ace::core::arena::get_instance();
-    const auto before = arena.stats();
-    slot_t source, middle, destination;
-    EXPECT_EQ(sizeof(void*), sizeof(slot_t));
-    EXPECT_EQ(before.op_counter, arena.stats().op_counter);
-    source = test_router{};
-    const auto installed = arena.stats();
-    EXPECT_GT(installed.in_use_bytes, before.in_use_bytes);
-    EXPECT_EQ(before.op_counter + 1, installed.op_counter);
-    middle.forward_from(source);
-    destination << middle;
-    // A replacement allocation at each level would defeat pointer forwarding.
-    EXPECT_EQ(installed.op_counter, arena.stats().op_counter);
-    destination.release();
-    EXPECT_EQ(before.in_use_bytes, arena.stats().in_use_bytes);
+    // A fresh arena keeps pending foreign returns from earlier tests out of the baseline.
+    std::thread([] {
+        auto& arena = ace::core::arena::get_instance();
+        const auto before = arena.stats();
+        slot_t source, middle, destination;
+        EXPECT_EQ(sizeof(void*), sizeof(slot_t));
+        EXPECT_EQ(before.op_counter, arena.stats().op_counter);
+        source = test_router{};
+        const auto installed = arena.stats();
+        EXPECT_GT(installed.in_use_bytes, before.in_use_bytes);
+        EXPECT_EQ(before.op_counter + 1, installed.op_counter);
+        middle.forward_from(source);
+        destination << middle;
+        // A replacement allocation at each level would defeat pointer forwarding.
+        EXPECT_EQ(installed.op_counter, arena.stats().op_counter);
+        destination.release();
+        EXPECT_EQ(before.in_use_bytes, arena.stats().in_use_bytes);
+    }).join();
 }
 
 // A failed allocation must leave the existing owner and its router intact.

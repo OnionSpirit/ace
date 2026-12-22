@@ -4,7 +4,7 @@
 
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения router_slot. Текущая
-> default-конфигурация регистрирует 669 проверок ACE, в том числе 660 GTests, две
+> default-конфигурация регистрирует 671 проверок ACE, в том числе 662 GTests, две
 > Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router size и kernel storage. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
@@ -1052,7 +1052,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 
 | Fixture source | Fixture | GTests |
 |----------------|---------|-------:|
-| `tests/arena_fixture.cpp` | `arena_fixture` | 28 |
+| `tests/arena_fixture.cpp` | `arena_fixture` | 29 |
 | `tests/backup_fixture.cpp` | `backup_fixture` | 26 |
 | `tests/base_fixture.cpp` | `base_fixture` | 19 |
 | `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 29 |
@@ -1078,7 +1078,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 9 |
 | `tests/io_hanged_fixture.cpp` | `io_hanged_fixture` | 5 |
 | `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 14 |
-| `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 15 |
+| `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 20 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 21 |
 | `tests/runner_fixture.cpp` | `runner_fixture` | 29 |
@@ -1092,15 +1092,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **660** |
+| **Итого: 40 файлов** | | **662** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **669 ACE** tests:
-660 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **671 ACE** tests:
+662 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 668 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
+capability и содержит 670 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -1866,3 +1866,41 @@ Doxygen не сообщил предупреждений по исходника
 дополнительно прошли по 20 перемешанных повторов с `taskset -c 0` и
 `taskset -c 0-1` (160/160). Для двух раннеров первая маска выключает
 активное ожидание, вторая оставляет его включённым.
+
+## Вложенный router — 2026-12-23
+
+- `arena_fixture.nested_frames_reuse_local_storage` проверяет обратный
+  порядок возврата заранее созданных фреймов и отказ на границе лимита
+  перед повторным использованием. На `82fd355` два адреса не совпадали.
+  Для смешанных размеров проверяются блоки 80, 320, 512 и 528 байт
+  с заголовком. `cached_chunk_and_concurrent_foreign_releases` заполняет
+  стек с переполнением перед завершением потока и удалённым освобождением.
+- `router_slot_fixture.transfer_replaces_and_handles_self` различает
+  самоприсваивание через move, передачу пустого slot и замену пустым slot.
+  При передаче владелец сохраняется, при замене он освобождается.
+- `router.size_contract` проверяет также создание, move-конструктор,
+  move-присваивание и уничтожение пустого slot при вычислении константы.
+  Вариант с обычным указателем и неконстантным деструктором не проходил
+  эту проверку. GCC и Clang принимают исправленный вариант.
+- `promise_traits_fixture.unbound_status_access_throws` проверяет исключение
+  `std::runtime_error` при чтении и записи без control block.
+- Два измерения backup и проверка `arena_allocates_only_for_live_routers`
+  выполняются на свежей арене потока. До изоляции после cutex с seed
+  97411 первая аллокация обрабатывала 3136 байт отложенных возвратов,
+  при воспроизведении — 448 байт. Порядок проверок и точные сравнения
+  числа выделений и занятых байтов сохранены.
+
+Выполнены `meson compile`, `meson test --suite ace --no-rebuild
+--print-errorlogs --num-processes 6`, затем `ace_tests --gtest_shuffle
+--gtest_repeat=5` через sanitized_test_runner.py. На хосте доступны
+io_uring, loopback и LSan. Отдельно повторена последовательность TSan
+с seed 97411 (662/662). В одном запуске TSan одновременно со сборкой
+`cutex_fixture.cutex_race` превысил 30 с. При повторе TSan без сборки
+этот тест занял 2,91 с с исходным таймаутом. Итоговые профили прошли
+без пропусков.
+
+| Профиль | Meson | Перемешанные GTests |
+|---|---:|---:|
+| GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 678/678 | 3310/3310 |
+| GCC 16.2.1, TSan | 670/670 | 3310/3310 |
+| Clang 23.1.7, ASan + UBSan + LSan | 671/671 | 3310/3310 |

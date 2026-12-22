@@ -25,7 +25,8 @@
 /// coroutine frames remain valid after their producer thread exits.
 /// One locally returned chunk per small size class (up to 64 bytes total)
 /// and one larger pool chunk retain their references until reuse, replacement
-/// or thread exit. Reuse observes the same memory limit and drain
+/// or thread exit. Up to 16 displaced chunks of at most 512 bytes each can
+/// be reused in LIFO order as nested frames. Reuse observes the same limit and drain
 /// cadence as a fresh allocation and never includes transient chunks.
 /// The owner drains its channel according to the utilization formula:
 ///     N = max_allocation_size / occupied_bytes
@@ -264,7 +265,12 @@ namespace ace::core {
                     return;
                 }
                 auto& cached = cache_slot(size);
-                if (cached) {
+                // Keep recently unwound frames in allocation order for the next
+                // chain. The small router bins remain independent of this stack.
+                if (cached != nullptr and size > kSmallCacheLimit and cached->_size <= kFrameCacheLimit
+                    and _frame_count < kFrameCacheDepth) {
+                    _frames[_frame_count++] = cached;
+                } else if (cached) {
                     _small_pool.deallocate(cached, cached->_size);
                     release_reference(*release, true);
                 }
@@ -287,6 +293,11 @@ namespace ace::core {
         /// @brief Releases the thread owner's lifetime reference at thread exit.
         void retire() noexcept {
             _retired = true;
+            while (_frame_count != 0) {
+                auto* frame = _frames[--_frame_count];
+                _small_pool.deallocate(frame, frame->_size);
+                release_reference(_extern_release, true);
+            }
             for (auto& cached : _cached) {
                 if (not cached) continue;
                 _small_pool.deallocate(cached, cached->_size);
@@ -374,7 +385,9 @@ namespace ace::core {
             } else {
                 auto& cached = cache_slot(total);
                 if (cached != nullptr and cached->_size == total) {
-                    auto* chunk = std::exchange(cached, nullptr);
+                    auto* chunk = cached;
+                    cached = total > kSmallCacheLimit and _frame_count != 0
+                        ? _frames[--_frame_count] : nullptr;
                     // Re-establish implicit-lifetime storage for a new payload
                     // type, as a fresh memory_resource allocation would.
                     ::new (static_cast<void*>(chunk + 1)) std::byte[total - kHeaderSize];
@@ -488,6 +501,11 @@ namespace ace::core {
         chunk_header*& cache_slot(std::size_t total) noexcept {
             return _cached[total <= kSmallCacheLimit ? total / kAlignment : 0];
         }
+
+        static constexpr std::size_t kFrameCacheLimit = 512;
+        static constexpr std::size_t kFrameCacheDepth = 16;
+        std::size_t _frame_count {}; ///< Number of cached predecessors of entry zero.
+        chunk_header* _frames[kFrameCacheDepth] {}; ///< Owner-only stack, at most 8 KiB of pooled storage.
 
         std::size_t _occupied { 0 };                                    ///< Bytes in use (pool + transient).
         std::size_t _op_counter { 0 };                                  ///< Operation counter.

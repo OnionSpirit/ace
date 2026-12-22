@@ -66,7 +66,7 @@ namespace ace::core {
             bool await_ready() override { return not home or home == runner::get(); }
             void await_suspend(auto caller) const noexcept {
                 caller.promise()._runner = home;
-                caller.promise()._roaming = false;
+                caller.promise()._flags.roaming = false;
             }
             void await_resume() const noexcept {}
         };
@@ -890,11 +890,11 @@ await_suspend(auto external_coro) {
         _l_future_observer = async_handle {_l_observer.observe()};
         _r_future_observer = async_handle {_r_observer.observe()};
         // NOTE: Posting observers
-        _l_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-        _l_observer._coroutine.promise()._observer_visit = std::same_as<l_future_t, futures::reattach>;
+        _l_observer._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
+        _l_observer._coroutine.promise()._flags.observer_visit = std::same_as<l_future_t, futures::reattach>;
         runner_ptr->attach_front(std::forward<task>(_l_observer));
-        _r_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-        _r_observer._coroutine.promise()._observer_visit = std::same_as<r_future_t, futures::reattach>;
+        _r_observer._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
+        _r_observer._coroutine.promise()._flags.observer_visit = std::same_as<r_future_t, futures::reattach>;
         runner_ptr->attach_front(std::forward<task>(_r_observer));
         // NOTE: Setting router for external waiter
         external_coro.promise()._runner_router = or_await_router {this};
@@ -970,11 +970,11 @@ await_suspend(auto external_coro) {
         _l_future_observer = async_handle {_l_observer.observe()};
         _r_future_observer = async_handle {_r_observer.observe()};
         // NOTE: Posting observers
-        _l_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-        _l_observer._coroutine.promise()._observer_visit = std::same_as<l_future_t, futures::reattach>;
+        _l_observer._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
+        _l_observer._coroutine.promise()._flags.observer_visit = std::same_as<l_future_t, futures::reattach>;
         runner_ptr->attach_front(std::forward<task>(_l_observer));
-        _r_observer._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
-        _r_observer._coroutine.promise()._observer_visit = std::same_as<r_future_t, futures::reattach>;
+        _r_observer._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
+        _r_observer._coroutine.promise()._flags.observer_visit = std::same_as<r_future_t, futures::reattach>;
         runner_ptr->attach_front(std::forward<task>(_r_observer));
         // NOTE: Setting router for external waiter
         external_coro.promise()._runner_router = and_await_router {this};
@@ -1048,9 +1048,9 @@ await_suspend(auto external_coro) {
                 // NOTE: Creating Handlers for observation tasks
                 _observers[index] = async_handle {observer_inst.observe()};
                 // NOTE: Posting observer
-                observer_inst._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+                observer_inst._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
                 using operand = std::remove_cvref_t<decltype(std::get<index>(_futures))>;
-                observer_inst._coroutine.promise()._observer_visit = std::same_as<operand, futures::reattach>;
+                observer_inst._coroutine.promise()._flags.observer_visit = std::same_as<operand, futures::reattach>;
                 runner_ptr->attach_front(std::forward<task>(observer_inst));
             }());
         }(std::make_index_sequence<sizeof...(future_ts)>{});
@@ -1125,9 +1125,9 @@ await_suspend(auto external_coro) {
                 // NOTE: Creating Handlers for observation tasks
                 _observers[index] = async_handle {observer_inst.observe()};
                 // NOTE: Posting observer
-                observer_inst._coroutine.promise()._roaming = external_coro.promise()._roaming = false;
+                observer_inst._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
                 using operand = std::remove_cvref_t<decltype(std::get<index>(_futures))>;
-                observer_inst._coroutine.promise()._observer_visit = std::same_as<operand, futures::reattach>;
+                observer_inst._coroutine.promise()._flags.observer_visit = std::same_as<operand, futures::reattach>;
                 runner_ptr->attach_front(std::forward<task>(observer_inst));
             }());
         }(std::make_index_sequence<sizeof...(future_ts)>{});

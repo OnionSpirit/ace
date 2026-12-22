@@ -70,25 +70,25 @@ TEST_F(cutex_extra_fixture, proxy_double_capture) {
     (void)release;
 }
 
-ace::task verify_double_sync(ace::cutex& cutex, bool& released) {
+ace::task verify_double_isolate(ace::cutex& cutex, bool& released) {
     auto guard = ace::guard(cutex);
-    co_await guard.sync();
-    EXPECT_THROW(static_cast<void>(guard.sync()), std::logic_error);
+    co_await guard.isolate();
+    EXPECT_THROW(static_cast<void>(guard.isolate()), std::logic_error);
     co_await guard.release();
     released = true;
 }
 
-// Verifies duplicate sync throws and leaves the original capture releasable.
-TEST_F(cutex_extra_fixture, proxy_double_sync) {
+// Verifies duplicate isolate throws and leaves the original capture releasable.
+TEST_F(cutex_extra_fixture, proxy_double_isolate) {
     bool released = false;
-    ace::schedule(verify_double_sync(cutex, released));
+    ace::schedule(verify_double_isolate(cutex, released));
     ace::run();
     EXPECT_TRUE(released);
     EXPECT_TRUE(ace::empty());
 }
 
 // Verifies that proxy destruction releases a capture for the next acquirer.
-TEST_F(cutex_extra_fixture, proxy_destructor_sync) {
+TEST_F(cutex_extra_fixture, proxy_destructor_releases_capture) {
     ace::bus<int> result;
     ace::schedule(verify_raii_release(cutex, result));
     ace::run();
@@ -120,7 +120,7 @@ struct read_roaming : ace::core::traits::future_traits<read_roaming> {
     IMPORT_FUTURE_ENV(read_roaming)
     bool value {};
     bool await_suspend(auto caller) {
-        value = caller.promise()._roaming;
+        value = caller.promise()._flags.roaming;
         return false;
     }
     bool await_resume() const { return value; }
@@ -157,10 +157,10 @@ ace::task report_queued(handoff& state) {
 ace::task roaming_sender(handoff& state) {
     state.start = ace::core::runner::get();
     co_await ace::roaming(state.original);
-    // This task cannot run on the same runner until sync() parks the sender.
+    // This task cannot run on the same runner until isolate() parks the sender.
     ace::schedule(report_queued(state), state.start);
     ace::guard guard(state.lock);
-    co_await guard.sync();
+    co_await guard.isolate();
     state.acquired = ace::core::runner::get();
     state.reported_inside = co_await ace::get_runner{};
     co_await guard.release();
@@ -175,7 +175,7 @@ ace::task spawn_sender(handoff& state) {
     state.joined = co_await child.join();
 }
 
-// The contended sync moves a spawned waiter to the owner and release restores its runner.
+// A contended isolate() moves a spawned waiter to the owner and release restores its runner.
 TEST_F(cutex_extra_fixture, roaming_with_spawn_and_cutex) {
     ace::cfg::g_config._runners_amount = 2;
     ASSERT_TRUE(ace::reload());
@@ -269,7 +269,7 @@ ace::task use_volatile_guard(ace::cutex& lock, bool& done) {
     volatile ace::guard guard(lock);
     co_await guard.capture();
     co_await guard.release();
-    co_await guard.sync();
+    co_await guard.isolate();
     co_await guard.release();
     done = true;
 }
@@ -293,7 +293,7 @@ struct cancellation {
 ace::task canceled_owner(cancellation& state, bool migrate) {
     ace::guard guard(state.lock);
     state.ready << 1;
-    if (migrate) co_await guard.sync();
+    if (migrate) co_await guard.isolate();
     else co_await guard.capture();
     state.entered = true;
     static_cast<void>(co_await state.blocked.pull());
@@ -338,7 +338,7 @@ TEST_F(cutex_extra_fixture, cancel_after_capture) {
 }
 
 // Cancellation destroys the frame before the mandatory explicit release can run.
-TEST_F(cutex_extra_fixture, cancel_sync_waiter_and_owner) {
+TEST_F(cutex_extra_fixture, cancel_isolate_waiter_and_owner) {
     for (bool queued : {true, false}) {
         cancellation state;
         ace::schedule(cancel_and_reacquire(state, queued, true));
@@ -360,7 +360,7 @@ ace::task await_sender(handoff& state, ace::task inner) {
 }
 
 // The nested task predates the runner that first awaits it.
-TEST_F(cutex_extra_fixture, nested_sync_restores_active_runner) {
+TEST_F(cutex_extra_fixture, nested_isolate_restores_active_runner) {
     ace::cfg::g_config._runners_amount = 2;
     ASSERT_TRUE(ace::reload());
     handoff state;
@@ -382,7 +382,7 @@ namespace {
 ace::promise<> check_nested_diagnostic(ace::cutex& lock, bool& caught) {
     try {
         ace::guard guard(lock);
-        co_await guard.sync();
+        co_await guard.isolate();
     } catch (const std::logic_error&) {
         caught = true;
     }
@@ -402,7 +402,7 @@ ace::task suspend_with_callback(ace::cutex& lock, bool& caught) {
 }
 
 // An eager coroutine called during teardown still exits its own scope normally.
-TEST_F(cutex_extra_fixture, teardown_keeps_nested_sync_diagnostic) {
+TEST_F(cutex_extra_fixture, teardown_keeps_nested_isolate_diagnostic) {
     bool caught = false;
     {
         auto outer = suspend_with_callback(cutex, caught);
@@ -416,7 +416,7 @@ TEST_F(cutex_extra_fixture, teardown_keeps_nested_sync_diagnostic) {
 namespace {
 ace::task wait_across_run(ace::cutex& lock, bool migrate, bool& finished) {
     ace::guard guard(lock);
-    if (migrate) co_await guard.sync();
+    if (migrate) co_await guard.isolate();
     else co_await guard.capture();
     co_await guard.release();
     finished = true;
@@ -449,13 +449,13 @@ ace::task fail_contended_registration(ace::cutex& mutex, bool migrate, bool& fai
     config._max_allocation_size = 1;
     config._breach_memory_limit = false;
     try {
-        if (migrate) co_await guard.sync();
+        if (migrate) co_await guard.isolate();
         else co_await guard.capture();
     } catch (const std::bad_alloc&) {
         failed = true;
     }
     config = saved;
-    // A failed guard must neither unlock someone else's lock nor diagnose a missed sync release.
+    // A failed guard must neither unlock someone else's lock nor diagnose a missed isolate release.
 }
 
 // A failed registration must not transfer the current owner's lock to an existing waiter.

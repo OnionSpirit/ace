@@ -4,7 +4,7 @@
 
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения router_slot. Текущая
-> default-конфигурация регистрирует 673 проверки ACE, в том числе 664 GTests, две
+> default-конфигурация регистрирует 674 проверки ACE, в том числе 665 GTests, две
 > Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router alignment и kernel storage. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
@@ -222,7 +222,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | B76 | `base_fixture.kernelic_overflow_buffer_stress`, `context_fixture.do_runner_test` | ✅ 6000 deferred I/O completions без ghost SQE; bounded standalone runner полностью дренирует service work |
 | B77 | `runner_fixture.*declined_redirect_retains_source_load`, `dispatcher_fixture.last_task_migration_completes_in_one_run`, `cutex_fixture.cutex_race` | ✅ Source load удерживается до destination publication; regular/polling migration завершается за один run |
 | B54 | `io_entity_fixture.connection_link_stalled_read_keeps_runner_responsive_and_cancels`, `connection_link_read_preserves_partial_eof_and_error_results`, `connection_link_read_preserves_runner_after_migration` | ✅ 3/3 проходят на host с доступным io_uring |
-| B11 | `cutex_fixture.missing_sync_release_is_catchable_and_unlocks` | ✅ Пропущенный release после sync даёт catchable logic_error и освобождает mutex |
+| B11 | `cutex_fixture.missing_isolate_release_is_catchable_and_unlocks` | ✅ Пропущенный release после isolate даёт catchable logic_error и освобождает mutex |
 | B47 | `queue_fixture.throwing_payload_rolls_back_enqueue`, `slab_allocation_failure_preserves_queue`, `slab_registration_failure_preserves_queue` | ✅ Construction/allocation/registration failures сохраняют очередь и допускают retry |
 | B52 | Четыре allocation-failure tests в `io_entity_fixture`, три в `timer_fixture`, два в `clock_initialization_fixture` | ✅ Direct false / awaited -ENOMEM / outcast cleanup; timeout exception, count rollback и retry первого TLS initialization |
 | B79 | `dispatcher_fixture.partial_worker_start_failure_preserves_tasks_for_retry` | ✅ Отказ второго worker не запускает задачи, retry выполняет их ровно один раз |
@@ -393,14 +393,14 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | A3 | `async_track` | track() возвращает trace ID | ✅ |
 | A4 | `async_track_dead` | track() возвращает unexpected для мёртвой корутины | ✅ |
 | A5 | `async_prefetch` | prefetch() не падает | ✅ |
-| A6 | `context_fixture.release_waiters` | Два ожидающих join регистрируются до завершения одной задачи. Двойной вызов release_waiters() будит каждого ровно один раз. До исправления async_router::redirect первый не просыпался, теперь очередь сохраняет обе регистрации. | ✅ |
+| A6 | `context_fixture.release_waiters` | Два ожидающих join регистрируются до завершения одной задачи. Двойной вызов release_waiters() будит каждого ровно один раз. До исправления promise_router::redirect первый не просыпался, теперь очередь сохраняет обе регистрации. | ✅ |
 | A7 | `context_fixture.release_router` | Повторный release_router() уничтожает установленный router ровно один раз без cancel и снова разрешает возобновление. | ✅ |
 | A8 | `context_fixture.async_destructor_with_router` | При разрушении приостановленной задачи журнал router фиксирует cancel перед единственным освобождением. | ✅ |
 | A9 | `context_fixture.async_destructor_no_router` | Приостановленная задача без router и внешних наблюдателей освобождает владеющий токен в момент разрушения кадра. | ✅ |
 | A10 | `context_fixture.await_ready_done` | Две проверки await_ready() уже завершённой задачи возвращают true без повторного запуска. | ✅ |
 | A11 | `context_fixture.await_ready_with_router` | Две проверки await_ready() не будят задачу с активным router. После release_router() задача завершается. | ✅ |
 | A12 | `context_fixture.await_ready_resumable` | Первый вызов await_ready() доводит lazy-задачу до busy-приостановки, второй завершает её. Статус проверяется через observe(). | ✅ |
-| A13 | `context_fixture.await_suspend_propagates_runner` | Созданная вне runner дочерняя задача после первой приостановки через get_runner получает runner ожидающего родителя. | ✅ |
+| A13 | `context_fixture.await_suspend_propagates_runner`, `context_fixture.nested_roaming_preserves_parent_flags` | Вложенная корутина получает runner родителя. В обратном направлении передаётся только бит roaming, остальные флаги родителя сохраняются. | ✅ |
 | A14 | `context_fixture.await_suspend_steals_router` | Освобождение router через родительскую задачу до уничтожения кадров разблокирует дочернюю. Журнал подтверждает единственного владельца. | ✅ |
 | A15 | `context_fixture.await_resume_void` | Проверены тип void и сохранение статуса finished после вызова await_resume() завершённой задачи. | ✅ |
 | A16 | `context_fixture.await_resume_typed` | Проверена передача исходного unique_ptr через await_resume() без копирования и смены адреса. | ✅ |
@@ -766,25 +766,25 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | CX1 | `try_lock_free` | try_lock() на свободном → true | ✅ |
 | CX2 | `cutex_extra_fixture.busy_without_waiter` | Повторный try_lock на занятом control возвращает false. | ✅ |
 | CX3 | `cutex_extra_fixture.fifo_channel_handoff` | До освобождения владельцем ни один из 128 ожидающих не записал результат. | ✅ |
-| CX4 | `cutex_extra_fixture.roaming_with_spawn_and_cutex` | Освобождение владельцем будит ожидающий sync на его раннере. После release задача возвращается на исходный раннер. | ✅ |
-| CX5 | `proxy_double_capture` | Повторный capture() без sync() → logic_error | ✅ |
-| CX6 | `proxy_double_sync` | Повторный sync() — no-op | ✅ |
-| CX7 | `proxy_destructor_sync` | ~proxy() вызывает sync() автоматически | ✅ |
-| CX8 | `cutex_extra_fixture.volatile_guard` | Один volatile guard поддерживает capture, sync и явное освобождение после каждого захвата. | ✅ |
-| CX9 | `cutex_extra_fixture.roaming_with_spawn_and_cutex`, `cutex_extra_fixture.nested_sync_restores_active_runner` | Действующая политика roaming разрешает перенос к владельцу при sync и восстанавливается после release. | ✅ |
+| CX4 | `cutex_extra_fixture.roaming_with_spawn_and_cutex` | Освобождение владельцем будит ожидающий isolate на его раннере. После release задача возвращается на исходный раннер. | ✅ |
+| CX5 | `proxy_double_capture` | Повторный capture() без release() → logic_error | ✅ |
+| CX6 | `proxy_double_isolate` | Повторный isolate() до release() вызывает std::logic_error | ✅ |
+| CX7 | `proxy_destructor_releases_capture` | Деструктор guard освобождает cutex после capture() | ✅ |
+| CX8 | `cutex_extra_fixture.volatile_guard` | Один volatile guard поддерживает capture, isolate и явное освобождение после каждого захвата. | ✅ |
+| CX9 | `cutex_extra_fixture.roaming_with_spawn_and_cutex`, `cutex_extra_fixture.nested_isolate_restores_active_runner` | Действующая политика roaming разрешает перенос к владельцу при isolate и восстанавливается после release. | ✅ |
 | CX10 | `cutex_extra_fixture.pending_notify` | Первый опрос пустой очереди повторяется после публикации ожидающей задачи на другом раннере. | ✅ |
-| CX11 | `cutex_extra_fixture.cancel_in_queue`, `cutex_extra_fixture.cancel_sync_waiter_and_owner` | Отменённая задача не входит в критическую секцию, а следующая успешно захватывает cutex. | ✅ |
-| CX12 | `cutex_extra_fixture.cancel_after_capture`, `cutex_extra_fixture.cancel_sync_waiter_and_owner`, `cutex_extra_fixture.teardown_keeps_nested_sync_diagnostic` | Отмена владельца, ожидающего чтения канала, уничтожает guard и позволяет следующему захвату завершиться. | ✅ |
+| CX11 | `cutex_extra_fixture.cancel_in_queue`, `cutex_extra_fixture.cancel_isolate_waiter_and_owner` | Отменённая задача не входит в критическую секцию, а следующая успешно захватывает cutex. | ✅ |
+| CX12 | `cutex_extra_fixture.cancel_after_capture`, `cutex_extra_fixture.cancel_isolate_waiter_and_owner`, `cutex_extra_fixture.teardown_keeps_nested_isolate_diagnostic` | Отмена владельца, ожидающего чтения канала, уничтожает guard и позволяет следующему захвату завершиться. | ✅ |
 | CX13 | `cutex_extra_fixture.fifo_channel_handoff` | Каждая из 128 задач передаёт владение через деструктор guard без явного release. | ✅ |
 | CX14 | `cutex_extra_fixture.fifo_channel_handoff` | 128 последовательно зарегистрированных задач входят в критическую секцию в порядке FIFO. | ✅ |
 | CX15 | `cutex_extra_fixture.busy_without_waiter` | При наличии конкуренции до регистрации узла notify возвращает false. | ✅ |
 | CX16 | `cutex_extra_fixture.notify_without_runner` | После перенаправления в очередь единственный notify с внешнего потока возвращает задачу исходному раннеру. | ✅ |
-| CX17 | `explicit_release_allows_reacquire` | Ручной release после sync позволяет повторный захват | ✅ |
+| CX17 | `explicit_release_allows_reacquire` | Явный release после capture позволяет повторный захват | ✅ |
 #### `cutex_fixture`: regression misuse contract
 
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
-| CX18 | `missing_sync_release_is_catchable_and_unlocks` | Пропущенный release после sync бросает catchable logic_error при обычном выходе и освобождает mutex | ✅ |
+| CX18 | `missing_isolate_release_is_catchable_and_unlocks` | Пропущенный release после isolate бросает catchable logic_error при обычном выходе и освобождает mutex | ✅ |
 
 ---
 
@@ -799,8 +799,8 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | SP3 | `post_uses_attach_front` | post → задача в начало очереди | ✅ |
 | SP4 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | get_runner возвращает исходный runner до reattach и целевой после возобновления на нём. | ✅ |
 | SP5 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | После выполнения только исходного runner у цели load равен 1, продолжение ещё не началось. Router меняет цель, а публикацию узла выполняет runner после redirect. | ✅ |
-| SP6 | `roaming_true` | roaming(true) → _roaming = true | ✅ |
-| SP7 | `roaming_false` | roaming(false) → _roaming = false | ✅ |
+| SP6 | `roaming_true` | roaming(true) → _flags.roaming = true | ✅ |
+| SP7 | `roaming_false` | roaming(false) → _flags.roaming = false | ✅ |
 | SP8 | `polling_true` | polling(true) → задача идёт в _service_pool | ✅ |
 | SP9 | `polling_false` | polling(false) оставляет suspended task в local pool | ✅ |
 | SP10 | `check_valued_spawn_command` | spawn valued-таски (async<int>), join → возвращает значение, spawner и spawnee на одном раннере | ✅ |
@@ -896,7 +896,7 @@ co_await/co_yield операцию (снимается при её успешн�
 | BK5 | `backup_task_payload_awaited` | task-коллбек co_await-ится до завершения (с его таймером), LIFO-смесь callable/task | ✅ |
 | BK6 | `insure_fires_when_cancelled_during_protected_await` | отмена на защищаемой co_await → страховка сработала | ✅ |
 | BK7 | `insure_dropped_after_passing_protected_await` | защищаемая co_await пройдена → страховка снята | ✅ |
-| BK8 | `insure_dropped_when_next_op_ready` | следующая операция готова синхронно (roaming) → страховка снята (механизм `_insured_prev`) | ✅ |
+| BK8 | `insure_dropped_when_next_op_ready` | следующая операция готова синхронно (roaming) → страховка снята (механизм `_flags.insured_prev`) | ✅ |
 | BK9 | `insure_replaced_by_backup` | регистрация backup вытесняет insure → при отмене только backup | ✅ |
 | BK10 | `insure_replaced_by_insure` | регистрация insure вытесняет insure → при отмене только новый | ✅ |
 | BK11 | `insure_automaton_yield_fires` | automaton: отмена на co_yield → страховка сработала | ✅ |
@@ -989,7 +989,7 @@ its thread-local protocol.
 | X3 | `cutex_extra_fixture.cancel_after_capture` | После отмены spawned-задачи join сообщает об отмене, а следующий владелец входит в критическую секцию. | ✅ |
 | X4 | `io_submission_fixture.cancel_spawned_with_recv` | В управляемом кольце проверено, что отмена после spawn и RECV адресует ASYNC_CANCEL исходному user_data. Подтверждение и завершение операции разделены, тело не продолжается, кадр освобождён. | ✅ |
 | X5 | `dispatcher_fixture.reattach_during_timeout` | Задача сначала ждёт таймер на исходном runner, переносит созданный timeout через reattach и регистрирует его на целевом runner при co_await. Проверены смена потока, место пробуждения и нижняя граница времени. Уже ожидающая таймер корутина сама вызвать reattach не может. | ✅ |
-| X6 | `cutex_extra_fixture.roaming_with_spawn_and_cutex` | Проверены runner до sync, внутри критической секции и после release, исходный roaming и результат join. | ✅ |
+| X6 | `cutex_extra_fixture.roaming_with_spawn_and_cutex` | Проверены runner до isolate, внутри критической секции и после release, исходный roaming и результат join. | ✅ |
 | X7 | `spawn_extra_fixture.polling_with_timeout` | Задача переходит в очередь сервисов, затем таймер забирает узел до истечения срока. Проверены единственная готовая задача clock, нижняя граница ожидания и возврат в polling после пробуждения. | ✅ |
 | X8 | `io_submission_fixture.or_compose_with_cancel` | Внешняя отмена после регистрации обоих наблюдателей снимает таймер, отменяет конкретный RECV и освобождает задачу без продолжения. | ✅ |
 | X9 | `and_compose_with_cancel` | spawn and channel → cancel → оба observer-а отменяются | ✅ |
@@ -1060,7 +1060,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/clock_initialization_fixture.cpp` | `clock_initialization_fixture` | 2 |
 | `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 27 |
 | `tests/console_fixture.cpp` | `console_fixture` | 9 |
-| `tests/context_fixture.cpp` | `context_fixture` | 35 |
+| `tests/context_fixture.cpp` | `context_fixture` | 36 |
 | `tests/control_block_fixture.cpp` | `control_block_fixture` | 14 |
 | `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 15 |
 | `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 23 |
@@ -1092,15 +1092,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **664** |
+| **Итого: 40 файлов** | | **665** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **673 ACE** tests:
-664 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **674 ACE** tests:
+665 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 672 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
+capability и содержит 673 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -1172,7 +1172,7 @@ test drain. После исправления targeted Meson regressions про�
 Проверка B77 (2026-08-30): до исправления `cutex_fixture.cutex_race`
 воспроизводил преждевременный возврат `run()` в 6 из 20 диагностических
 прогонов. После epoch-validation Clang 22 ASan прошёл 100 in-process повторов
-`cutex_race` + `cutex_race_resheduling` и 100 отдельных процессов
+`cutex_race` + `cutex_race_isolate` и 100 отдельных процессов
 `cutex_race`; GCC 16 TSan прошёл 20 повторов обоих сценариев без race
 diagnostics. Финальный host Clang 22 ASan Meson suite прошёл **334/334**,
 включая LSan capability и I/O tests; ещё три полных повтора прошли
@@ -1834,7 +1834,7 @@ Doxygen не сообщил предупреждений по исходника
 - `cutex_extra_fixture.unlock_between_ready_and_suspend` проверяет нулевое
   изменение счётчика операций арены, если владелец уже вышел.
   `parked_waiter_retires_router_on_source` проверяет выделение и возврат
-  памяти до пробуждения для capture и sync. На `4d8e3c6` первая проверка
+  памяти до пробуждения для capture и isolate. На `4d8e3c6` первая проверка
   обнаруживала две лишние операции, вторая — 48 удерживаемых байт.
   `busy_without_waiter` также проверяет компиляцию разбора публичного
   агрегата `cutex_control` на три компонента.
@@ -1943,3 +1943,30 @@ loopback и проверка LSan в профилях ASan не пропуска
 | GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 680/680 | 3320/3320 |
 | GCC 16.2.1, TSan | 672/672 | 3320/3320 |
 | Clang 23.1.7, ASan + UBSan + LSan | 673/673 | 3320/3320 |
+
+## Isolate и флаги promise
+
+Проверка 2026-12-23. `context_fixture.rule_selects_promise_router` проверяет
+алиасы для lazy, eager, automaton и пользовательского правила, а также
+наследование от `promise_router_handle`. Чтение результата через интерфейс
+проверяет `base_fixture.promise_router_return_value`.
+
+В `context_fixture.nested_roaming_preserves_parent_flags` дочерняя
+`async<int>` меняет roaming на двух приостановках. Родительская `task`
+сохраняет собственные значения polling и emergency. Тест проверяет размер
+флагов в один байт. В отдельной сборке с копированием всей структуры
+обе проверки соседних битов обнаружили ошибку.
+
+Проверки `isolate()` охватывают миграцию и возврат, volatile guard, отмену
+и повторный захват. `cutex_fixture.missing_isolate_release_is_catchable_and_unlocks`
+также проверяет имя операции в диагностике.
+
+Выполнены `meson compile`, `meson test --suite ace --no-rebuild --print-errorlogs
+--num-processes 6` и `ace_tests --gtest_shuffle --gtest_repeat=5` через
+`sanitized_test_runner.py` с доступом к io_uring. Пропусков нет.
+
+| Профиль | Meson | Перемешанные GTests |
+|---|---:|---:|
+| GCC 16.2.1, TSan | 673/673 | 3325/3325 |
+| Clang 23.1.7, ASan + UBSan + LSan | 674/674 | 3325/3325 |
+| GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 681/681 | 3325/3325 |

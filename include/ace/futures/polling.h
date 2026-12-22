@@ -1,8 +1,8 @@
 /**
  * @file polling.h
- * @brief Awaitable command that sets the @c _polling flag on the current promise.
+ * @brief Awaitable command that sets the @c _flags.polling flag on the current promise.
  *
- * @details A coroutine with @c _polling == true is treated as a low-priority
+ * @details A coroutine with @c _flags.polling == true is treated as a low-priority
  * background task by the runner — it is moved to @c _service_pool instead of
  * the main task pool.  Used internally by service routines and for user-level
  * polling coroutines.
@@ -19,7 +19,7 @@
 namespace ace::futures {
 
     /**
-     * @brief Awaitable command that sets the @c _polling flag on the current promise.
+     * @brief Awaitable command that sets the @c _flags.polling flag on the current promise.
      *
      * @details Non-suspending — @c await_suspend() returns @c false immediately.
      */
@@ -50,7 +50,7 @@ namespace ace::futures {
          * @return Always @c false — no suspension.
          */
         bool await_suspend(auto coroutine) {
-            coroutine.promise()._polling = _is_polling;
+            coroutine.promise()._flags.polling = _is_polling;
             return false;
         }
 

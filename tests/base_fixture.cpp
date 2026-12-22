@@ -112,7 +112,7 @@ ace::async<int> return_42() {
     co_return 42;
 }
 
-ace::task read_async_router_value(ace::bus<int>& result) {
+ace::task read_promise_router_value(ace::bus<int>& result) {
     auto inner = return_42();
     auto handle = inner.observe();
     co_await inner;
@@ -427,10 +427,10 @@ TEST_F(base_fixture, get_current_pool_outside_runner) {
     EXPECT_EQ(nullptr, pool);
 }
 
-// Verifies that async_router exposes a completed typed return value.
-TEST_F(base_fixture, async_router_return_value) {
+// Verifies that promise_router exposes a completed typed return value.
+TEST_F(base_fixture, promise_router_return_value) {
     ace::bus<int> result;
-    ace::schedule(read_async_router_value(result));
+    ace::schedule(read_promise_router_value(result));
     ace::run();
     EXPECT_TRUE(ace::empty());
 

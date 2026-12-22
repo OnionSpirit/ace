@@ -24,7 +24,7 @@
  * | Interface | Purpose |
  * |---|---|
  * | @c runner_router_handle<C> | Move a task into a future's storage and optionally cancel it. |
- * | @c async_router_handle   | Provide join / cancel access to a promise's control block. |
+ * | @c promise_router_handle   | Provide join / cancel access to a promise's control block. |
  *
  * Runner routers are owned by @c router_slot. Control routers live in the promise.
  */
@@ -96,10 +96,10 @@ namespace ace::core::traits {
      *    producer coroutine finishes.
      *  - @c cancel() — request cancellation of the producer coroutine.
      */
-    struct async_router_handle {
+    struct promise_router_handle {
 
         /** @brief Default constructor. */
-        async_router_handle() noexcept = default;
+        promise_router_handle() noexcept = default;
 
         /**
          * @brief Register an external waiter that will be notified on finish.
@@ -153,7 +153,7 @@ namespace ace::core::traits {
         virtual void destroy() noexcept = 0;
 
         /** @brief Default destructor. */
-        virtual ~async_router_handle() = default;
+        virtual ~promise_router_handle() = default;
     };
 
     namespace detail {

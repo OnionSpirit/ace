@@ -72,7 +72,7 @@ namespace ace::core {
             promise_lifecycle _status     : 8  { e_inited };         ///< Current lifecycle state of the coroutine (see @c promise_lifecycle).
             uint32_t          _frame_size : 32 { 0 };                ///< Immutable contiguous block-and-frame allocation size.
         };
-        traits::async_router_handle* _control_router { nullptr };    ///< Optional router for external join/cancel; set by @c setup_control_block().
+        traits::promise_router_handle* _control_router { nullptr };    ///< Optional router for external join/cancel; set by @c setup_control_block().
 
         /// @brief Default constructor.
         control_block() = default;

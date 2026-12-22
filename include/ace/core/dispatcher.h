@@ -422,7 +422,7 @@ namespace ace {
             }
             self._runners[self.select_runner()].attach(std::move(new_task));
         } else {
-            new_task._coroutine.promise()._roaming = false;
+            new_task._coroutine.promise()._flags.roaming = false;
             rnr->attach(std::forward<task>(new_task));
         }
     }

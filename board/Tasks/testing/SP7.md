@@ -24,5 +24,5 @@ prompt: "{{vault}}/{{file}}"
 - **Раздел:** 3.17 Управление задачами.
 - **Fixture:** `spawn_extra_fixture` (расширение).
 - **Пункт:** `SP7` — `roaming_false`.
-- **Критерий:** roaming(false) → _roaming = false.
+- **Критерий:** roaming(false) → _flags.roaming = false.
 - **Статус в архивном плане:** ✅.

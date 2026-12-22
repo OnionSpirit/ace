@@ -31,5 +31,5 @@ prompt: "{{vault}}/{{file}}"
 
 Пользователь утвердил весь план, включая новые баги.
 
-- [x] См. [[../issues/B61]]. Проверять настоящие operator>>, два независимых входа AND, готовую левую ветку OR, нескольких producers и двойной sync. Покрыто compose_extra, channel_extra и cutex_extra. См. B95.
+- [x] См. [[../issues/B61]]. Проверять настоящие operator>>, два независимых входа AND, готовую левую ветку OR, нескольких producers и двойной isolate. Покрыто compose_extra, channel_extra и cutex_extra. См. B95.
 - [x] Проверка всех 487 GTests с shuffle в одном процессе прошла 10 раз под ASan+UBSan и 3 раза под TSan на хосте с io_uring.

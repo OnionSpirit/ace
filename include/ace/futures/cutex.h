@@ -22,9 +22,9 @@
  *
  * ace::task task() {
  *     ace::guard guard(mtx);
- *     co_await guard.capture();
+ *     co_await guard.isolate();  // May migrate to the releasing runner.
  *     // critical section
- *     co_await guard.release();
+ *     co_await guard.release();  // Return to the original runner.
  * }
  * @endcode
  *
@@ -125,7 +125,7 @@ namespace ace::futures {
         bool _roaming_state {};      ///< Original roaming value of the caller, restored on resume.
 
         struct return_state {
-            core::runner* runner {}; ///< Original runner for a contended sync.
+            core::runner* runner {}; ///< Original runner for a contended isolate().
             bool roaming {};         ///< Caller policy before suspension.
             bool released {true};    ///< No acquisition in progress on the associated guard.
             bool registered {};      ///< The guard has acquired or entered the waiter queue.
@@ -134,7 +134,7 @@ namespace ace::futures {
     private:
         bool _managed {}; ///< Guard-owned reservations use the queue's own consumer lock.
         volatile return_state* _return {}; ///< Guard storage valid through acquisition.
-        bool* _caller_roaming {}; ///< Suspended caller's policy, restored on wakeup.
+        core::promise_flags* _caller_flags {}; ///< Borrowed until resume. Restore only the roaming bit.
 
         /// @brief Only a guard can provide a private control with balanced releases.
         capture_future(cutex_control& control, bool roaming, volatile return_state& state) noexcept
@@ -178,7 +178,7 @@ namespace ace::futures {
 
         /// @brief Restore the caller's migration policy once ownership transfers.
         void await_resume() {
-            if (_caller_roaming) *_caller_roaming = _roaming_state;
+            if (_caller_flags) _caller_flags->roaming = _roaming_state;
         }
 
         /// @brief Default destructor.
@@ -216,20 +216,18 @@ namespace ace::futures {
     };
 
     /**
-     * @brief RAII proxy that enforces balanced @c capture() / @c release() calls.
+     * @brief Guard for one coroutine, supporting both capture() and isolate().
      *
-     * @details The proxy prevents calling @c capture() twice without an
-     * intervening @c release(), and automatically calls @c release() on destruction.
-     *
-     * Ordinary and volatile guards support the same operations.
-     * Always await release after sync, as destruction cannot migrate a task.
+     * @details Ordinary and volatile guards reject a second acquisition until
+     * @c release(). Destruction unlocks a captured mutex. After @c isolate(),
+     * always await @c release() because a destructor cannot migrate the caller.
      * @warning Sharing a proxy between coroutines is undefined behaviour.
      */
     class cutex::proxy {
 
         cutex& _cutex;                    ///< Managed mutex.
         capture_future::return_state _return {};
-        bool _is_synced { false };     ///< Explicit release required.
+        bool _is_isolated { false };         ///< Explicit release required.
 
     public:
 
@@ -253,9 +251,9 @@ namespace ace::futures {
          */
         ACE_AWAIT_NODISCARD auto capture(this auto& self) -> capture_future {
             if (not self._return.released)
-                throw std::logic_error {"duplicated 'capture()/sync()' operation before 'release()'"};
+                throw std::logic_error {"duplicated 'capture()/isolate()' operation before 'release()'"};
             self._return.released = false;
-            self._is_synced = false;
+            self._is_isolated = false;
             return capture_future{self._cutex._control, false, self._return};
         }
 
@@ -265,17 +263,17 @@ namespace ace::futures {
          * @throws std::logic_error on duplicate acquisition.
          * @warning Await release before leaving scope. Avoid thread-local data while locked.
          */
-        ACE_AWAIT_NODISCARD auto sync(this auto& self) -> capture_future {
+        ACE_AWAIT_NODISCARD auto isolate(this auto& self) -> capture_future {
             if (not self._return.released)
-                throw std::logic_error {"duplicated 'capture()/sync()' operation before 'release()'"};
+                throw std::logic_error {"duplicated 'capture()/isolate()' operation before 'release()'"};
             self._return.released = false;
-            self._is_synced = true;
+            self._is_isolated = true;
             self._return.runner = nullptr;
             return capture_future{self._cutex._control, true, self._return};
         }
 
         /**
-         * @brief Unlock and return to the original runner after a contended sync.
+         * @brief Unlock and return to the original runner after a contended isolate().
          * @return Eager completion, also safe to await on an unlocked guard.
          */
         ACE_AWAIT_NODISCARD promise<> release(this auto& self) noexcept {
@@ -284,9 +282,9 @@ namespace ace::futures {
             if (not self._return.registered) co_return;
             self._return.registered = false;
             self._cutex.release();
-            const bool synced = self._is_synced;
-            self._is_synced = false;
-            if (synced and self._return.runner != nullptr) {
+            const bool isolated = self._is_isolated;
+            self._is_isolated = false;
+            if (isolated and self._return.runner != nullptr) {
                 const bool policy = self._return.roaming;
                 co_await ace::reattach{self._return.runner};
                 co_await roaming(policy);
@@ -297,15 +295,15 @@ namespace ace::futures {
          * @brief Unlock without migrating the task.
          * @details Forced teardown releases a guard stored directly in the suspended
          * coroutine frame without a diagnostic. Guards stored outside the frame
-         * must be explicitly released after sync before destruction.
-         * @throws std::logic_error after unlocking if normal scope exit lacked explicit sync release.
+         * must be explicitly released after isolate() before destruction.
+         * @throws std::logic_error after unlocking on normal scope exit without @c release() after @c isolate().
          * @warning A second exception during stack unwinding terminates the process.
          */
         ~proxy() noexcept(false) {
             if (_return.registered) {
                 _cutex.release();
-                if (_is_synced and not core::detail::destroying_local(this))
-                    throw std::logic_error {"manual 'release()' required on 'sync()' type of lock"};
+                if (_is_isolated and not core::detail::destroying_local(this))
+                    throw std::logic_error {"'isolate()' requires an explicit 'release()'"};
             }
         }
     };
@@ -325,7 +323,7 @@ namespace ace {
     using guard = cutex::proxy;
     /// @brief Core cutex state (user counter and the waiter queue).
     using cutex_control = futures::cutex_control;
-    /// @brief Awaitable returned by @c cutex::proxy::capture() / sync().
+    /// @brief Awaitable returned by @c cutex::proxy::capture() and @c cutex::proxy::isolate().
     using capture_future = futures::capture_future;
 }
 #endif
@@ -430,7 +428,7 @@ notify_impl(const bool managed) {
         core::runner::reattach_front(waiter_node);
 
     // NOTE: Rescheduling waiter if rescheduling allowed
-    else if (static_cast<bool>(core::runner::get()) and waiter_node->_data._coroutine.promise()._roaming) {
+    else if (static_cast<bool>(core::runner::get()) and waiter_node->_data._coroutine.promise()._flags.roaming) {
         waiter_node->_data._coroutine.promise()._runner = core::runner::get();
         core::runner::reattach_front(waiter_node);
     }
@@ -478,15 +476,15 @@ await_suspend(auto coroutine) {
         return false;
     }
     _runner = coroutine.promise()._runner;
-    _roaming_state = coroutine.promise()._roaming;
-    _caller_roaming = &coroutine.promise()._roaming;
+    _roaming_state = coroutine.promise()._flags.roaming;
+    _caller_flags = &coroutine.promise()._flags;
     if (_return != nullptr and _roaming) {
         // A nested lazy task may suspend before async::await_suspend binds its runner.
         auto active = core::runner::get();
         _return->runner = active ? active : _runner;
         _return->roaming = _roaming_state;
     }
-    coroutine.promise()._roaming = _roaming;
+    coroutine.promise()._flags.roaming = _roaming;
     return true;
 }
 

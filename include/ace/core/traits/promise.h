@@ -46,7 +46,7 @@ namespace ace::core::detail {
 
 namespace ace::core::traits {
     template <typename async_t, typename returnT, template <typename> typename promise_rule_t>
-    class async_router;
+    class promise_router;
 }
 
 namespace ace::core {
@@ -65,7 +65,7 @@ namespace ace::core {
          * @tparam promise_rule_t Coroutine rule template.
          */
         template <typename async_t, typename returnT, template <typename> typename promise_rule_t>
-        using async_router = traits::async_router<async_t, returnT, promise_rule_t>;
+        using promise_router = traits::promise_router<async_t, returnT, promise_rule_t>;
 
     private:
         /**
@@ -326,7 +326,7 @@ namespace ace::core::traits {
      * @tparam promise_rule_t Rule controlling waiter and yield support.
      */
     template <typename async_t, typename returnT, template <typename> typename promise_rule_t>
-    class async_router : public async_router_handle {
+    class promise_router : public promise_router_handle {
         using coroutine_t = typename async_t::coroutine_t;
         using promise_type = typename async_t::promise_type;
         using omni_node = typename async_t::omni_node;
@@ -338,13 +338,13 @@ namespace ace::core::traits {
     public:
 
         /// @brief Default constructor — creates an unbound router.
-        async_router() = default;
+        promise_router() = default;
 
         /**
          * @brief Bind the router to a coroutine frame.
          * @param coroutine  Coroutine whose frame address will be stored.
          */
-        explicit async_router(const coroutine_t& coroutine)
+        explicit promise_router(const coroutine_t& coroutine)
             : _address(coroutine.address()) {}
 
         /**
@@ -364,7 +364,7 @@ namespace ace::core::traits {
                 if (auto carrier = handle.promise()._carrier) {
                     // Only channel nodes retain their router until owner dequeue.
                     // Other routers may retire concurrently on a foreign runner.
-                    if (carrier.promise()._channel_parked) {
+                    if (carrier.promise()._flags.channel_parked) {
                         auto& slot = carrier.promise()._runner_router;
                         if (slot) {
                             slot->cancel();
@@ -482,7 +482,7 @@ namespace ace::core::traits {
         }
 
         /// @brief Defaulted destructor.
-        ~async_router() override = default;
+        ~promise_router() override = default;
     };
 
     /**

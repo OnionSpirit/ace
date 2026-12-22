@@ -31,10 +31,10 @@ ace::task cutex_capture_racer(ace::cutex& mtx, std::string& count, int max) {
     co_return;
 }
 
-ace::task cutex_sync_racer(ace::cutex& mtx, std::string& count, int max) {
+ace::task cutex_isolate_racer(ace::cutex& mtx, std::string& count, int max) {
     ace::guard guard(mtx);
     for (int i = 0; i < max; ++i) {
-        co_await guard.sync();
+        co_await guard.isolate();
         count = std::to_string(std::stoi(count) + 1);
         co_await guard.release();
     }
@@ -286,12 +286,12 @@ static void bm_cutex_race_capture(benchmark::State& state) {
 BENCHMARK(bm_cutex_race_capture)->Unit(benchmark::kMillisecond);
 
 // ==========================================================================
-// BM2 - cutex_race_rescheduling: contention with waiter migration
+// BM2 - cutex_race_isolate: contention with waiter migration
 // ==========================================================================
-// Matches BM1 with rescheduling enabled so waiters migrate to the releasing
+// Matches BM1 using isolate() so waiters may migrate to the releasing
 // runner to improve cache locality.
 
-static void bm_cutex_race_sync(benchmark::State& state) {
+static void bm_cutex_race_isolate(benchmark::State& state) {
     const int runners = 8;
     const int ops_per_racer = 100000;
 
@@ -301,7 +301,7 @@ static void bm_cutex_race_sync(benchmark::State& state) {
         std::string shared_cnt {"0"};
 
         for (int i = 0; i < runners; ++i)
-            ace::schedule(cutex_sync_racer(mtx, shared_cnt, ops_per_racer));
+            ace::schedule(cutex_isolate_racer(mtx, shared_cnt, ops_per_racer));
 
         ace::run();
         if (std::stoi(shared_cnt) != runners * ops_per_racer) {
@@ -312,7 +312,7 @@ static void bm_cutex_race_sync(benchmark::State& state) {
 
     state.SetItemsProcessed(state.iterations() * runners * ops_per_racer);
 }
-BENCHMARK(bm_cutex_race_sync)->Unit(benchmark::kMillisecond);
+BENCHMARK(bm_cutex_race_isolate)->Unit(benchmark::kMillisecond);
 
 // ==========================================================================
 // BM3 - timer_parallel: bulk timers on clock/hierarchical_time_wheel

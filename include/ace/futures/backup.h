@@ -36,7 +36,7 @@
  *
  * ### emergency flag
  *
- * The @c _emergency promise flag controls whether backups fire on unhandled
+ * The @c _flags.emergency promise flag controls whether backups fire on unhandled
  * exceptions (@c e_failed).  Its default comes from
  * @c ace::cfg::g_config._emergency_default (@c true); @c co_await emergency(false)
  * disables firing on exceptions for the calling coroutine.  Cancellation
@@ -169,10 +169,10 @@ namespace ace::futures {
     };
 
     /**
-     * @brief Awaitable command that toggles the @c _emergency flag.
+     * @brief Awaitable command that toggles the @c _flags.emergency flag.
      *
      * @details Mirrors @c roaming: sets the flag on the calling promise and
-     * never suspends.  When @c _emergency is @c true (default from
+     * never suspends.  When @c _flags.emergency is @c true (default from
      * @c ace::cfg::g_config._emergency_default) backup callbacks fire on
      * unhandled exceptions as well as on cancellation.
      */
@@ -205,7 +205,7 @@ namespace ace::futures {
          * @return Always @c false — no suspension.
          */
         bool await_suspend(auto coroutine) {
-            coroutine.promise()._emergency = _emergency;
+            coroutine.promise()._flags.emergency = _emergency;
             return false;
         }
 
@@ -293,11 +293,11 @@ template <typename returnT, template <typename> typename promise_rule_t>
 requires ace::core::is_rule<promise_rule_t>
 void ace::core::async<returnT, promise_rule_t>::promise_type::register_backup(ace::core::backup_record record) {
     // NOTE: A new registration discards the pending one-shot insure
-    if (promise_locals::_insured) {
+    if (promise_locals::_flags.insured) {
         promise_locals::_backups.pop();
-        promise_locals::_insured = false;
+        promise_locals::_flags.insured = false;
     }
-    promise_locals::_insured_prev = false;
+    promise_locals::_flags.insured_prev = false;
     promise_locals::_backups.push(std::move(record));
 }
 
@@ -306,7 +306,7 @@ template <typename returnT, template <typename> typename promise_rule_t>
 requires ace::core::is_rule<promise_rule_t>
 void ace::core::async<returnT, promise_rule_t>::promise_type::register_insure(ace::core::backup_record record) {
     register_backup(std::move(record));
-    promise_locals::_insured = true;
+    promise_locals::_flags.insured = true;
 }
 
 

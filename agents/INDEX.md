@@ -124,6 +124,15 @@ runner/router state, waiters, lifecycle status, roaming/polling flags и return 
 yield storage. `initial_suspend()` делегирует `Rule::initial_result()`, а
 `final_suspend()` сохраняет frame до корректного освобождения observers.
 
+В `mandatory_locals` хранится одна структура `promise_flags _flags`.
+Битовые поля `roaming`, `polling`, `insured`, `insured_prev`, `observer_visit`
+и `channel_parked` изначально сброшены. Значение `emergency` считывается из
+`cfg::g_config._emergency_default` при создании каждого фрейма. Все биты
+разделяют одну область памяти. Передача узла между раннерами сериализует
+доступ, одновременная запись разных битов не поддерживается.
+Вложенная корутина и `capture_future` заимствуют указатель на флаги
+приостановленного вызывающего кода и записывают только `roaming`.
+
 ### Automaton
 
 `automaton_rule::initial_result()` возвращает `std::suspend_always`: automaton не
@@ -162,7 +171,7 @@ ace::task consume_sequence() {
 `_yield_waiter` и возвращает owning node runner-у для cleanup (B85).
 Следующее значение и сам automaton остаются доступны; повторная отмена без
 новой регистрации не возвращает узел повторно. Определение
-`async_router::cancel_yield()` находится в `runner.h`, где доступен `reattach()`.
+`promise_router::cancel_yield()` находится в `runner.h`, где доступен `reattach()`.
 
 ### Lifecycle и control block
 
@@ -307,16 +316,16 @@ O(1) и при необходимости передаёт пробуждени�
 
 `include/ace/futures/cutex.h` реализует cooperative userspace mutex. Fast path -
 atomic counter без syscall; slow path помещает suspended task в roaming MPSC
-queue. `cutex::proxy` обеспечивает RAII, `capture()` сохраняет runner, а `sync()`
+queue. `cutex::proxy` обеспечивает RAII, `capture()` сохраняет runner, а `isolate()`
 разрешает migration к runner владельца. Ожидание временно задаёт политику
-roaming, при возобновлении восстанавливается исходное значение. После sync
-нужно дождаться release для возврата на исходный runner. Для вложенной
+roaming, при возобновлении восстанавливается исходное значение. После `isolate()`
+нужно дождаться `release()` для возврата на исходный runner. Для вложенной
 lazy-задачи адрес активного runner доступен до привязки promise.
 При внешнем уведомлении без runner сохраняется адрес ожидающего.
 При принудительном уничтожении приостановленного фрейма обе точки destroy
 используют `detail::destroy_frame`. Для локального guard проверяются границы
 уничтожаемого фрейма. Вложенная eager-корутина сохраняет обычную диагностику
-пропущенного release. После sync guard вне уничтожаемого фрейма требует явного
+пропущенного release. После `isolate()` guard вне уничтожаемого фрейма требует явного
 release до уничтожения, в том числе при косвенном владении через unique_ptr.
 
 Свободный cutex захватывается одним CAS без выделения router. Если владелец
@@ -331,7 +340,7 @@ runner до увеличения счётчика. Если cutex уже сво�
 Для отдельного `cutex_control` сохранена секция под `atomic_flag`, поскольку
 низкоуровневый `notify()` допускает вызов без парного захвата.
 Отказ арены или уничтожение до redirect не освобождает чужой захват.
-Обычный unlock больше не создаёт задачу для `pending_notify()`. После `sync()` обязателен ручной `release()`:
+Обычный unlock больше не создаёт задачу для `pending_notify()`. После `isolate()` обязателен ручной `release()`:
 деструктор `noexcept(false)` сначала освобождает cutex, затем сообщает
 `std::logic_error`, если release пропущен. При обычном выходе исключение можно
 перехватить; бросать его во время раскрутки другого исключения небезопасно (B11).
@@ -534,8 +543,9 @@ promise создаёт очередь в арене через `allocate_shared`
 Повторные join используют ту же очередь. При отказе выделить очередь
 join сообщает `std::bad_alloc` через await_resume. Для передачи router
 этот `shared_ptr` не нужен и не копируется.
-Control-block router определяется в
-`traits/promise.h` и предоставляется через coroutine rule.
+Реализация `traits::promise_router` в `traits/promise.h` наследует
+`traits::promise_router_handle`. Правило предоставляет шаблонный алиас
+`promise_router`, а `async<T, Rule>::promise_router` выбирает его специализацию.
 
 ### Сигналы
 
@@ -756,7 +766,7 @@ Source остаётся пустым и пригодным к повторном
 | `include/ace/ace.h` | Основной aggregate include и короткие aliases. |
 | `include/ace/core/entry.h` | `co_main`, entry result, config initialization. |
 | `include/ace/core/config.h` | Глобальная и compile-time конфигурация. |
-| `include/ace/core/async.h` | `async`, `promise`, `automaton`, `task`, promise type и alias async router. |
+| `include/ace/core/async.h` | `async`, `promise`, `automaton`, `task`, promise type и алиас `promise_router`. |
 | `include/ace/core/generator.h` | Синхронный range generator на базе `std::generator`. |
 | `include/ace/core/async_handle.h` | Spawn handles, join/ping handlers и routers. |
 | `include/ace/core/control.h` | Control block, lifecycle и observer handle. |
@@ -792,14 +802,14 @@ Source остаётся пустым и пригодным к повторном
 
 ### Текущая карта
 
-Test executable собирается из `tests/main.cpp`, `tests/environment.h` и **37
+Test executable собирается из `tests/main.cpp`, `tests/environment.h` и **40
 fixture source files**:
 
 ```text
 arena_fixture.cpp              backup_fixture.cpp
 base_fixture.cpp               channel_extra_fixture.cpp
 channel_fixture.cpp            clock_initialization_fixture.cpp
-compose_extra_fixture.cpp
+compose_extra_fixture.cpp      frame_alignment_fixture.cpp
 console_fixture.cpp            context_fixture.cpp
 control_block_fixture.cpp      cross_mechanic_fixture.cpp
 cutex_extra_fixture.cpp        cutex_fixture.cpp
@@ -807,7 +817,8 @@ dispatcher_fixture.cpp         fs_fixture.cpp
 future_traits_fixture.cpp      get_runner_fixture.cpp
 id_alloc_fixture.cpp           io_any_fixture.cpp
 io_buffer_fixture.cpp          io_entity_fixture.cpp
-io_hanged_fixture.cpp
+io_hanged_fixture.cpp          io_submission_fixture.cpp
+kernel_storage_fixture.cpp
 nukes_alignment_fixture.cpp   nukes_concurrency_fixture.cpp
 omniptr_fixture.cpp            promise_traits_fixture.cpp
 queue_fixture.cpp              router_slot_fixture.cpp
@@ -822,8 +833,8 @@ yield_fixture.cpp
 Fixture classes и helper coroutine functions объявляются в
 `tests/environment.h`; каждый fixture source содержит относящиеся к нему
 `TEST`/`TEST_F`. Общие fault-injection scopes находятся в
-`tests/allocation_failure.h`. Текущая source inventory - **400 Google Test**. Meson discover
-mode регистрирует каждый GTest отдельным процессом с точным `--gtest_filter`.
+`tests/allocation_failure.h`. Всего [665 тестов Google Test](TESTING.md#карта-fixture-классов-итоговая).
+Meson регистрирует каждый GTest отдельным процессом с точным `--gtest_filter`.
 
 Помимо source GTests, стандартная конфигурация регистрирует tooling tests:
 
@@ -835,7 +846,9 @@ mode регистрирует каждый GTest отдельным процес
   в ptrace-ограниченном environment;
 - `ace_entry.fallback` добавляется при включённом weak-entry mode.
 
-### Текущий результат
+### Результаты проверок
+
+Актуальные результаты приведены в [журнале проверок](TESTING.md#isolate-и-флаги-promise).
 
 Проверка 2026-09-21 после исправлений TLS clock/cancel: Clang 22
 ASan+UBSan/LSan host Meson suite прошёл **348/348** (344 GTests и четыре

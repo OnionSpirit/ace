@@ -24,5 +24,5 @@ prompt: "{{vault}}/{{file}}"
 - **Раздел:** 3.21 futures/backup.h — backup / insure / emergency (добавлен).
 - **Fixture:** `backup_fixture` (добавлен).
 - **Пункт:** `BK8` — `insure_dropped_when_next_op_ready`.
-- **Критерий:** следующая операция готова синхронно (roaming) → страховка снята (механизм `_insured_prev`).
+- **Критерий:** следующая операция готова синхронно (roaming) → страховка снята (механизм `_flags.insured_prev`).
 - **Статус в архивном плане:** ✅.

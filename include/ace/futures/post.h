@@ -7,7 +7,7 @@
  *
  *  1. <b>Same runner</b> — the new task is attached to the *same* runner as the
  *     calling coroutine (no cross-runner transfer).
- *  2. <b>No roaming</b> — both the poster and the posted task have @c _roaming
+ *  2. <b>No roaming</b> — both the poster and the posted task have @c _flags.roaming
  *     set to @c false, preventing the balancer from migrating either.
  *
  * The @c await_suspend() returns @c true, so the posting coroutine suspends
@@ -79,7 +79,7 @@ namespace ace::futures {
          */
         bool await_suspend(auto coroutine) {
             auto* runner_ptr = coroutine.promise()._runner.template as<core::runner>();
-            _task._coroutine.promise()._roaming = coroutine.promise()._roaming = false;
+            _task._coroutine.promise()._flags.roaming = coroutine.promise()._flags.roaming = false;
             runner_ptr->attach_front(std::forward<async_t>(_task));
             return true;
         }

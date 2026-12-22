@@ -122,7 +122,7 @@ struct ACE_FUTURE_REATTACH_SPACE reattach_router : runner_router {
      * @param node Task node being migrated.
      */
     bool redirect(omni_node node) override {
-        if (node->_data._coroutine.promise()._observer_visit) {
+        if (node->_data._coroutine.promise()._flags.observer_visit) {
             // No user continuation runs on the target for a bare composition
             // operand. Keep cancellation and completion on the parent runner.
             target_runner->visit(node);

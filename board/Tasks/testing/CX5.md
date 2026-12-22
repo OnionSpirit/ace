@@ -24,5 +24,5 @@ prompt: "{{vault}}/{{file}}"
 - **Раздел:** 3.16 futures/cutex.h.
 - **Fixture:** `cutex_extra_fixture` (расширение).
 - **Пункт:** `CX5` — `proxy_double_capture`.
-- **Критерий:** Повторный capture() без sync() → logic_error.
+- **Критерий:** Повторный capture() без release() → logic_error.
 - **Статус в архивном плане:** ✅.

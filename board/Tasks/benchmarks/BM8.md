@@ -91,3 +91,7 @@ Baseline `5949f7f`, итоговая оптимизированная верси
 ## Schedule и владение router — 2026-12-23
 
 Проверены spawn/join и вложенные вызовы на глубинах 0, 3 и 16. Сравнены shared_ptr и unique_ptr очереди, в итоговой версии сохранён shared_ptr. [Измерения](../../../agents/BENCHMARKS.md#schedule-и-владение-router--2026-12-23).
+
+## Isolate и флаги promise
+
+Сравнение с `ae5f22c` для spawn/join и вложенные корутины выполнено в двух порядках запуска по пять повторов. [Результаты](../../../agents/BENCHMARKS.md#isolate-и-флаги-promise).

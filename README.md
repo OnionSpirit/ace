@@ -127,6 +127,7 @@ Start with `ace/ace.h`, then include extension headers:
 #include <ace/futures/channel.h>
 #include <ace/futures/cutex.h>
 #include <ace/futures/polling.h>
+#include <ace/futures/roaming.h>
 #include <ace/futures/timeout.h>
 #include <ace/net.h>
 ```
@@ -373,6 +374,12 @@ path. Calling `slot.release()` destroys the router immediately.
 `auto owner = slot.reset()` detaches it until the returned owner is destroyed.
 Discarding the return value releases the router at the end of the expression.
 
+Custom coroutine rules expose the control router as `promise_router`.
+The alias `ace::async<T, Rule>::promise_router` selects the implementation
+of `ace::core::traits::promise_router_handle` for join, cancellation and yield.
+The promise stores its scheduling and backup flags in `_flags`. Prefer the
+`ace::roaming`, `ace::polling` and `ace::emergency` commands to change policy.
+
 Rebuild all translation units and the entry library together after this layout
 change. The redundant `promise_type::_locals` member was removed. Extensions
 that used `handle.promise()._locals._runner` should use
@@ -401,9 +408,7 @@ the current thread's `io_uring` controller. Channels and `cutex` maintain waiter
 queues. `ace::reattach()` can move a suspended coroutine to another runner.
 During a contended `cutex` acquisition the registering runner frees the
 temporary router before publishing the waiter. The queued node keeps the
-coroutine alive. A guard acquired with `co_await guard.sync()` can resume on
-the releasing runner. Use `co_await guard.release()` to return to the original
-runner before leaving the guard's scope.
+coroutine alive.
 
 When multiple tasks await the same ordinary task through `join()`, completion
 wakes each registered waiter. Keep handle operations serialized on the owning
@@ -413,17 +418,18 @@ and can be retried. Awaited I/O reports a router allocation failure as
 `-ENOMEM` before submitting a request. A relative timer whose deadline
 exceeds the millisecond timeline raises `std::overflow_error`.
 
-Use one `ace::guard guard(mutex)` per coroutine. With `co_await guard.capture()`,
+Use one `ace::guard guard(mutex)` per coroutine. A second acquisition before
+release throws `std::logic_error`. With `co_await guard.capture()`,
 the waiter stays on its runner and scope exit unlocks the mutex. A contended
-`co_await guard.sync()` can move the task to the releasing runner. Always use
-`co_await guard.release()` after `sync()` to return to the original runner.
+`co_await guard.isolate()` can move the task to the releasing runner. Always use
+`co_await guard.release()` after `isolate()` to return to the original runner.
 Avoid thread-local references across migration. Ordinary and volatile guards
 support both forms. Cancellation destroys a guard stored directly in the
-coroutine frame without reporting a missing release. After `sync()`, a guard
+coroutine frame without reporting a missing release. After `isolate()`, a guard
 stored outside that frame must be explicitly released before destruction.
 Otherwise its destructor unlocks the mutex and throws `std::logic_error`;
 destruction through a `noexcept` owner such as `std::unique_ptr` terminates.
-On normal scope exit, a missing release after `sync()` also unlocks the mutex
+On normal scope exit, a missing release after `isolate()` also unlocks the mutex
 and throws `std::logic_error`.
 
 The thread-local clock samples `std::chrono::steady_clock` once when a timer is

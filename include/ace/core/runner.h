@@ -169,7 +169,7 @@ namespace ace::core {
          */
         static void park_channel(omni_node node) noexcept {
             ++node->_data._coroutine.promise()._runner.as<runner>()->_parked_channels;
-            node->_data._coroutine.promise()._channel_parked = true;
+            node->_data._coroutine.promise()._flags.channel_parked = true;
         }
 
         /**
@@ -689,7 +689,7 @@ namespace ace::core {
 
 
     template<typename async_t, typename returnT, template <typename> typename promise_rule_t>
-    bool traits::async_router<async_t, returnT, promise_rule_t>::cancel_yield() noexcept {
+    bool traits::promise_router<async_t, returnT, promise_rule_t>::cancel_yield() noexcept {
         if constexpr (is_automaton_rule<promise_rule_t>) {
             if (not _address) return false;
             auto handle = coroutine_t::from_address(_address);
@@ -784,15 +784,15 @@ namespace ace::core {
             head->_data.prefetch();
 
         auto& promise = task_unit->_data._coroutine.promise();
-        if (promise._observer_visit and promise._runner.as<runner>() != this) [[unlikely]] {
+        if (promise._flags.observer_visit and promise._runner.as<runner>() != this) [[unlikely]] {
             // Cancellation may be running on the origin. Do not inspect status
             // or release its router here. Only the queue node changes hands.
             reattach_impl(task_unit, current_runner_ptr, true);
             release_runnable();
             return true;
         }
-        if (promise._channel_parked) {
-            promise._channel_parked = false;
+        if (promise._flags.channel_parked) {
+            promise._flags.channel_parked = false;
             --_parked_channels;
             task_unit->_data.release_router();
         }
@@ -836,7 +836,7 @@ namespace ace::core {
         }
 
         // NOTE: If task is a service unit then placing it to the service pool
-        if (task_unit->_data._coroutine.promise()._polling) {
+        if (task_unit->_data._coroutine.promise()._flags.polling) {
             _service_pool.push_node(task_unit);
             return true;
         }

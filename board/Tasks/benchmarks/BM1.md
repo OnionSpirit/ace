@@ -68,3 +68,7 @@ Baseline `5949f7f`, итоговая оптимизированная верси
 ## Schedule и владение router — 2026-12-23
 
 Повторно измерен cutex capture при распределении возвратов между стеками. [Измерения](../../../agents/BENCHMARKS.md#schedule-и-владение-router--2026-12-23).
+
+## Isolate и флаги promise
+
+Сравнение с `ae5f22c` для capture выполнено в двух порядках запуска по пять повторов. [Результаты](../../../agents/BENCHMARKS.md#isolate-и-флаги-promise).

@@ -7,6 +7,8 @@
 
 #include <ace/console.h>
 #include <ace/futures/get_runner.h>
+#include <ace/futures/polling.h>
+#include <ace/futures/roaming.h>
 
 namespace {
 
@@ -511,8 +513,8 @@ ace::task consume_custom_rule(int& result) {
     result = co_await value;
 }
 
-// Verifies built-in and custom rules provide the existing public control-router type.
-TEST_F(context_fixture, rule_selects_control_router) {
+// Built-in and custom rules select a promise router implementing the control block interface.
+TEST_F(context_fixture, rule_selects_promise_router) {
     using lazy = ace::async<int>;
     using eager = ace::promise<int>;
     using yielding = ace::automaton<int>;
@@ -525,14 +527,15 @@ TEST_F(context_fixture, rule_selects_control_router) {
     static_assert(compact.operator()<lazy>());
     static_assert(compact.operator()<eager>());
     static_assert(compact.operator()<yielding>());
-    static_assert(std::same_as<lazy::async_router,
-        lazy::rule_t::async_router<lazy, int, ace::core::lazy_rule>>);
-    static_assert(std::same_as<eager::async_router,
-        eager::rule_t::async_router<eager, int, ace::core::eager_rule>>);
-    static_assert(std::same_as<yielding::async_router,
-        yielding::rule_t::async_router<yielding, int, ace::core::automaton_rule>>);
-    static_assert(std::same_as<custom_eager_async::async_router,
-        custom_eager_async::rule_t::async_router<custom_eager_async, int, custom_eager_rule>>);
+    static_assert(std::derived_from<lazy::promise_router, ace::core::traits::promise_router_handle>);
+    static_assert(std::same_as<lazy::promise_router,
+        lazy::rule_t::promise_router<lazy, int, ace::core::lazy_rule>>);
+    static_assert(std::same_as<eager::promise_router,
+        eager::rule_t::promise_router<eager, int, ace::core::eager_rule>>);
+    static_assert(std::same_as<yielding::promise_router,
+        yielding::rule_t::promise_router<yielding, int, ace::core::automaton_rule>>);
+    static_assert(std::same_as<custom_eager_async::promise_router,
+        custom_eager_async::rule_t::promise_router<custom_eager_async, int, custom_eager_rule>>);
 
     int result = 0;
     ace::schedule(consume_custom_rule(result));
@@ -545,6 +548,37 @@ TEST_F(context_fixture, rule_selects_control_router) {
 } // namespace
 
 namespace {
+// Each suspension propagates only roaming from a typed child to its void parent.
+TEST_F(context_fixture, nested_roaming_preserves_parent_flags) {
+    static_assert(sizeof(ace::task::mandatory_locals::_flags) == 1);
+    auto child = []() -> ace::async<int> {
+        co_await ace::emergency{true};
+        co_await ace::roaming{true};
+        co_await ace::suspend{};
+        co_await ace::roaming{false};
+        co_await ace::suspend{};
+        co_return 42;
+    };
+    auto parent = [](ace::async<int> inner, int& result) -> ace::task {
+        co_await ace::polling{true};
+        co_await ace::emergency{false};
+        result = co_await std::move(inner);
+    };
+    int result = 0;
+    auto outer = parent(child(), result);
+    const auto& flags = outer._coroutine.promise()._flags;
+    for (bool expected : {true, false}) {
+        outer.awake();
+        ASSERT_TRUE(outer.is_exist());
+        // Polling and emergency deliberately differ between the two frames.
+        EXPECT_EQ(expected, flags.roaming);
+        EXPECT_TRUE(flags.polling);
+        EXPECT_FALSE(flags.emergency);
+    }
+    outer.awake();
+    EXPECT_EQ(result, 42);
+}
+
 // Three nested frames can forward, release and register another router before completion.
 TEST_F(context_fixture, nested_router_forwarding_reregisters) {
     events log;

@@ -9,7 +9,7 @@ source_document: "agents/TESTING.md"
 source_line: 776
 ---
 
-# CX7. `proxy_destructor_sync`
+# CX7. `proxy_destructor_releases_capture`
 
 ```dispatch
 label: Выполнить следующую фазу
@@ -23,6 +23,6 @@ prompt: "{{vault}}/{{file}}"
 
 - **Раздел:** 3.16 futures/cutex.h.
 - **Fixture:** `cutex_extra_fixture` (расширение).
-- **Пункт:** `CX7` — `proxy_destructor_sync`.
-- **Критерий:** ~proxy() вызывает sync() автоматически.
+- **Пункт:** `CX7` — `proxy_destructor_releases_capture`.
+- **Критерий:** Деструктор guard освобождает cutex после capture().
 - **Статус в архивном плане:** ✅.

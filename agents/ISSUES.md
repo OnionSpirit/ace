@@ -43,7 +43,7 @@
   сообщает 355 bytes в пяти allocations (213 direct + 142 indirect).
   Полный Clang ASan+LSan suite: 363 OK / 1 FAIL. Одновременно выполнялся
   полный TSan suite, прошедший 363/363.
-- **Причина:** `async_router::cancel_yield()` сбрасывал owning waiter node
+- **Причина:** `promise_router::cancel_yield()` сбрасывал owning waiter node
   без возврата runner-у. Связь с membership failure B82 не доказана:
   здесь membership assertion прошёл, сбой обнаружен только LSan.
 - **Проверка:** `/tmp/ace-b84-host-clang-tests.log`; повторить ASan+LSan
@@ -207,15 +207,15 @@
 - **Статус:** Решено; контракт проверен 2026-09-21.
 - **Приоритет:** Низкий.
 - **Файл:** `include/ace/futures/cutex.h` (`cutex::proxy::~proxy`).
-- **Исходный симптом:** при `sync()`-захвате без ручного `release()` деструктор
+- **Исходный симптом:** при `isolate()`-захвате без ручного `release()` деструктор
   бросал `std::logic_error` из неявного `noexcept`, вызывая `std::terminate()`.
 - **Решение:** деструктор явно объявлен `noexcept(false)`, сначала освобождает
   cutex, затем сообщает о пропущенном ручном `release()`. Этот существующий
-  контракт сохранён и закреплён регресс-тестом; release после `sync()` обязателен.
+  контракт сохранён и закреплён регресс-тестом; release после `isolate()` обязателен.
 - **Ограничение:** ошибка misuse при раскрутке другого исключения по-прежнему
   может вызвать `std::terminate`; тест подтверждает catchable diagnostic при
   обычном выходе из scope, а не разрешает пропускать release при unwinding.
-- **Проверка:** `cutex_fixture.missing_sync_release_is_catchable_and_unlocks`
+- **Проверка:** `cutex_fixture.missing_isolate_release_is_catchable_and_unlocks`
   перехватывает `std::logic_error` внутри корутины и повторно захватывает mutex.
   Прошёл в полном Clang 22 ASan+UBSan/LSan suite и десяти shuffled повторах.
 
@@ -1031,13 +1031,13 @@
   `operator>>`; `or_await_left_wins` принимает победу любой ветки при 10 ms против
   2000 ms; `and_await_both_succeed` использует одинаковые timers и marker после
   await не доказывает ожидание обеих веток; `mpsc_channel` имеет одного producer
-  и проверяет только сумму; `proxy_double_sync` дважды вызывает `release()`, а не
-  `sync()`. Все эти тесты проходят в свежей GCC/ASan-сборке.
+  и проверяет только сумму; `proxy_double_isolate` дважды вызывает `release()`, а не
+  `isolate()`. Все эти тесты проходят в свежей GCC/ASan-сборке.
 - **Предлагаемое решение:** заменить каждый сценарием через фактический публичный
   API и наблюдаемое различающее поведение. Не переименовывать тест под текущую
   слабую проверку, если заявленная возможность должна поддерживаться.
 - **Проверка решения:** regressions должны быть mutation-sensitive: удаление
-  tested operator/второй branch/одного producer/второго sync обязано приводить к
+  tested operator/второй branch/одного producer/второго isolate обязано приводить к
   failure. Для async ordering использовать barrier/channels, а не только wall
   clock; обновить fixture map и статусы в `agents/TESTING.md`.
 
@@ -1506,7 +1506,7 @@
 | T1 | `include/ace/futures/channel.h` | Решено B75: channel cancel сохраняет node-wise drain, чтобы гарантированно reattach собственный in-place router последним. |
 | T2 | `include/ace/core/async.h:55` | Перенести yield operation в generator. |
 | T3 | `include/ace/core/dispatcher.h:295` | Вернуть отложенную логику после появления spawn groups. |
-| T4 | `include/ace/core/traits/promise.h:73` | Перенести async routers в rules. |
+| T4 | `include/ace/core/traits/promise.h:73` | Перенести promise routers в rules. |
 | T5 | `include/ace/core/runner.h:89` | Найти способ сохранить важную валидацию без предупреждения компилятора. |
 | T6 | `include/ace/core/runner.h:193` | Добавить поддержку automaton. |
 | T7 | `include/ace/core/runner.h:203` | Добавить поддержку automaton во втором пути attach/carrier. |
@@ -2055,7 +2055,7 @@ socket FD. Тесты на реальном io_uring и сравнение BM21/
 
 ### B99. Повторный `join` теряет ранее зарегистрированных ожидающих
 
-В `include/ace/core/async.h` метод `async_router::redirect()` каждый раз создавал новую очередь. При двух ожидающих на одной задаче `release_waiters()` возвращал на runner только последнего.
+В `include/ace/core/async.h` метод `promise_router::redirect()` каждый раз создавал новую очередь. При двух ожидающих на одной задаче `release_waiters()` возвращал на runner только последнего.
 
 [Карточка](../board/Tasks/issues/B99.md).
 
@@ -2071,15 +2071,15 @@ socket FD. Тесты на реальном io_uring и сравнение BM21/
 
 [Карточка](../board/Tasks/issues/B101.md).
 
-### B102. `cutex::proxy::release()` теряет исходный runner и режим roaming после `sync()`
+### B102. `cutex::proxy::release()` теряет исходный runner и режим roaming после `isolate()`
 
-В `include/ace/futures/cutex.h` метод `sync()` копировал исходный runner и режим roaming до их записи в `capture_future::await_suspend()`. При конкуренции задача после освобождения cutex могла остаться на runner владельца.
+В `include/ace/futures/cutex.h` метод `isolate()` копировал исходный runner и режим roaming до их записи в `capture_future::await_suspend()`. При конкуренции задача после освобождения cutex могла остаться на runner владельца.
 
 [Карточка](../board/Tasks/issues/B102.md).
 
 ### B103. Объявленный в документации `volatile ace::guard` не поддерживает операции захвата и освобождения
 
-В `include/ace/futures/cutex.h` документация предлагала объявлять `volatile ace::guard`, но вызовы `capture()`, `sync()` и `release()` для него не компилировались.
+В `include/ace/futures/cutex.h` документация предлагала объявлять `volatile ace::guard`, но вызовы `capture()`, `isolate()` и `release()` для него не компилировались.
 
 [Карточка](../board/Tasks/issues/B103.md).
 
@@ -2089,7 +2089,7 @@ socket FD. Тесты на реальном io_uring и сравнение BM21/
 
 [Карточка](../board/Tasks/issues/B104.md).
 
-### B105. Диагностика пропущенного release при отмене sync
+### B105. Диагностика пропущенного release при отмене isolate
 
 При уничтожении приостановленной корутины деструктор guard в `include/ace/futures/cutex.h` бросал исключение из-за недостижимого ручного release. GCC сообщал об ошибке через `unhandled_exception()` при штатной отмене.
 
@@ -2138,7 +2138,7 @@ compose. Явный reattach в AND/OR теперь отделяет посещ�
 
 После перехода на аренный [router_slot](../board/Tasks/todo/T9.md)
 ожидающий cutex удерживал router до пробуждения. При миграции по
-[`sync()`](../board/Tasks/issues/B102.md) освобождение могло попасть на
+[`isolate()`](../board/Tasks/issues/B102.md) освобождение могло попасть на
 другой поток. Теперь регистрирующий runner возвращает память в арену
 до постановки узла в очередь. Возврат на исходный runner при release
 и восстановление roaming сохранены. Для коротких переходов между

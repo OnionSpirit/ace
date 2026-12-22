@@ -19,7 +19,7 @@ struct roaming_probe : ace::core::traits::future_traits<roaming_probe> {
     IMPORT_FUTURE_ENV(roaming_probe)
 
     bool await_suspend(auto coroutine) {
-        observed = coroutine.promise()._roaming;
+        observed = coroutine.promise()._flags.roaming;
         return false;
     }
     bool await_resume() const noexcept { return observed; }

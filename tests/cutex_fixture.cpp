@@ -40,10 +40,10 @@ struct cutex_fixture : base_fixture {
         ace::println("'racer' finished");
     }
 
-    ace::task sync_racer(const int max, std::string& counter) {
+    ace::task isolate_racer(const int max, std::string& counter) {
         ace::guard crx(_cutex);
         for (volatile int i = 0; i < max; i = i + 1) {
-            co_await crx.sync();
+            co_await crx.isolate();
             counter = std::to_string(std::stoi(counter) + 1);
             co_await crx.release();
             co_await crx.release();
@@ -136,15 +136,15 @@ TEST_F(cutex_fixture, cutex_race) {
     ASSERT_EQ(std::stoi(shared_cnt), max_ * _runners);
 }
 
-// Verifies mutual exclusion when sync() permits waiter migration between runners.
-TEST_F(cutex_fixture, cutex_race_resheduling) {
+// Verifies mutual exclusion when isolate() permits waiter migration between runners.
+TEST_F(cutex_fixture, cutex_race_isolate) {
     configure_runners(8);
     std::string shared_cnt {"0"};
     constexpr int max_ = 10000;
     for (volatile std::size_t i = 0;
          i < static_cast<std::size_t>(_runners);
          i = i + 1)
-        ace::schedule(sync_racer(max_, shared_cnt));
+        ace::schedule(isolate_racer(max_, shared_cnt));
     ace::run();
     ASSERT_TRUE(ace::empty());
     // The exact total proves rescheduling did not duplicate or drop ownership handoffs.
@@ -215,11 +215,13 @@ TEST_F(cutex_fixture, check_cutex_cancel_before_capture) {
 } // namespace
 
 namespace {
-ace::task observe_missing_sync_release(ace::cutex& mutex, bool& caught, bool& reusable) {
+ace::task observe_missing_isolate_release(ace::cutex& mutex, bool& caught, bool& reusable) {
     try {
         ace::guard guard(mutex);
-        co_await guard.sync();
-    } catch (const std::logic_error&) {
+        co_await guard.isolate();
+    } catch (const std::logic_error& error) {
+        // The diagnostic should identify the operation that requires manual release.
+        EXPECT_NE(std::string::npos, std::string(error.what()).find("isolate()"));
         caught = true;
     }
     // The misuse diagnostic must still release ownership before throwing.
@@ -229,11 +231,11 @@ ace::task observe_missing_sync_release(ace::cutex& mutex, bool& caught, bool& re
 }
 } // namespace
 
-// Verifies missing manual sync release raises a catchable diagnostic and unlocks the cutex.
-TEST_F(cutex_fixture, missing_sync_release_is_catchable_and_unlocks) {
+// Verifies missing manual isolate release raises a catchable diagnostic and unlocks the cutex.
+TEST_F(cutex_fixture, missing_isolate_release_is_catchable_and_unlocks) {
     bool caught = false;
     bool reusable = false;
-    ace::schedule(observe_missing_sync_release(_cutex, caught, reusable));
+    ace::schedule(observe_missing_isolate_release(_cutex, caught, reusable));
     ace::run();
     EXPECT_TRUE(caught);
     EXPECT_TRUE(reusable);

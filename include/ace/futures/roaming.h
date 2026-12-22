@@ -2,10 +2,9 @@
  * @file roaming.h
  * @brief Command that controls whether a coroutine may migrate between runners.
  *
- * @details When a task is submitted via @c ace::schedule(), the dispatcher sets
- * @c _roaming = true, allowing the balancer to migrate the task to any available
- * runner.  When spawned via @c ace::spawn(), roaming is disabled (@c false) so
- * the task stays on the same runner as its parent.
+ * @details Roaming starts disabled. Explicit scheduling on a runner and
+ * spawning a task also disable roaming. A contended cutex acquisition may
+ * temporarily change the policy while its caller is waiting.
  *
  * This command lets the user toggle the flag mid-execution:
  *
@@ -31,7 +30,7 @@
 namespace ace::futures {
 
     /**
-     * @brief Awaitable command that sets the @c _roaming flag on the current promise.
+     * @brief Awaitable command that sets the @c _flags.roaming flag on the current promise.
      *
      * @details Non-suspending — @c await_suspend() returns @c false immediately.
      * Captures the current runner and exposes it as the await result.
@@ -66,7 +65,7 @@ namespace ace::futures {
          * @return Always @c false — no suspension.
          */
         bool await_suspend(auto coroutine) {
-            coroutine.promise()._roaming = _is_roaming;
+            coroutine.promise()._flags.roaming = _is_roaming;
             _rnr = coroutine.promise()._runner;
             return false;
         }

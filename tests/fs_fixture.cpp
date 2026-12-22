@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "environment.h"
+#include "kernel_ring_fixture.h"
 
 #include <ace/console.h>
 #include <ace/fs.h>
@@ -232,6 +233,190 @@ struct temporary_fs_path {
     }
     ~temporary_fs_path() { (void)::unlink(path.c_str()); }
 };
+
+void run_file_task(ace::task operation, const bool& completed) {
+    const int error = -ace::services::kernel_controller::initialization_error();
+    if (error == EPERM or error == EACCES or error == ENOSYS or error == EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable: " << std::strerror(error);
+    ASSERT_EQ(0, error);
+    ace::schedule(std::move(operation));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+    EXPECT_TRUE(completed);
+}
+
+thread_local int write_error = 0;
+
+ace::task read_only_file(const std::string& path, bool& completed) {
+    auto file = co_await ace::fs::file(path).open_rdonly();
+    EXPECT_TRUE(static_cast<bool>(file));
+    if (not file) co_return;
+    std::string bytes(4, '\0');
+    EXPECT_EQ(4, co_await file.read(bytes));
+    EXPECT_EQ("seed", bytes);
+    // A readable O_RDWR link would also pass the first two checks.
+    file.write("bad");
+    completed = true;
+}
+
+// Verifies open_rdonly permits reads and rejects writes through the outcast handler.
+TEST_F(fs_fixture, file_open_rdonly) {
+    temporary_fs_path temporary;
+    ASSERT_TRUE(std::ofstream(temporary.path) << "seed");
+    write_error = 0;
+    const auto previous = ace::io::outcast::fail_cb_handler;
+    ace::io::outcast::fail_cb_handler = [](int error, const std::span<const char>&) {
+        write_error = error;
+    };
+    bool completed = false;
+    run_file_task(read_only_file(temporary.path, completed), completed);
+    ace::io::outcast::fail_cb_handler = previous;
+    if (IsSkipped() or HasFatalFailure()) return;
+    EXPECT_EQ(-EBADF, write_error);
+}
+
+ace::task append_only_file(const std::string& path, bool& completed) {
+    for (const auto text : {"first", "second"}) {
+        auto file = co_await ace::fs::file(path).open_wronly();
+        EXPECT_TRUE(static_cast<bool>(file));
+        if (not file) co_return;
+        char byte = 0;
+        EXPECT_EQ(-EBADF, co_await file.read(&byte, 1));
+        file.write(std::string_view{text});
+        // The second open must see the first write, even on a busy runner.
+        while (ace::services::kernel_controller::ping())
+            co_await ace::suspend();
+    }
+    completed = true;
+}
+
+// Verifies open_wronly creates a missing file and appends without enabling reads.
+TEST_F(fs_fixture, file_open_wronly) {
+    temporary_fs_path temporary;
+    ASSERT_TRUE(std::filesystem::remove(temporary.path));
+    bool completed = false;
+    run_file_task(append_only_file(temporary.path, completed), completed);
+    if (IsSkipped() or HasFatalFailure()) return;
+    std::ifstream input(temporary.path);
+    EXPECT_EQ("firstsecond", std::string(std::istreambuf_iterator<char>(input), {}));
+}
+
+ace::task rewrite_new_file(const std::string& path, bool& completed) {
+    auto file = co_await ace::fs::file(path).open_rewrite();
+    EXPECT_TRUE(static_cast<bool>(file));
+    if (not file) co_return;
+    char byte = 0;
+    // EOF on an empty file distinguishes read/write access from O_WRONLY.
+    EXPECT_EQ(0, co_await file.read(&byte, 1));
+    file.write("new");
+    completed = true;
+}
+
+// Verifies open_rewrite creates a missing file with a readable and writable link.
+TEST_F(fs_fixture, file_open_rewrite) {
+    temporary_fs_path temporary;
+    ASSERT_TRUE(std::filesystem::remove(temporary.path));
+    bool completed = false;
+    run_file_task(rewrite_new_file(temporary.path, completed), completed);
+    if (IsSkipped() or HasFatalFailure()) return;
+    std::ifstream input(temporary.path);
+    EXPECT_EQ("new", std::string(std::istreambuf_iterator<char>(input), {}));
+}
+
+ace::task read_file_string(const std::string& path, const std::string& expected, bool& completed) {
+    auto file = co_await ace::fs::file(path).open_rdonly();
+    EXPECT_TRUE(static_cast<bool>(file));
+    if (not file) co_return;
+    std::string actual(expected.size() + 1, '#');
+    EXPECT_EQ(static_cast<int>(expected.size()), co_await file.read(actual));
+    // The string overload may only overwrite bytes returned by the kernel.
+    EXPECT_EQ(expected + '#', actual);
+    EXPECT_EQ(0, co_await file.read(actual));
+    EXPECT_EQ(expected + '#', actual);
+
+    auto reopened = co_await ace::fs::file(path).open_rdonly();
+    EXPECT_TRUE(static_cast<bool>(reopened));
+    if (not reopened) co_return;
+    auto result = co_await reopened.read_buf();
+    EXPECT_TRUE(result.has_value());
+    if (result) { EXPECT_EQ(expected, result->as<std::string>()); }
+    completed = true;
+}
+
+// Verifies both string read paths preserve embedded NULs and the full payload.
+TEST_F(fs_fixture, file_read_str) {
+    temporary_fs_path temporary;
+    std::string expected(128, 'x');
+    expected[1] = '\0';
+    expected.back() = 'z';
+    ASSERT_TRUE(std::ofstream(temporary.path, std::ios::binary) << expected);
+    bool completed = false;
+    run_file_task(read_file_string(temporary.path, expected, completed), completed);
+}
+
+ace::task controlled_file_output() {
+    ace::fs::file_link file{42, true};
+    file.writeln("body");
+    const auto operation = kernel_ring_fixture::submitted(0);
+    EXPECT_EQ(IORING_OP_WRITEV, operation.opcode);
+    EXPECT_EQ(42, operation.fd);
+    EXPECT_EQ(2u, operation.len);
+    // Inspect the borrowed iovecs before completion releases the outcast command.
+    if (operation.opcode == IORING_OP_WRITEV and operation.len == 2) {
+        const auto* parts = reinterpret_cast<const iovec*>(operation.addr);
+        EXPECT_EQ("body", std::string_view(static_cast<const char*>(parts[0].iov_base), parts[0].iov_len));
+        EXPECT_EQ("\n", std::string_view(static_cast<const char*>(parts[1].iov_base), parts[1].iov_len));
+    }
+    kernel_ring_fixture::consume();
+    kernel_ring_fixture::complete(operation, 5);
+    EXPECT_FALSE(ace::services::kernel_controller::ping());
+    co_return;
+}
+
+// Verifies file_link::writeln submits the payload and newline in one writev request.
+TEST_F(fs_fixture, file_output_action) {
+    kernel_ring_fixture ring;
+    ace::schedule(controlled_file_output());
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+}
+
+ace::task controlled_file_input(ace::fs::file_link& file, std::string& bytes) {
+    EXPECT_EQ(2, co_await file.read(bytes));
+}
+
+ace::task complete_file_input(std::string& bytes) {
+    ace::fs::file_link file{42, true};
+    auto reader = co_await ace::spawn(controlled_file_input(file, bytes));
+    while (not reader.done() and kernel_ring_fixture::active->sq.sqe_tail == 0)
+        co_await ace::suspend();
+    if (reader.done()) {
+        ADD_FAILURE() << "read completed without a submission";
+        co_return;
+    }
+    const auto operation = kernel_ring_fixture::submitted(0);
+    EXPECT_EQ(IORING_OP_READ, operation.opcode);
+    EXPECT_EQ(42, operation.fd);
+    EXPECT_EQ(bytes.size(), operation.len);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(bytes.data()), operation.addr);
+    // The sentinel offset is what advances the shared file position on a read.
+    EXPECT_EQ(UINT64_MAX, operation.off);
+    std::memcpy(bytes.data(), "ok", 2);
+    kernel_ring_fixture::consume();
+    kernel_ring_fixture::complete(operation, 2);
+    EXPECT_TRUE(co_await reader.join());
+}
+
+// Verifies file_link::read submits a current-position read and propagates a short CQE.
+TEST_F(fs_fixture, file_input_action) {
+    kernel_ring_fixture ring;
+    ASSERT_TRUE(ace::services::kernel_controller::available());
+    std::string bytes(3, '#');
+    ace::schedule(complete_file_input(bytes));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+    EXPECT_EQ("ok#", bytes);
+}
 
 // Verifies an asynchronous write creates the exact expected file contents.
 TEST_F(fs_fixture, do_fs_tests) {

@@ -81,6 +81,7 @@ namespace ace::core {
         std::atomic<std::size_t>         _runnable_load  {};                             ///< Runnable and currently executing nodes.
         std::atomic<std::uint64_t>       _wake_epoch     {};                             ///< Changes whenever work is published to this runner.
         std::atomic<std::uint64_t>*      _activity_epoch {};                             ///< Dispatcher transition notification; null for standalone runners.
+        std::atomic<std::size_t> _parked_cutex_waiters {}; ///< Pins held until local or remote wakeup publishes a node.
         std::size_t _parked_channels {}; ///< Owner-only count, also inspected by idle reload().
         pull_source                      _pull_source    { pull_source::e_local_pool };  ///< Pool selected for the next fetch.
 
@@ -232,8 +233,10 @@ namespace ace::core {
         };
 
         /**
-         * @details Resumes tasks from the ready task pool until it is empty, or limit (1024) reached.
-         * @return @b true if runner made some tasks, @b false otherwise
+         * @brief Pump up to 128 successful @c yank() calls in one round.
+         * @details Additional service polls are outside this budget. A round
+         * may end earlier when the selected task source runs out of work.
+         * @return @c true if the runner made progress, @c false otherwise.
          */
         bool run() noexcept;
 

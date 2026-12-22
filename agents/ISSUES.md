@@ -2052,3 +2052,57 @@ socket FD. Тесты на реальном io_uring и сравнение BM21/
 В include/ace/core/arena.h вызов std::exchange зависел от транзитивного включения utility. При компиляции только с arena.h GCC 16.2.1 сообщал об отсутствии std::exchange.
 
 [Карточка](../board/Tasks/issues/B98.md).
+
+### B99. Повторный `join` теряет ранее зарегистрированных ожидающих
+
+В `include/ace/core/async.h` метод `async_router::redirect()` каждый раз создавал новую очередь. При двух ожидающих на одной задаче `release_waiters()` возвращал на runner только последнего.
+
+[Карточка](../board/Tasks/issues/B99.md).
+
+### B100. Шаблонный конструктор `io::any` обходит запрет копирования и не принимает обычные lvalue
+
+В `include/ace/io.h` шаблонный конструктор `io::any` участвовал в разрешении перегрузок для самого контейнера. Для обычного lvalue он пытался создать в выделенной памяти объект ссылочного типа.
+
+[Карточка](../board/Tasks/issues/B100.md).
+
+### B101. Обход ограничений типов и запись через несовместимый указатель в `omniptr`
+
+В `include/ace/core/tools/omniptr.h` конструктор из `void*` принимал посторонние типизированные указатели. Через `operator&()` код записывал `T*` в объект типа `void*`, нарушая правила доступа к объекту через указатель.
+
+[Карточка](../board/Tasks/issues/B101.md).
+
+### B102. `cutex::proxy::release()` теряет исходный runner и режим roaming после `sync()`
+
+В `include/ace/futures/cutex.h` метод `sync()` копировал исходный runner и режим roaming до их записи в `capture_future::await_suspend()`. При конкуренции задача после освобождения cutex могла остаться на runner владельца.
+
+[Карточка](../board/Tasks/issues/B102.md).
+
+### B103. Объявленный в документации `volatile ace::guard` не поддерживает операции захвата и освобождения
+
+В `include/ace/futures/cutex.h` документация предлагала объявлять `volatile ace::guard`, но вызовы `capture()`, `sync()` и `release()` для него не компилировались.
+
+[Карточка](../board/Tasks/issues/B103.md).
+
+### B104. `cutex_control::notify()` теряет runner ожидающей задачи при внешнем пробуждении
+
+В `include/ace/futures/cutex.h` метод `notify()` при разрешённом roaming подменял runner ожидающей задачи значением `runner::get()` даже вне активного runner. Передача пустого адреса в `reattach_front()` приводила к исключению.
+
+[Карточка](../board/Tasks/issues/B104.md).
+
+### B105. Диагностика пропущенного release при отмене sync
+
+При уничтожении приостановленной корутины деструктор guard в `include/ace/futures/cutex.h` бросал исключение из-за недостижимого ручного release. GCC сообщал об ошибке через `unhandled_exception()` при штатной отмене.
+
+[Карточка](../board/Tasks/issues/B105.md).
+
+### B106. Reload уничтожает runner с припаркованным cutex waiter
+
+В `include/ace/core/dispatcher.h` смена числа runner-ов допускалась при пустых очередях, хотя cutex waiter в `include/ace/futures/cutex.h` сохранял адрес прежнего runner. Освобождение cutex извне после reload приводило к use-after-free. Регрессия `cutex_extra_fixture.reload_preserves_waiting_runner`.
+
+[Карточка](../board/Tasks/issues/B106.md).
+
+### B107. Clang инстанцирует async<void> внутри собственного определения
+
+В `include/ace/core/async.h` тип `_carrier` разрешал `async<std::void_t<returnT>>::coroutine_t` до завершения определения `async<void>`. Clang 22.1.8 прерывал сборку. Проверка — сборка и существующие тесты `promise_traits_fixture` для void и typed coroutine.
+
+[Карточка](../board/Tasks/issues/B107.md).

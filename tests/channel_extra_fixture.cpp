@@ -715,3 +715,22 @@ TEST_F(channel_extra_fixture, immediate_pending_push_preserves_observer_and_fail
     EXPECT_TRUE(source.empty());
 }
 }
+
+namespace {
+// Grow an unbounded channel before any consumer runs and drain it twice in FIFO order.
+TEST_F(channel_extra_fixture, channel_dyn) {
+    ace::bus<std::unique_ptr<int>> dynamic;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < 8192; ++i)
+            ASSERT_TRUE(dynamic.push(std::make_unique<int>(pass * 8192 + i)));
+        for (int i = 0; i < 8192; ++i) {
+            auto pull = dynamic.pull();
+            ASSERT_TRUE(pull.await_ready());
+            auto item = pull.await_resume();
+            ASSERT_NE(nullptr, item);
+            ASSERT_EQ(pass * 8192 + i, *item);
+        }
+        EXPECT_TRUE(dynamic.empty());
+    }
+}
+}

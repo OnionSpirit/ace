@@ -2,6 +2,8 @@
 
 #include "environment.h"
 
+#include <ace/futures/get_runner.h>
+#include <ace/futures/reattach.h>
 #include <ace/futures/polling.h>
 #include <ace/futures/post.h>
 #include <ace/futures/roaming.h>
@@ -189,6 +191,117 @@ TEST_F(spawn_extra_fixture, polling_false) {
     EXPECT_FALSE(runner.yank());
     EXPECT_TRUE(runner.yank());
     EXPECT_TRUE(runner.empty());
+}
+
+// Explicit migration republishes one parent node and spawn inherits its new runner.
+TEST_F(spawn_extra_fixture, reattach_then_spawn_on_specific_runner) {
+    ace::core::runner source, destination;
+    ace::core::runner* before = nullptr;
+    ace::core::runner* after = nullptr;
+    ace::core::runner* inherited = nullptr;
+    bool joined = false;
+    auto child = [&]() -> ace::task {
+        inherited = co_await ace::get_runner{};
+    };
+    auto parent = [&]() -> ace::task {
+        before = co_await ace::get_runner{};
+        co_await ace::reattach(&destination);
+        after = co_await ace::get_runner{};
+        auto handle = co_await ace::spawn(child());
+        joined = co_await handle.join();
+    };
+    source.attach(parent());
+    while (not source.quiescent()) source.run();
+    // Only the source has run. The router must already have transferred
+    // ownership, but neither the continuation nor the child may have run.
+    EXPECT_EQ(&source, before);
+    EXPECT_EQ(nullptr, after);
+    EXPECT_EQ(nullptr, inherited);
+    EXPECT_EQ(1u, destination.load());
+    while (not destination.quiescent()) destination.run();
+
+    EXPECT_EQ(&destination, after);
+    EXPECT_EQ(&destination, inherited);
+    EXPECT_TRUE(joined);
+    EXPECT_TRUE(source.empty());
+    EXPECT_TRUE(destination.empty());
+}
+
+// Canceling a migrated, parked task on its new runner removes its channel waiter.
+TEST_F(spawn_extra_fixture, reattach_with_cancel) {
+    ace::core::runner source, destination;
+    ace::bus<int> channel;
+    ace::core::runner* parked_on = nullptr;
+    ace::core::runner* canceled_on = nullptr;
+    bool completed = false;
+    auto migrate = [&]() -> ace::task {
+        co_await ace::reattach(&destination);
+        parked_on = co_await ace::get_runner{};
+        (void)co_await channel.pull();
+        completed = true;
+    };
+    auto task = migrate();
+    auto cancel = task.observe();
+    const auto status = cancel;
+    source.attach(std::move(task));
+    while (not source.quiescent()) source.run();
+    while (not destination.quiescent()) destination.run();
+    ASSERT_EQ(&destination, parked_on);
+    ASSERT_FALSE(status.done());
+
+    // Run cancellation on the new owner only after the channel has parked the task.
+    auto stop = [&]() -> ace::task {
+        canceled_on = co_await ace::get_runner{};
+        cancel.cancel();
+    };
+    destination.attach(stop());
+    while (not destination.quiescent()) destination.run();
+    EXPECT_EQ(&destination, canceled_on);
+    EXPECT_TRUE(status.done());
+    EXPECT_FALSE(status.finished());
+    EXPECT_TRUE(channel.push(19));
+    EXPECT_FALSE(destination.run());
+    EXPECT_FALSE(source.run());
+    EXPECT_FALSE(completed);
+    EXPECT_EQ((std::vector<int>{19}), fetch(channel));
+}
+
+// A polling task routes its timer through the clock before resuming as a service.
+TEST_F(spawn_extra_fixture, polling_with_timeout) {
+    using clock = std::chrono::steady_clock;
+    constexpr auto interval = std::chrono::milliseconds(2);
+    ace::core::runner owner;
+    clock::duration elapsed{};
+    bool resumed = false;
+    bool completed = false;
+    auto poll = [&]() -> ace::task {
+        co_await ace::polling(true);
+        co_await ace::suspend{};
+        const auto start = clock::now();
+        co_await ace::timeout(interval);
+        elapsed = clock::now() - start;
+        resumed = true;
+        co_await ace::suspend{};
+        completed = true;
+    };
+    owner.attach(poll());
+    ASSERT_TRUE(owner.yank());
+    EXPECT_TRUE(owner.is_polling());
+    ASSERT_TRUE(owner.yank_service());
+    // The timer router owns the suspended task. The clock starts as regular
+    // work, so it alone contributes load and a service-only pull cannot run it.
+    EXPECT_FALSE(owner.yank_service());
+    EXPECT_EQ(1u, owner.load());
+    EXPECT_FALSE(completed);
+    while (not resumed and not owner.quiescent()) owner.yank();
+    ASSERT_TRUE(resumed);
+    EXPECT_GE(elapsed, interval);
+    // The timer wakeup must preserve the flag for the next suspension.
+    EXPECT_TRUE(owner.is_polling());
+    EXPECT_FALSE(completed);
+    EXPECT_TRUE(owner.yank_service());
+    EXPECT_TRUE(completed);
+    EXPECT_TRUE(owner.empty());
 }
 
 } // namespace

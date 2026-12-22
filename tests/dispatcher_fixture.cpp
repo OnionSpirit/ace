@@ -1,5 +1,8 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -357,4 +360,174 @@ TEST_F(dispatcher_fixture, last_task_migration_completes_in_one_run) {
         EXPECT_EQ(1u, completed.load());
         EXPECT_TRUE(ace::empty());
     }
+}
+
+// An explicit target bypasses balancing and pending tasks keep the dispatcher nonempty.
+TEST_F(dispatcher_fixture, schedule_specific_runner_and_pending_work) {
+    ace::cfg::g_config._runners_amount = 2;
+    ASSERT_TRUE(ace::reload());
+    auto* const target = ace::core::dispatcher::local_service_runner();
+    ASSERT_TRUE(ace::empty());
+    std::vector<ace::core::runner*> observed(8);
+    for (std::size_t i = 0; i < observed.size(); ++i)
+        ace::schedule(report_runner(observed, i), target);
+
+    // Every task must stay on the selected runner despite the idle alternative.
+    EXPECT_FALSE(ace::empty());
+    EXPECT_EQ(observed.size(), target->load());
+    ace::run();
+    for (auto* runner : observed)
+        EXPECT_EQ(target, runner);
+    EXPECT_TRUE(ace::empty());
+}
+
+// Reloading an unchanged count preserves all configured runner identities.
+TEST_F(dispatcher_fixture, reload_same) {
+    ace::cfg::g_config._runners_amount = 3;
+    ASSERT_TRUE(ace::reload());
+    auto discover = [] {
+        std::vector<ace::core::runner*> observed(3);
+        for (std::size_t i = 0; i < observed.size(); ++i)
+            ace::schedule(report_runner(observed, i));
+        ace::run();
+        return std::set<ace::core::runner*>(observed.begin(), observed.end());
+    };
+    const auto before = discover();
+    ASSERT_EQ(3u, before.size());
+    EXPECT_TRUE(ace::reload());
+    // Selection order may change, but a no-op must keep every target valid.
+    EXPECT_EQ(before, discover());
+}
+
+// Persistent workers process new batches after idle rounds on the same thread.
+TEST_F(dispatcher_fixture, worker_round_lifecycle) {
+    ace::cfg::g_config._runners_amount = 2;
+    ASSERT_TRUE(ace::reload());
+    std::vector<ace::core::runner*> targets(2);
+    ace::schedule(report_runner(targets, 0));
+    ace::schedule(report_runner(targets, 1));
+    ace::run();
+    ASSERT_NE(targets[0], targets[1]);
+    auto* const main = ace::core::dispatcher::local_service_runner();
+    auto* const worker = targets[0] == main ? targets[1] : targets[0];
+
+    auto record = [](std::thread::id& id, int& round) -> ace::task {
+        static thread_local int batches = 0;
+        id = std::this_thread::get_id();
+        round = ++batches;
+        co_return;
+    };
+    std::thread::id first;
+    for (int batch = 1; batch <= 4; ++batch) {
+        // A run with no work gives the worker an idle cycle. The thread-local
+        // counter also detects recreation if the OS happens to reuse the id.
+        ace::run();
+        ASSERT_TRUE(worker->quiescent());
+        std::thread::id id;
+        int round = 0;
+        ace::schedule(record(id, round), worker);
+        ace::run();
+        EXPECT_TRUE(ace::empty());
+        EXPECT_NE(std::this_thread::get_id(), id);
+        if (batch == 1) first = id;
+        EXPECT_EQ(first, id);
+        EXPECT_EQ(batch, round);
+    }
+}
+
+// Four scheduled tasks overlap on four distinct threads, including the run caller.
+TEST_F(dispatcher_fixture, multi_runner_parallelism) {
+    ace::cfg::g_config._runners_amount = 4;
+    ASSERT_TRUE(ace::reload());
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::set<std::thread::id> threads;
+    bool timed_out = false;
+    auto rendezvous = [&]() -> ace::task {
+        std::unique_lock lock(mutex);
+        threads.insert(std::this_thread::get_id());
+        ready.notify_all();
+        // Requiring all tasks to be inside together rules out serial execution
+        // on rotating threads. A bounded wait reports a regression without hanging.
+        if (not ready.wait_for(lock, std::chrono::seconds(5), [&] {
+            return threads.size() == 4 or timed_out;
+        })) {
+            timed_out = true;
+            ready.notify_all();
+        }
+        co_return;
+    };
+    for (int i = 0; i < 4; ++i)
+        ace::schedule(rendezvous());
+    ace::run();
+
+    EXPECT_FALSE(timed_out);
+    EXPECT_EQ(4u, threads.size());
+    EXPECT_TRUE(threads.contains(std::this_thread::get_id()));
+    EXPECT_TRUE(ace::empty());
+}
+
+// A count change requested inside run is rejected, then applied from config once idle.
+TEST_F(dispatcher_fixture, dispatcher_reload_during_run) {
+    ace::cfg::g_config._runners_amount = 1;
+    ASSERT_TRUE(ace::reload());
+    auto* const original = ace::core::dispatcher::local_service_runner();
+    bool accepted = true;
+    ace::core::runner* resumed = nullptr;
+    auto attempt = [&]() -> ace::task {
+        accepted = ace::reload();
+        resumed = co_await ace::get_runner{};
+    };
+    ace::schedule(attempt(), original);
+    ace::cfg::g_config._runners_amount = 3;
+    ace::run();
+    EXPECT_FALSE(accepted);
+    EXPECT_EQ(original, resumed);
+    EXPECT_TRUE(ace::empty());
+
+    // Retry the same configured count without modifying it after the rejection.
+    ASSERT_TRUE(ace::reload());
+    std::vector<ace::core::runner*> observed(3);
+    for (std::size_t i = 0; i < observed.size(); ++i)
+        ace::schedule(report_runner(observed, i));
+    ace::run();
+    EXPECT_EQ(3u, std::set<ace::core::runner*>(observed.begin(), observed.end()).size());
+}
+
+// A timer created before migration is armed on the destination and wakes there.
+TEST_F(dispatcher_fixture, reattach_during_timeout) {
+    ace::cfg::g_config._runners_amount = 2;
+    ASSERT_TRUE(ace::reload());
+    std::vector<ace::core::runner*> targets(2);
+    ace::schedule(report_runner(targets, 0));
+    ace::schedule(report_runner(targets, 1));
+    ace::run();
+    ASSERT_NE(targets[0], targets[1]);
+
+    using clock = std::chrono::steady_clock;
+    constexpr auto interval = std::chrono::milliseconds(2);
+    std::thread::id source, destination, resumed;
+    ace::core::runner* after_timer = nullptr;
+    clock::duration elapsed{};
+    auto migrate = [&]() -> ace::task {
+        // A parked coroutine cannot issue reattach. Exercise the source clock,
+        // then carry an unarmed future across the handoff before awaiting it.
+        co_await ace::timeout(interval);
+        source = std::this_thread::get_id();
+        ace::timeout next{interval};
+        co_await ace::reattach(targets[1]);
+        destination = std::this_thread::get_id();
+        const auto start = clock::now();
+        co_await next;
+        elapsed = clock::now() - start;
+        resumed = std::this_thread::get_id();
+        after_timer = co_await ace::get_runner{};
+    };
+    ace::schedule(migrate(), targets[0]);
+    ace::run();
+    EXPECT_NE(source, destination);
+    EXPECT_EQ(destination, resumed);
+    EXPECT_EQ(targets[1], after_timer);
+    EXPECT_GE(elapsed, interval);
+    EXPECT_TRUE(ace::empty());
 }

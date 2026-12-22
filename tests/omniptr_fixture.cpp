@@ -121,3 +121,34 @@ TEST_F(omniptr_fixture, lifetime_track) {
     tool::lifetime::untrack();
     SUCCEED();
 }
+
+// A typed output parameter must update the slot, not the omniptr object address.
+TEST_F(omniptr_fixture, address_of_operator) {
+    using pointer = tool::omniptr<int, double>;
+    static_assert(std::same_as<decltype(&std::declval<pointer&>()), int**>);
+    static_assert(std::same_as<decltype(&std::declval<const pointer&>()), const pointer*>);
+    int value = 5;
+    pointer address;
+    auto write = [](int** out, int* input) { *out = input; };
+    write(&address, &value);
+    EXPECT_EQ(&value, address.as<int>());
+    write(&address, nullptr);
+    EXPECT_FALSE(address);
+}
+
+// Disallowed typed pointers must not silently enter via the erased void* constructor.
+TEST_F(omniptr_fixture, wrong_type_cast) {
+    using pointer = tool::omniptr<int, double>;
+    static_assert(std::constructible_from<pointer, int*>);
+    static_assert(std::constructible_from<pointer, double*>);
+    static_assert(std::constructible_from<pointer, void*>);
+    static_assert(std::constructible_from<pointer, std::nullptr_t>);
+    static_assert(!std::constructible_from<pointer, char*>);
+    static_assert(!std::convertible_to<char*, pointer>);
+    static_assert(!std::convertible_to<pointer, char*>);
+    struct alignas(64) aligned {};
+    alignas(aligned) char bytes[2] {};
+    tool::omniptr<aligned, char> mixed(bytes + 1);
+    // An alternative need not have the primary type's alignment.
+    EXPECT_EQ(bytes + 1, mixed.as<char>());
+}

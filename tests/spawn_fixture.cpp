@@ -1,5 +1,6 @@
 #include <chrono>
 #include <concepts>
+#include <memory>
 #include <optional>
 #include <tuple>
 
@@ -18,6 +19,10 @@ namespace tool = ace::core::tools;
 namespace {
 
 struct spawn_fixture : base_fixture {
+    static ace::task pause_once() {
+        co_await ace::suspend{};
+    }
+
     ace::task to_spawn() {
         auto curr_runner = co_await ace::get_runner();
         co_await ace::timeout(100ms);
@@ -223,6 +228,97 @@ struct spawn_fixture : base_fixture {
     ace::bus<ace::core::runner*> _runner_channel {};
     ace::bus<int> _int_channel {};
 };
+
+// Verifies join stays pending both before first execution and at a nonterminal suspension.
+TEST_F(spawn_fixture, join_handler_await_ready) {
+    auto task = pause_once();
+    ace::core::async_handle<> handle(task.observe());
+    auto join = handle.join();
+    EXPECT_FALSE(join.await_ready());
+    task.awake();
+    EXPECT_FALSE(handle.done());
+    EXPECT_FALSE(join.await_ready());
+}
+
+// Verifies completion makes both previously obtained and newly created join handlers ready.
+TEST_F(spawn_fixture, join_handler_await_ready_done) {
+    auto task = pause_once();
+    ace::core::async_handle<> handle(task.observe());
+    auto join = handle.join();
+    task.awake();
+    task.awake();
+    ASSERT_TRUE(handle.done());
+    EXPECT_TRUE(join.await_ready());
+    EXPECT_TRUE(handle.join().await_ready());
+}
+
+// Verifies a pending join parks the waiter and finishing the target returns it to its runner.
+TEST_F(spawn_fixture, join_handler_await_suspend) {
+    ace::core::runner runner;
+    auto task = pause_once();
+    ace::core::async_handle<> handle(task.observe());
+    std::optional<bool> result;
+    auto waiter = [&]() -> ace::task {
+        result = co_await handle.join();
+    };
+    runner.attach(waiter());
+    // Nothing else is runnable until we attach the target. An unsuspended join would
+    // already have published a result, and a lost registration would never publish one.
+    while (runner.run()) {}
+    EXPECT_FALSE(result.has_value());
+    runner.attach(std::move(task));
+    while (runner.run()) {}
+    EXPECT_EQ(result, std::optional{true});
+    EXPECT_TRUE(runner.empty());
+}
+
+// Verifies join reports successful void completion and distinguishes it from cancellation.
+TEST_F(spawn_fixture, join_handler_await_resume) {
+    for (bool cancel : {false, true}) {
+        auto task = pause_once();
+        ace::core::async_handle<> handle(task.observe());
+        // Retain a caller's join before cancel releases the handle's own reference.
+        auto join = handle.join();
+        task.awake();
+        if (cancel) handle.cancel();
+        else task.awake();
+        ASSERT_TRUE(join.await_ready());
+        static_assert(std::same_as<decltype(join.await_resume()), bool>);
+        EXPECT_EQ(join.await_resume(), !cancel);
+    }
+}
+
+// Verifies repeated cancellation of a spawned channel waiter stops it and releases its frame.
+TEST_F(spawn_fixture, handle_cancel) {
+    ace::bus<int> gate, entered;
+    std::weak_ptr<int> lifetime;
+    bool resumed = false;
+    std::optional<bool> result;
+    auto child = [&](std::shared_ptr<int> token) -> ace::task {
+        lifetime = token;
+        entered << 1;
+        (void)co_await gate.pull();
+        resumed = true;
+    };
+    auto driver = [&]() -> ace::task {
+        auto handle = co_await ace::spawn(child(std::make_shared<int>(17)));
+        // Spawn pins both tasks to one runner, so the child has parked before this resumes.
+        (void)co_await entered.pull();
+        EXPECT_FALSE(lifetime.expired());
+        auto join = handle.join();
+        handle.cancel();
+        handle.cancel();
+        result = co_await join;
+    };
+    ace::schedule(driver());
+    ace::run();
+    EXPECT_EQ(result, std::optional{false});
+    EXPECT_TRUE(lifetime.expired());
+    gate << 23;
+    EXPECT_EQ(fetch(gate), (std::vector<int>{23}));
+    EXPECT_FALSE(resumed);
+    EXPECT_TRUE(ace::empty());
+}
 
 // Verifies that spawn runs on the spawner's runner and reaches done().
 TEST_F(spawn_fixture, check_spawn_command) {

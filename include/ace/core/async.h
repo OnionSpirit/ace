@@ -31,6 +31,8 @@
 #define ACE_ASYNC_H
 
 #include <coroutine>
+#include <cstdint>
+#include <utility>
 #include <cstring>
 #include <expected>
 #include <iostream>
@@ -58,6 +60,40 @@
 namespace ace::core {
 
     struct runner;
+
+    namespace detail {
+        /// @brief Active while forced teardown prevents suspended code from releasing guards.
+        inline thread_local const control_block* unwinding_suspended_frame = nullptr;
+
+        /**
+         * @brief Test whether an object belongs to the suspended frame being destroyed.
+         * @param object Address of a coroutine-local object.
+         * @return False for unrelated coroutines run synchronously by a destructor.
+         */
+        inline bool destroying_local(const void* object) noexcept {
+            const auto* block = unwinding_suspended_frame;
+            if (not block) return false;
+            const auto offset = reinterpret_cast<std::uintptr_t>(object)
+                              - reinterpret_cast<std::uintptr_t>(block);
+            return offset < block->_frame_size;
+        }
+
+        /**
+         * @brief Destroy a frame, distinguishing forced teardown from ordinary scope exit.
+         * @param frame Suspended or completed frame whose final reference was released.
+         * @details Nested frame destruction must preserve the enclosing teardown state.
+         */
+        inline void destroy_frame(std::coroutine_handle<> frame) noexcept {
+            if (frame.done()) {
+                frame.destroy();
+                return;
+            }
+            const auto* previous = std::exchange(unwinding_suspended_frame,
+                control_block::get_block_from_address(frame.address()));
+            frame.destroy();
+            unwinding_suspended_frame = previous;
+        }
+    }
 
     /// @brief Forward declaration — full definition at the bottom of this header.
     struct backup_record;
@@ -226,7 +262,7 @@ namespace ace::core {
                     _coroutine.promise().fire_backups();
                 // NOTE: Destroying stack only if it is become untracked
                 if (control_block::untrack(_coroutine.promise()._block))
-                    _coroutine.destroy();
+                    detail::destroy_frame(_coroutine);
             }
         };
 
@@ -370,8 +406,9 @@ namespace ace::core {
 
             /**
              * @brief Register a waiter that should be resumed when this async finishes.
-             * @details Only for spawnable rules (lazy / automaton): (re)creates the
-             * waiters queue and pushes the waiter node into it.  No-op for eager.
+             * @details For spawnable rules (lazy / automaton), append to the
+             * existing queue so earlier joiners remain registered until
+             * @c release_waiters(). No-op for eager coroutines.
              * @param undefined_waiter  Waiter node (@c omni_node) to register.
              * @return @c false if the router is unbound or the waiter is null,
              *         @c true otherwise.
@@ -381,8 +418,9 @@ namespace ace::core {
                     if (not _address or not undefined_waiter) [[unlikely]] return false;
                     auto handle = coroutine_t::from_address(_address);
                     auto waiter = omni_node(undefined_waiter);
-                    handle.promise()._waiters = std::make_shared<runner_pool_t>();
-                    handle.promise()._waiters->push_node(std::forward<omni_node>(waiter));
+                    auto& waiters = handle.promise()._waiters;
+                    if (not waiters) waiters = std::make_shared<runner_pool_t>();
+                    waiters->push_node(std::forward<omni_node>(waiter));
                 }
                 return true;
             }
@@ -460,7 +498,7 @@ namespace ace::core {
             void destroy() noexcept override {
                 if (not _address) [[unlikely]] return;
                 auto handle = coroutine_t::from_address(_address);
-                handle.destroy();
+                detail::destroy_frame(handle);
             }
 
             /// @brief Defaulted destructor.
@@ -502,8 +540,10 @@ namespace ace::core {
         struct lazy_locals : mandatory_locals {
             std::shared_ptr<runner_pool_t> _waiters;
             // Valued tasks borrow the carrier only for the lifetime of its suspension.
+            // Keep the handle type dependent so async<void> can finish its definition.
             [[no_unique_address]] std::conditional_t<std::is_void_v<returnT>,
-                std::monostate, typename async<std::void_t<returnT>>::coroutine_t> _carrier {};
+                std::monostate, typename std::conditional_t<std::is_void_v<returnT>,
+                    async, async<void>>::coroutine_t> _carrier {};
         };
 
         /**
@@ -720,7 +760,8 @@ namespace ace::core {
          * @brief C++20 awaitable protocol — check if coroutine is already done.
          * @details Returns @c true (no suspension) when the coroutine is done,
          * cancelled, or has a pending @c co_yield value (which is consumed
-         * here).  Otherwise attempts a synchronous resume and re-checks.
+         * here). Otherwise resumes on the active runner, including after
+         * migration of the outer node, and re-checks completion.
          * @return @c true if the outer coroutine should not suspend.
          */
         bool await_ready() override {
@@ -734,6 +775,9 @@ namespace ace::core {
             if (is_resumable()) {
                 release_future();
                 _coroutine.promise().pass_op();
+                // Only the outer node is routed. Refresh its nested task before
+                // user code can query the runner or spawn work on it.
+                if (auto* active = get_current_pool()) _coroutine.promise()._runner = active;
                 _coroutine.resume();
                 propagate();
                 return _coroutine.done();

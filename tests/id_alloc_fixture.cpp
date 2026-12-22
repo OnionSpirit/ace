@@ -43,3 +43,14 @@ TEST_F(id_alloc_fixture, async_id_allocator) {
     EXPECT_GE(id, 0u);
     allocator.id_free(id);
 }
+
+// Exhaust the recycled queue and verify allocation continues with a fresh ID.
+TEST_F(id_alloc_fixture, id_alloc_exhaust) {
+    tool::id_allocator allocator;
+    constexpr std::size_t count = 4096;
+    for (std::size_t i = 0; i < count; ++i) ASSERT_EQ(i, allocator.id_alloc());
+    for (std::size_t i = 0; i < count; i += 2) allocator.id_free(i);
+    // Odd IDs remain live, so a duplicate or a premature fresh ID is a failure.
+    for (std::size_t i = 0; i < count; i += 2) ASSERT_EQ(i, allocator.id_alloc());
+    EXPECT_EQ(count, allocator.id_alloc());
+}

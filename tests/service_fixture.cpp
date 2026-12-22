@@ -195,3 +195,87 @@ TEST_F(service_fixture, local_touch_during_async_poll) {
     EXPECT_TRUE(ace::empty());
 }
 }
+
+namespace {
+
+struct lifecycle_service : ace::core::traits::service_traits<
+    lifecycle_service, ace::core::service_spawn_mode::e_thread_local> {
+    inline static thread_local int constructions{};
+    int polls{};
+    lifecycle_service() { ++constructions; }
+    bool ping() { ++polls; return false; }
+};
+
+static_assert(ace::core::is_service_routine<lifecycle_service>);
+static_assert(not ace::core::is_service_promise<lifecycle_service>);
+
+// First touch creates one local service, coalesces starts and restarts it after a false ping.
+TEST_F(service_fixture, first_touch_and_restart_after_routine_ping) {
+    // A fresh thread makes first construction observable even with --gtest_repeat.
+    std::jthread thread([] {
+        ace::core::runner owner;
+        EXPECT_EQ(0, lifecycle_service::constructions);
+        auto& service = lifecycle_service::touch(&owner);
+        EXPECT_EQ(1, lifecycle_service::constructions);
+        EXPECT_EQ(&service, &lifecycle_service::touch(&owner));
+        EXPECT_EQ(1u, owner.load());
+        EXPECT_EQ(0, service.polls);
+        ASSERT_TRUE(owner.run());
+        EXPECT_EQ(1, service.polls);
+        EXPECT_TRUE(owner.quiescent());
+
+        // A false ping retires the task. Inspection keeps it retired, while
+        // another touch starts a new task using the existing instance.
+        EXPECT_EQ(&service, &lifecycle_service::inspect());
+        EXPECT_FALSE(owner.run());
+        EXPECT_EQ(&service, &lifecycle_service::touch(&owner));
+        EXPECT_EQ(1u, owner.load());
+        EXPECT_TRUE(owner.run());
+        EXPECT_EQ(2, service.polls);
+        EXPECT_EQ(1, lifecycle_service::constructions);
+        EXPECT_TRUE(owner.quiescent());
+    });
+}
+
+struct async_poll_service : ace::core::traits::service_traits<
+    async_poll_service, ace::core::service_spawn_mode::e_thread_shared> {
+    int started{};
+    int finished{};
+    ace::promise<bool> ping() {
+        ++started;
+        // A pending channel forces the service coroutine to await the result.
+        const bool keep = co_await answers.pull();
+        ++finished;
+        co_return keep;
+    }
+    ace::bus<bool> answers;
+};
+
+static_assert(ace::core::is_service_promise<async_poll_service>);
+static_assert(not ace::core::is_service_routine<async_poll_service>);
+
+// A promise ping parks the service until it reports whether to continue polling.
+TEST_F(service_fixture, service_promise_ping) {
+    ace::core::runner owner;
+    auto& service = async_poll_service::touch(&owner);
+    service.started = service.finished = 0;
+    ASSERT_TRUE(owner.run());
+    EXPECT_TRUE(owner.quiescent());
+    EXPECT_EQ(1, service.started);
+    EXPECT_EQ(0, service.finished);
+
+    // Drive both answers from outside the service so a premature retry or
+    // detached task cannot be mistaken for an awaited true/false result.
+    ASSERT_TRUE(service.answers.push(true));
+    while (not owner.quiescent()) owner.run();
+    EXPECT_EQ(2, service.started);
+    EXPECT_EQ(1, service.finished);
+    ASSERT_TRUE(service.answers.push(false));
+    while (not owner.quiescent()) owner.run();
+    EXPECT_EQ(2, service.started);
+    EXPECT_EQ(2, service.finished);
+    EXPECT_TRUE(service.answers.empty());
+    EXPECT_TRUE(owner.empty());
+}
+
+} // namespace

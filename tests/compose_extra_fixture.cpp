@@ -1,12 +1,98 @@
-#include <chrono>
+#include <concepts>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <variant>
 
 #include "environment.h"
 
-#include <ace/futures/timeout.h>
-
 namespace {
 
-struct compose_extra_fixture : base_fixture {};
+struct compose_extra_fixture : base_fixture {
+    ace::core::runner runner;
+
+    // Let observers park on empty channels before the test chooses which branch to wake.
+    void drain() {
+        while (runner.run()) {}
+        EXPECT_TRUE(runner.empty());
+    }
+
+    static ace::task wait_for_input(ace::bus<int>& gate) {
+        (void)co_await gate.pull();
+    }
+
+    static ace::async<int> pull_value(ace::bus<int>* channel) {
+        co_return co_await channel->pull();
+    }
+
+    template<bool typed_first>
+    void check_mixed_race() {
+        for (bool typed_wins : {false, true}) {
+            ace::bus<int> data, gate;
+            std::optional<int> result = -1;
+            auto race = [&]() -> ace::task {
+                if constexpr (typed_first) {
+                    auto value = co_await (data.pull() or wait_for_input(gate));
+                    static_assert(std::same_as<decltype(value), std::optional<int>>);
+                    result = value;
+                } else {
+                    auto value = co_await (wait_for_input(gate) or data.pull());
+                    static_assert(std::same_as<decltype(value), std::optional<int>>);
+                    result = value;
+                }
+            };
+            runner.attach(race());
+            drain();
+            EXPECT_EQ(result, -1);
+            // Zero distinguishes an engaged optional from the void winner's nullopt.
+            (typed_wins ? data : gate) << 0;
+            drain();
+            EXPECT_EQ(result, typed_wins ? std::optional{0} : std::nullopt);
+        }
+    }
+
+    template<bool typed_first>
+    void check_mixed_join() {
+        for (bool typed_ready_first : {false, true}) {
+            ace::bus<int> data, gate;
+            std::optional<int> result;
+            auto join = [&]() -> ace::task {
+                if constexpr (typed_first) {
+                    auto value = co_await (data.pull() and wait_for_input(gate));
+                    static_assert(std::same_as<decltype(value), int>);
+                    result = value;
+                } else {
+                    auto value = co_await (wait_for_input(gate) and data.pull());
+                    static_assert(std::same_as<decltype(value), int>);
+                    result = value;
+                }
+            };
+            runner.attach(join());
+            (typed_ready_first ? data : gate) << 17;
+            drain();
+            EXPECT_FALSE(result.has_value());
+            (typed_ready_first ? gate : data) << 23;
+            drain();
+            EXPECT_EQ(result, typed_ready_first ? 17 : 23);
+        }
+    }
+
+    // Delegate parking to a real channel and observe the coroutine that awaits this operand.
+    struct observed_pull : ace::core::traits::busy_future_traits<observed_pull> {
+        IMPORT_BUSY_FUTURE_ENV(observed_pull)
+        decltype(std::declval<ace::bus<int>&>().pull()) input;
+        ace::core::control_block_handle& observer;
+
+        observed_pull(ace::bus<int>& gate, ace::core::control_block_handle& observer)
+            : input(gate.pull()), observer(observer) {}
+        bool await_ready() override { return input.await_ready(); }
+        bool await_suspend(auto caller) {
+            observer = ace::core::control_block_handle(caller);
+            return input.await_suspend(caller);
+        }
+        void await_resume() { (void)input.await_resume(); }
+    };
+};
 
 ace::task race_inputs(ace::bus<int>& left, ace::bus<int>& right, ace::bus<int>& output) {
     auto winner = co_await (left.pull() or right.pull());
@@ -44,6 +130,138 @@ TEST_F(compose_extra_fixture, or_await_left_wins) {
     EXPECT_EQ((std::vector<int>{23}), fetch(right));
 }
 
+// Verifies the right operand wins at index one even when both result types are identical.
+TEST_F(compose_extra_fixture, or_await_right_wins) {
+    ace::bus<int> left, right;
+    std::variant<int, int> result;
+    auto race = [&]() -> ace::task {
+        result = co_await (left.pull() or right.pull());
+    };
+    right << 42;
+    runner.attach(race());
+    drain();
+    ASSERT_EQ(result.index(), 1u);
+    EXPECT_EQ(std::get<1>(result), 42);
+    EXPECT_TRUE(right.empty());
+}
+
+// Verifies a race between void operations returns the integer index of the first to finish.
+TEST_F(compose_extra_fixture, or_await_void_void) {
+    for (int winner : {0, 1}) {
+        ace::bus<int> left, right;
+        int index = -1;
+        auto race = [&]() -> ace::task {
+            auto result = co_await (wait_for_input(left) or wait_for_input(right));
+            static_assert(std::same_as<decltype(result), int>);
+            index = result;
+        };
+        runner.attach(race());
+        drain();
+        EXPECT_EQ(index, -1);
+        (winner == 0 ? left : right) << 1;
+        drain();
+        EXPECT_EQ(index, winner);
+    }
+}
+
+// Verifies a typed left winner returns an engaged optional and a void right winner returns nullopt.
+TEST_F(compose_extra_fixture, or_await_typed_void) {
+    check_mixed_race<true>();
+}
+
+// Verifies a void left winner returns nullopt and a typed right winner returns an engaged optional.
+TEST_F(compose_extra_fixture, or_await_void_typed) {
+    check_mixed_race<false>();
+}
+
+// Verifies a heterogeneous race preserves the type, index and value of either winning operand.
+TEST_F(compose_extra_fixture, or_await_typed_typed) {
+    for (bool left_wins : {false, true}) {
+        ace::bus<int> left;
+        ace::bus<long> right;
+        std::variant<int, long> winner;
+        auto race = [&]() -> ace::task {
+            auto value = co_await (left.pull() or right.pull());
+            static_assert(std::same_as<decltype(value), std::variant<int, long>>);
+            winner = value;
+        };
+        runner.attach(race());
+        drain();
+        if (left_wins) left << 17;
+        else right << 23L;
+        drain();
+        ASSERT_EQ(winner.index(), left_wins ? 0u : 1u);
+        if (left_wins) EXPECT_EQ(std::get<int>(winner), 17);
+        else EXPECT_EQ(std::get<long>(winner), 23L);
+    }
+}
+
+// Verifies the winning observer terminates successfully and the parked loser is canceled.
+TEST_F(compose_extra_fixture, or_await_cancel_observer) {
+    ace::bus<int> left, right;
+    ace::core::control_block_handle loser, winner;
+    int result = -1;
+    auto race = [&]() -> ace::task {
+        result = co_await (observed_pull(left, loser) or observed_pull(right, winner));
+    };
+    runner.attach(race());
+    drain();
+    ASSERT_FALSE(loser.is_idle());
+    ASSERT_FALSE(winner.is_idle());
+    EXPECT_FALSE(loser.done());
+    EXPECT_FALSE(winner.done());
+    right << 1;
+    drain();
+    EXPECT_EQ(result, 1);
+    EXPECT_TRUE(winner.finished());
+    EXPECT_TRUE(loser.done());
+    EXPECT_FALSE(loser.finished());
+    // A canceled observer must not consume later traffic on its former channel.
+    left << 2;
+    drain();
+    EXPECT_EQ(fetch(left), (std::vector<int>{2}));
+}
+
+// Verifies canceling a suspended race stops both registered observers and skips the continuation.
+TEST_F(compose_extra_fixture, or_await_router_cancel) {
+    ace::bus<int> left, right;
+    ace::core::control_block_handle first, second;
+    int destroyed = 0;
+    bool resumed = false;
+    auto race = [&]() -> ace::task {
+        struct scope_probe {
+            int& count;
+            ~scope_probe() { ++count; }
+        } probe{destroyed};
+        (void)co_await (observed_pull(left, first) or observed_pull(right, second));
+        resumed = true;
+    };
+    auto operation = race();
+    auto cancellation = operation.observe();
+    runner.attach(std::move(operation));
+    drain();
+    // Both registrations must be live before cancellation to exercise the race router.
+    ASSERT_FALSE(first.is_idle());
+    ASSERT_FALSE(second.is_idle());
+    EXPECT_FALSE(first.done());
+    EXPECT_FALSE(second.done());
+    EXPECT_EQ(destroyed, 0);
+    cancellation.cancel();
+    drain();
+    // Both observer handles can be terminal even if the router leaked the parent node.
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_TRUE(first.done());
+    EXPECT_TRUE(second.done());
+    EXPECT_FALSE(first.finished());
+    EXPECT_FALSE(second.finished());
+    left << 7;
+    right << 9;
+    drain();
+    EXPECT_FALSE(resumed);
+    EXPECT_EQ(fetch(left), (std::vector<int>{7}));
+    EXPECT_EQ(fetch(right), (std::vector<int>{9}));
+}
+
 // Verifies that an and-composition resumes only after both branches deliver.
 TEST_F(compose_extra_fixture, and_await_both_succeed) {
     ace::bus<int> channel;
@@ -56,6 +274,110 @@ TEST_F(compose_extra_fixture, and_await_both_succeed) {
     const auto values = fetch(channel);
     ASSERT_EQ(1u, values.size());
     EXPECT_EQ(12, values[0]);
+}
+
+// Verifies typed-and-void waits for both operands and returns only the left value.
+TEST_F(compose_extra_fixture, and_await_typed_void) {
+    check_mixed_join<true>();
+}
+
+// Verifies void-and-typed waits for both operands and returns only the right value.
+TEST_F(compose_extra_fixture, and_await_void_typed) {
+    check_mixed_join<false>();
+}
+
+// Verifies a heterogeneous join retains tuple order when the right operand finishes first.
+TEST_F(compose_extra_fixture, and_await_typed_typed) {
+    ace::bus<int> left;
+    ace::bus<long> right;
+    std::optional<std::tuple<int, long>> result;
+    auto join = [&]() -> ace::task {
+        auto value = co_await (left.pull() and right.pull());
+        static_assert(std::same_as<decltype(value), std::tuple<int, long>>);
+        result = value;
+    };
+    runner.attach(join());
+    right << 23L;
+    drain();
+    EXPECT_FALSE(result.has_value());
+    left << 17;
+    drain();
+    EXPECT_EQ(result, (std::tuple{17, 23L}));
+}
+
+// Verifies a three-way join waits for the middle operand even after the last observer finishes.
+TEST_F(compose_extra_fixture, and_await_composed_3) {
+    ace::bus<int> left, middle, right;
+    std::optional<std::tuple<int, int, int>> result;
+    auto join = [&]() -> ace::task {
+        auto value = co_await (left.pull() and middle.pull() and right.pull());
+        static_assert(std::same_as<decltype(value), std::tuple<int, int, int>>);
+        result = value;
+    };
+    runner.attach(join());
+    right << 3;
+    drain();
+    EXPECT_FALSE(result.has_value());
+    left << 1;
+    drain();
+    EXPECT_FALSE(result.has_value());
+    middle << 2;
+    drain();
+    EXPECT_EQ(result, (std::tuple{1, 2, 3}));
+}
+
+// Verifies a void sender invokes its zero-argument responder once and only after completion.
+TEST_F(compose_extra_fixture, operator_pipe_void) {
+    ace::bus<int> gate;
+    int calls = 0;
+    auto pipe = [&]() -> ace::task {
+        auto respond = [&] { ++calls; };
+        co_await (wait_for_input(gate) >> respond);
+    };
+    runner.attach(pipe());
+    drain();
+    EXPECT_EQ(calls, 0);
+    gate << 1;
+    drain();
+    EXPECT_EQ(calls, 1);
+}
+
+// Verifies direct compose forwards the sender value and returns the responder's transformed result.
+TEST_F(compose_extra_fixture, compose_function) {
+    ace::bus<int> input;
+    std::optional<long> result;
+    auto run = [&]() -> ace::task {
+        auto respond = [](int value) { return 2L * value; };
+        result = co_await ace::core::compose(input.pull(), respond);
+    };
+    runner.attach(run());
+    drain();
+    EXPECT_FALSE(result.has_value());
+    input << 21;
+    drain();
+    EXPECT_EQ(result, 42L);
+}
+
+// Verifies a pipe pushes its sender's value into a channel before the responder pulls it back.
+TEST_F(compose_extra_fixture, pipe_with_channel) {
+    ace::bus<int> source, channel;
+    std::optional<int> result;
+    auto pipe = [&]() -> ace::task {
+        // Only pass the channel downstream so the responder must read the actual payload.
+        auto push = [&](int value) {
+            channel << value;
+            return &channel;
+        };
+        result = co_await (source.pull() >> push >> pull_value);
+    };
+    runner.attach(pipe());
+    drain();
+    EXPECT_FALSE(result.has_value());
+    source << 37;
+    drain();
+    EXPECT_EQ(result, 37);
+    EXPECT_TRUE(source.empty());
+    EXPECT_TRUE(channel.empty());
 }
 
 // Verifies the completion path used by the operator-pipe scenario.

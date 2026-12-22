@@ -101,7 +101,8 @@ dispatcher.
 | `_max_allocation_size` | Общий лимит arena; `0` отключает лимит. |
 | `_breach_memory_limit` | Разрешить transient malloc fallback вместо `std::bad_alloc`. |
 
-После изменения `_runners_amount` вызывается `ace::reload()`.
+После изменения `_runners_amount` вызывается `ace::reload()`. Смена количества
+runner-ов требует отсутствия активных задач и припаркованных channel/cutex waiters.
 
 ## Корутины
 
@@ -152,6 +153,9 @@ ace::task consume_sequence() {
 `include/ace/core/async_handle.h` содержит `join_handler`, `ping_handler` и
 `automaton_join_handler`. Обычный `join()` ждёт terminal status; automaton join
 читает следующее значение и применяет cancellation contract.
+При нескольких регистрациях обычного join очередь сохраняет каждого
+ожидающего до завершения задачи. Это не даёт гарантий параллельного
+использования handle с разных потоков или копирования move-only результата.
 Отмена корутины, ожидающей `ping()` или `join()`, снимает регистрацию
 `_yield_waiter` и возвращает owning node runner-у для cleanup (B85).
 Следующее значение и сам automaton остаются доступны; повторная отмена без
@@ -274,7 +278,16 @@ Dynamic pending_push сообщает отказ выделения через s
 `include/ace/futures/cutex.h` реализует cooperative userspace mutex. Fast path -
 atomic counter без syscall; slow path помещает suspended task в roaming MPSC
 queue. `cutex::proxy` обеспечивает RAII, `capture()` сохраняет runner, а `sync()`
-разрешает migration к runner владельца.
+разрешает migration к runner владельца. Ожидание временно задаёт политику
+roaming, при возобновлении восстанавливается исходное значение. После sync
+нужно дождаться release для возврата на исходный runner. Для вложенной
+lazy-задачи адрес активного runner доступен до привязки promise.
+При внешнем уведомлении без runner сохраняется адрес ожидающего.
+При принудительном уничтожении приостановленного фрейма обе точки destroy
+используют `detail::destroy_frame`. Для локального guard проверяются границы
+уничтожаемого фрейма. Вложенная eager-корутина сохраняет обычную диагностику
+пропущенного release. После sync guard вне уничтожаемого фрейма требует явного
+release до уничтожения, в том числе при косвенном владении через unique_ptr.
 
 Критический race между неуспешным `try_lock()` и enqueue закрывает
 `pending_notify()`: если release видит ожидающего, но queue ещё пуста, отдельная
@@ -600,7 +613,7 @@ Source остаётся пустым и пригодным к повторном
 | Файл | Символы |
 |------|---------|
 | `include/ace/core/tools/queue.h` | `queue<T>`, `q_node<T>`, `slab_mempool<T>`. |
-| `include/ace/core/tools/omniptr.h` | Type-agnostic pointer `omniptr<T...>`. |
+| `include/ace/core/tools/omniptr.h` | `omniptr<T...>` ограничивает типы указателей, сохраняет явный путь через `void*` и отдаёт адрес слота первого типа через `operator&`. Требуется единое представление объектных указателей. |
 | `include/ace/core/tools/id_alloc.h` | `id_allocator`, `async_id_allocator`. |
 | `include/ace/core/tools/lifetime.h` | Debug lifetime tracer. |
 | `include/ace/core/tools/testing_toolkit.h` | Общая CRTP-база: закрытый `define_tools()`, публичный `debug_tools`. |

@@ -2,10 +2,10 @@
 
 Цель: 95-100% покрытия кодовой базы + проверка всех механик и их взаимодействий.
 
-> **Статус:** GCC 16 coverage union от 2026-08-23 покрывает **2262/2398 =
-> 94.33%** уникальных исполняемых строк `include/ace/**`. Текущая
-> default-конфигурация регистрирует 408 ACE Meson-тестов: 400 GTests, две
-> Python unit checks, discovery consistency, LSan capability, два toolkit contracts и buffer conversion / kernel storage contracts. B29/B38/B66/B68
+> **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3108/3206 =
+> 96.94%** уникальных исполняемых строк `include/ace/**`. Текущая
+> default-конфигурация регистрирует 590 проверок ACE, в том числе 581 GTests, две
+> Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router size и kernel storage. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
 
@@ -106,50 +106,46 @@ tests, отклоняет parameterized macros и дубликаты. Семь u
 
 ## Текущее покрытие
 
-**Измерение (2026-08-23):** GCC 16, gcov JSON, union уникальных исполняемых
-строк по всем 33 fixture TU. Множественные include и template-инстанцирования не
-учитываются повторно.
+**Измерение (2026-12-22):** GCC 16.2.1, ASan, gcov JSON, union уникальных исполняемых строк по 40 fixture TU. Множественные include и template-инстанцирования не учитываются повторно. Все 581 GTest прошли без ошибок и пропусков. Предыдущее историческое измерение от 2026-08-23 составляло 2262/2398 = 94.33%.
 
-**Итог: 2262/2398 = 94.33%**
+**Итог: 3108/3206 = 96.94%**
 
 | Модуль | Покрыто / исполняемо | Покрытие |
 |--------|-----------------------|----------|
-| `console` | 36/36 | 100% |
-| `arena` | 129/134 | 96.27% |
-| `async` | 190/192 | 98.96% |
-| `async_handle` | 72/84 | 85.71% |
-| `compose` | 126/145 | 86.90% |
+| `console` | 43/43 | 100% |
+| `arena` | 196/202 | 97.03% |
+| `async` | 204/205 | 99.51% |
+| `async_handle` | 73/84 | 86.90% |
+| `compose` | 139/152 | 91.45% |
 | `control` | 74/74 | 100% |
-| `dispatcher` | 105/118 | 88.98% |
-| `runner` | 161/175 | 92.00% |
+| `dispatcher` | 177/182 | 97.25% |
+| `runner` | 250/264 | 94.70% |
 | `signal` | 10/10 | 100% |
 | `id_alloc` | 12/12 | 100% |
 | `lifetime` | 11/11 | 100% |
-| `omniptr` | 27/27 | 100% |
-| `queue` | 95/100 | 95.00% |
+| `omniptr` | 29/29 | 100% |
+| `queue` | 120/122 | 98.36% |
 | `future` | 9/9 | 100% |
 | `promise` | 74/76 | 97.37% |
-| `routing` | 34/38 | 89.47% |
-| `service` | 23/23 | 100% |
-| `fs` | 33/34 | 97.06% |
+| `routing` | 35/39 | 89.74% |
+| `service` | 53/54 | 98.15% |
+| `fs` | 50/51 | 98.04% |
 | `backup` | 43/44 | 97.73% |
-| `channel` | 41/43 | 95.35% |
-| `cutex` | 59/64 | 92.19% |
+| `channel` | 133/135 | 98.52% |
+| `cutex` | 73/73 | 100% |
 | `get_runner` | 5/5 | 100% |
 | `polling` | 5/5 | 100% |
 | `post` | 9/9 | 100% |
-| `reattach` | 18/18 | 100% |
+| `reattach` | 15/15 | 100% |
 | `roaming` | 6/6 | 100% |
 | `spawn` | 9/9 | 100% |
-| `timeout` | 21/22 | 95.45% |
-| `io` | 369/401 | 92.02% |
-| `net` | 141/144 | 97.92% |
-| `clock` | 163/167 | 97.60% |
-| `kernelic` | 118/129 | 91.47% |
+| `timeout` | 35/36 | 97.22% |
+| `io` | 501/521 | 96.16% |
+| `net` | 309/315 | 98.10% |
+| `clock` | 192/199 | 96.48% |
+| `kernelic` | 214/215 | 99.53% |
 
-**Не покрыто (остаточные пробелы):** multishot CQE-пути kernelic (accept-multishot не
-используется в тестах), error-пути compose (несовместимые типы — compile-time),
-`kernelic` null-observer CQE.
+Осталось 98 непокрытых исполняемых строк. Наибольшее число — `io.h` (20), `runner.h` (14), `compose.h` (13), `async_handle.h` (11). В числе оставшихся путей обработка ошибок/нехватки памяти, отмена отдельных роутеров и специальные ветви scheduler. Отдельная метрика branch coverage не измерялась.
 
 B32/B33 проверяют отмену owning/direct `close_query`, move-assignment и self-move
 для `io::link` и net entities. В тесте повторно используется номер закрытого FD.
@@ -276,10 +272,10 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | O7 | `const_conversion` | operator const T*() const | ✅ |
 | O8 | `void_star_conversion` | operator void*() и operator const void*() | ✅ |
 | O9 | `arrow_operator` | operator->() даёт доступ к первому параметру | ✅ |
-| O10 | `address_of_operator` | operator&() возвращает T** | ⬜ (B3 исправлен, отдельный регресс-тест не реализован) |
+| O10 | `omniptr_fixture.address_of_operator` | Запись через T** меняет хранимый указатель. Проверены тип результата и адрес объекта. | ✅ |
 | O11 | `reset` | reset() обнуляет указатель | ✅ |
 | O12 | `equality` | operator== с другим omniptr | ✅ |
-| O13 | `wrong_type_cast` | Конструирование из типа не из списка — SFINAE (compile-time check) | ⬜ |
+| O13 | `omniptr_fixture.wrong_type_cast` | Проверки типов исключают неразрешённый указатель при сохранении явного void* и разрешённых типов. | ✅ |
 
 #### `id_alloc.h` — `id_alloc_fixture`
 
@@ -287,7 +283,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 |---|------|--------------|--------|
 | I1 | `id_alloc_free_cycle` | alloc() → free() → alloc() возвращает тот же ID | ✅ |
 | I2 | `id_alloc_unique` | Последовательные alloc() дают уникальные ID | ✅ |
-| I3 | `id_alloc_exhaust` | Исчерпание пула (если есть лимит) | ⬜ |
+| I3 | `id_alloc_fixture.id_alloc_exhaust` | Фиксированного лимита пула нет. После 4096 выдач проверены повторное использование освобождённых ID и переход к новому ID. | ✅ |
 | I4 | `async_id_allocator` | Синглтон + alloc/free работает | ✅ |
 
 #### `lifetime.h` — тесты в `omniptr_fixture`
@@ -342,24 +338,24 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | R5 | `router_slot_release` | release() вызывает виртуальный деструктор, get() = nullptr после | ✅ |
 | R6 | `router_slot_reset` | reset() обнуляет БЕЗ вызова деструктора | ✅ |
 | R7 | `router_slot_release_twice` | Двойной release() — без последствий | ✅ |
-| R8 | `router_slot_size_limit` | `static_assert` при превышении ACE_ROUTER_MEM_SIZE | ⬜ |
+| R8 | `router.size_contract` | Компилятор принимает граничный размер и выдаёт ожидаемую диагностику static_assert за пределом для копирования и перемещения. | ✅ |
 | R9 | `runner_router_handle_default_cancel` | cancel() по умолчанию — no-op | ✅ |
 | R10 | `redirect_not_overridden` | redirect() по умолчанию бросает logic_error | ✅ |
 
-#### `service.h` — `service_fixture` (не реализована)
+#### `service.h` — `service_fixture` и `signal_fixture`
 
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
-| V1 | `service_touch_spawns` | Первый touch() создаёт инстанс и spawn-ит service | ⬜ |
-| V2 | `service_detach_reattach` | После detach_set(true) → touch() делает respawn | ⬜ |
-| V3 | `service_signal_break` | Сигнал e_break → service приостанавливается | ⬜ |
-| V4 | `service_signal_shutdown` | Сигнал e_shutdown → service завершается | ⬜ |
-| V5 | `service_signal_idle` | Сигнал e_idle → service продолжает работу | ⬜ |
-| V6 | `service_inspect` | inspect() возвращает инстанс без respawn | ⬜ |
-| V7 | `service_thread_local` | e_thread_local: разные потоки — разные инстансы | ⬜ |
-| V8 | `service_thread_shared` | e_thread_shared: все потоки — один инстанс | ⬜ |
-| V9 | `service_promise_ping` | is_service_promise: ping() возвращает promise<bool> | ⬜ |
-| V10 | `service_routine_ping` | is_service_routine: ping() возвращает bool | ⬜ |
+| V1 | `service_fixture.first_touch_and_restart_after_routine_ping` | Первый touch в новом потоке конструирует ровно один локальный экземпляр и планирует одну задачу. Повторный touch до запуска не дублирует её. | ✅ |
+| V2 | `service_fixture.first_touch_and_restart_after_routine_ping` | Роль устаревшего detach_set(true) выполняет возврат false из ping. Следующий touch создаёт новую задачу для прежнего экземпляра. | ✅ |
+| V3 | `signal_fixture.signal_break_in_service` | Реальный interrupt добавляет одну приостановку между двумя вызовами ping локального сервиса. Проверены последовательные шаги yank_service. | ✅ |
+| V4 | `signal_fixture.signal_in_service` | Команда terminate завершает разделяемый сервис даже при true из ping. После сброса сигнала touch запускает его повторно. | ✅ |
+| V5 | `signal_fixture.service_signal_idle` | Обработчик e_idle выполняется на обоих опросах. После первого ping следующий yank_service сразу достигает второго ping без дополнительной приостановки. | ✅ |
+| V6 | `service_fixture.first_touch_and_restart_after_routine_ping` | После завершения первого поколения inspect возвращает прежний экземпляр и сохраняет runner пустым до нового touch. | ✅ |
+| V7 | `service_fixture.inspect_uses_distinct_thread_local_instances` | Существующий тест проверяет, что inspect локального сервиса в вызывающем и дополнительном потоках возвращает разные адреса. | ✅ |
+| V8 | `service_fixture.concurrent_touch_and_respawn` | Существующий тест сверяет адреса при одновременном touch восьми потоков. За каждое из трёх поколений выполняется ровно один ping разделяемого экземпляра. | ✅ |
+| V9 | `service_fixture.service_promise_ping` | Проверен концепт is_service_promise. Сервис ждёт ответы канала в promise<bool>, продолжает после true и завершает второе ожидание после false. | ✅ |
+| V10 | `service_fixture.first_touch_and_restart_after_routine_ping` | Проверен концепт is_service_routine. Синхронный ping возвращает bool и завершает каждое из двух поколений после одного вызова. | ✅ |
 
 ---
 
@@ -397,19 +393,19 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | A3 | `async_track` | track() возвращает trace ID | ✅ |
 | A4 | `async_track_dead` | track() возвращает unexpected для мёртвой корутины | ✅ |
 | A5 | `async_prefetch` | prefetch() не падает | ✅ |
-| A6 | `release_waiters` | release_waiters() пробуждает зарегистрированные waiter-ы | ⬜ |
-| A7 | `release_router` | release_router() освобождает текущий router | ⬜ |
-| A8 | `async_destructor_with_router` | ~async() вызывает router->cancel() + release() | ⬜ |
-| A9 | `async_destructor_no_router` | ~async() без роутера — только _coroutine.destroy() | ⬜ |
-| A10 | `await_ready_done` | inner coroutine done → await_ready = true | ⬜ |
-| A11 | `await_ready_with_router` | inner has _runner_router → await_ready = false (не будить) | ⬜ |
-| A12 | `await_ready_resumable` | inner resumable → _coroutine.resume(), проверка done | ⬜ |
-| A13 | `await_suspend_propagates_runner` | Внешняя корутина копирует _runner во внутреннюю | ⬜ |
-| A14 | `await_suspend_steals_router` | Внешняя корутина забирает router через operator<< | ⬜ |
-| A15 | `await_resume_void` | await_resume() для void-корутины | ⬜ |
-| A16 | `await_resume_typed` | await_resume() для typed-корутины возвращает значение | ⬜ |
+| A6 | `context_fixture.release_waiters` | Два ожидающих join регистрируются до завершения одной задачи. Двойной вызов release_waiters() будит каждого ровно один раз. До исправления async_router::redirect первый не просыпался, теперь очередь сохраняет обе регистрации. | ✅ |
+| A7 | `context_fixture.release_router` | Повторный release_router() уничтожает установленный router ровно один раз без cancel и снова разрешает возобновление. | ✅ |
+| A8 | `context_fixture.async_destructor_with_router` | При разрушении приостановленной задачи журнал router фиксирует cancel перед единственным освобождением. | ✅ |
+| A9 | `context_fixture.async_destructor_no_router` | Приостановленная задача без router и внешних наблюдателей освобождает владеющий токен в момент разрушения кадра. | ✅ |
+| A10 | `context_fixture.await_ready_done` | Две проверки await_ready() уже завершённой задачи возвращают true без повторного запуска. | ✅ |
+| A11 | `context_fixture.await_ready_with_router` | Две проверки await_ready() не будят задачу с активным router. После release_router() задача завершается. | ✅ |
+| A12 | `context_fixture.await_ready_resumable` | Первый вызов await_ready() доводит lazy-задачу до busy-приостановки, второй завершает её. Статус проверяется через observe(). | ✅ |
+| A13 | `context_fixture.await_suspend_propagates_runner` | Созданная вне runner дочерняя задача после первой приостановки через get_runner получает runner ожидающего родителя. | ✅ |
+| A14 | `context_fixture.await_suspend_steals_router` | Освобождение router через родительскую задачу до уничтожения кадров разблокирует дочернюю. Журнал подтверждает единственного владельца. | ✅ |
+| A15 | `context_fixture.await_resume_void` | Проверены тип void и сохранение статуса finished после вызова await_resume() завершённой задачи. | ✅ |
+| A16 | `context_fixture.await_resume_typed` | Проверена передача исходного unique_ptr через await_resume() без копирования и смены адреса. | ✅ |
 | A17 | `task_wrap_works` | task_wrap() оборачивает async<T> в task | ✅ |
-| A18 | `get_current_pool` | Возвращает текущий runner pool или nullptr вне runner | ⬜ |
+| A18 | `context_fixture.get_current_pool` | До и после run() get_current_pool() возвращает nullptr, внутри задачи совпадает с пулом из runner::get(). | ✅ |
 | A19 | `is_exist_false_when_done` | coroutine.done() → is_exist() = false | ✅ |
 | A20 | `async_move_leaves_source_null` | После move: source._coroutine = nullptr | ✅ |
 
@@ -421,22 +417,22 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
-| RN1 | `reattach_same_runner` | reattach на том же раннере → push_node в _pool | ⬜ |
-| RN2 | `reattach_different_runner` | reattach на другом раннере → push_node в _insert_pool | ⬜ |
-| RN3 | `reattach_front_same` | reattach_front → push_node_front | ⬜ |
-| RN4 | `reattach_front_different` | reattach_front на другом → _insert_pool | ⬜ |
-| RN5 | `reattach_idle_context` | reattach на idle контексте → runtime_error | ⬜ |
-| RN6 | `attach_increments_tasks` | attach() → ++_tasks_amount | ⬜ |
-| RN7 | `attach_front_increments_tasks` | attach_front() → ++_tasks_amount | ⬜ |
-| RN8 | `yank_non_resumable` | yank() задачи с e_detached → release_node, --_tasks_amount | ⬜ |
-| RN9 | `yank_with_router` | yank() задачи с router → redirect(node) | ⬜ |
-| RN10 | `yank_polling` | yank() задачи с _polling → service_pool | ⬜ |
-| RN11 | `yank_service` | yank_service() обрабатывает service-задачи | ⬜ |
-| RN12 | `fetch_task_node_local` | fetch из _pool когда _pull_source = e_local_pool | ⬜ |
-| RN13 | `fetch_task_node_insert` | fetch из _insert_pool когда _pool пуст | ⬜ |
-| RN14 | `fetch_task_node_empty` | Оба пула пусты → null omni_node | ⬜ |
+| RN1 | `runner_fixture.reattach_local_front_and_back` | Две локальные публикации через reattach исполняются в порядке FIFO раньше уже поставленной внешней задачи. Владение узлами переходит runner. | ✅ |
+| RN2 | `runner_fixture.reattach_foreign_front_and_back` | Другой runner в отдельном потоке возвращает принятую router задачу владельцу. Более поздняя локальная задача опережает обе внешние публикации. | ✅ |
+| RN3 | `runner_fixture.reattach_local_front_and_back` | Локальный reattach_front запускает задачу раньше двух уже готовых локальных задач и внешней публикации. | ✅ |
+| RN4 | `runner_fixture.reattach_foreign_front_and_back` | Вызов reattach_front из потока другого runner сохраняет порядок внешней FIFO и не опережает локальную очередь владельца. | ✅ |
+| RN5 | `runner_fixture.reattach_idle_context` | Обе версии reattach и reattach_front отклоняют пустой указатель и узел без корутины через runtime_error. Неудачная публикация сохраняет узел у вызывающей стороны. | ✅ |
+| RN6 | `runner_fixture.attach_and_attach_front_publish_each_task` | Вместо удалённого счётчика _tasks_amount проверен load(). Обычный attach резервирует один слот, каждый терминальный yank снимает один слот. | ✅ |
+| RN7 | `runner_fixture.attach_and_attach_front_publish_each_task` | Вызов attach_front поверх уже ожидающей задачи повышает load с 1 до 2. Два последовательных yank оставляют 1 и 0. | ✅ |
+| RN8 | `runner_fixture.yank_non_resumable` | Проверено терминальное состояние e_canceled вместо удалённого e_detached. После cancel и yank тело не исполняется, weak_ptr подтверждает освобождение кадра, load обнуляется. | ✅ |
+| RN9 | `runner_fixture.yank_with_router` | Принимающий router получает узел через redirect, runner становится свободным. Явное возвращение узла через reattach возобновляет задачу один раз. | ✅ |
+| RN10 | `runner_fixture.yank_polling_and_yank_service` | После polling(true) и приостановки обычный yank переводит задачу в режим is_polling. Следующий шаг доступен через yank_service. | ✅ |
+| RN11 | `runner_fixture.yank_polling_and_yank_service` | Два отдельных yank_service продолжают и завершают polling-задачу. Повторный вызов на пустой очереди возвращает false, load равен нулю. | ✅ |
+| RN12 | `runner_fixture.reattach_local_front_and_back` | Через run() проверен выбор локального источника при двух непустых очередях. Локальные продолжения выполняются раньше внешнего маркера. | ✅ |
+| RN13 | `runner_fixture.fetch_task_node_empty` | После пустого опроса внешний attach возвращает задачу в очередь вставки. При пустой локальной очереди yank извлекает и исполняет маркер, сохраняя баланс load. | ✅ |
+| RN14 | `runner_fixture.fetch_task_node_empty` | fetch_task_node возвращает пустой omni_node до публикации и при двух последовательных опросах после удаления последнего узла. | ✅ |
 | RN15 | `run_returns_false_when_idle` | run() когда нет задач → false | ✅ |
-| RN16 | `run_processes_128` | run() обрабатывает до 128 задач | ⬜ |
+| RN16 | `runner_fixture.run_processes_128` | Из 129 готовых задач первый run исполняет 128, второй завершает оставшуюся, третий возвращает false. Проверен порядок всех маркеров и уточнён лимит в Doxygen runner::run(). | ✅ |
 | RN17 | `load_empty` | Новый runner публикует нулевой runnable load | ✅ |
 | RN18 | `load_tracks_attach_completion` | Attach увеличивает load, completion возвращает его к нулю | ✅ |
 | RN19 | `empty_all_pools` | Все три пула пусты → empty() = true | ✅ |
@@ -456,19 +452,19 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
 | D1 | `schedule_and_run` | schedule(task) → задача выполняется | ✅ |
-| D2 | `schedule_specific_runner` | schedule(task, runner*) → задача на конкретный раннер | ⬜ |
+| D2 | `dispatcher_fixture.schedule_specific_runner_and_pending_work` | При двух runners все восемь задач явно назначены одному. Проверены его load до запуска и get_runner каждой задачи при свободном втором runner. | ✅ |
 | D3 | `reload_increase` | reload() с увеличением _runners_amount | ✅ |
 | D4 | `reload_decrease` | reload() с уменьшением (лишние раннеры останавливаются) | ✅ |
-| D5 | `reload_same` | reload() без изменений — без эффекта | ⬜ |
+| D5 | `dispatcher_fixture.reload_same` | Повторный reload с тем же числом runners возвращает true и сохраняет все три адреса, полученные через get_runner. | ✅ |
 | D6 | `empty_after_run` | Все раннеры idle → empty() = true | ✅ |
-| D7 | `empty_with_tasks` | Есть задачи → empty() = false | ⬜ |
+| D7 | `dispatcher_fixture.schedule_specific_runner_and_pending_work` | empty() переходит из true в false после постановки задач на конкретный runner и возвращается к true после run(). | ✅ |
 | D8 | `interrupt_signal` | interrupt() публикует конкретный `interruption_signal` и только его | ✅ |
 | D9 | `terminate_signal` | terminate() публикует конкретный `termination_signal` и только его | ✅ |
 | D10 | `reset_signal_drains_all_pending_signals` | смешанный набор signals дренируется полностью, повторный reset идемпотентен | ✅ |
 | D11 | `balanced_selection_uses_every_runner` | равный load распределяется по всем 4 runner-ам без index bias | ✅ |
-| D12 | `worker_round_lifecycle` | worker_round() обрабатывает задачи, спит при idle | ⬜ |
-| D13 | `config_fetch` | fetch_config() читает g_config._runners_amount | ⬜ |
-| D14 | `multi_runner_parallelism` | 4 раннера = задачи выполняются параллельно | ⬜ |
+| D12 | `dispatcher_fixture.worker_round_lifecycle` | Четыре порции задач после пустых run() исполняются на одном рабочем потоке. Сохранение thread_local счётчика исключает пересоздание потока с тем же ID. Проверен наблюдаемый цикл ожидания и пробуждения без измерения времени сна. | ✅ |
+| D13 | `dispatcher_fixture.dispatcher_reload_during_run` | Вместо удалённого fetch_config проверен публичный reload. После смены g_config._runners_amount с 1 на 3 и освобождения dispatcher задачи видят три разных runner. | ✅ |
+| D14 | `dispatcher_fixture.multi_runner_parallelism` | Четыре задачи одновременно встречаются под condition_variable в четырёх разных потоках, включая поток вызова run(). Ограниченное ожидание выявляет последовательное исполнение. | ✅ |
 | D15 | `multiple_schedule_run` | Последовательные schedule+run работают | ✅ (добавлен) |
 | D16 | `balanced_selection_scales_to_sixty_four_runners` | полный tie-cycle посещает все 64 runner-а | ✅ |
 | D17 | `selection_avoids_explicitly_overloaded_runner` | автоматический selector избегает runner с зарезервированной очередью | ✅ |
@@ -491,8 +487,8 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | S2 | `interruption_signal_action` | action() → e_break | ✅ |
 | S3 | `sig_pipe_push_pop` | push() → pop() возвращает тот же signal_handler | ✅ |
 | S4 | `sig_pipe_empty` | Пустой pipe: pop() возвращает null | ✅ |
-| S5 | `signal_in_service` | Сигнал e_shutdown останавливает service | ⬜ |
-| S6 | `signal_break_in_service` | Сигнал e_break приостанавливает service | ⬜ |
+| S5 | `signal_fixture.signal_in_service` | terminate через общую очередь останавливает сервис после первого ping, оставляет сигнал другим слушателям и допускает повторный запуск после reset_signal. | ✅ |
+| S6 | `signal_fixture.signal_break_in_service` | interrupt через общую очередь приостанавливает текущую итерацию. После reset_signal один шаг продолжает её, следующий выполняет новый ping. | ✅ |
 
 ---
 
@@ -503,22 +499,22 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
 | C1 | `or_await_left_wins` | or: левый завершается первым → index 0 | ✅ |
-| C2 | `or_await_right_wins` | or: правый завершается первым → index 1 | ⬜ |
-| C3 | `or_await_void_void` | or двух void → результат int | ⬜ |
-| C4 | `or_await_typed_void` | or(T, void) → optional<T> | ⬜ |
-| C5 | `or_await_void_typed` | or(void, T) → optional<T> | ⬜ |
-| C6 | `or_await_typed_typed` | or(T, U) → variant<T, U> | ⬜ |
+| C2 | `compose_extra_fixture.or_await_right_wins` | Единственный готовый правый канал даёт индекс 1 и правильное значение при одинаковых типах операндов. | ✅ |
+| C3 | `compose_extra_fixture.or_await_void_void` | Гонка двух void-операций возвращает int с индексом победителя в обоих порядках пробуждения. | ✅ |
+| C4 | `compose_extra_fixture.or_await_typed_void` | Проверены тип optional<int>, заполненный результат с нулём при победе слева и nullopt при победе void справа. | ✅ |
+| C5 | `compose_extra_fixture.or_await_void_typed` | Проверены тип optional<int>, nullopt при победе void слева и заполненный результат с нулём при победе справа. | ✅ |
+| C6 | `compose_extra_fixture.or_await_typed_typed` | Для обеих ветвей проверены точный тип variant<int, long>, индекс и значение выигравшего канала. | ✅ |
 | C7 | `and_await_both_succeed` | and: оба завершаются → результат void | ✅ |
-| C8 | `and_await_typed_void` | and(T, void) → T | ⬜ |
-| C9 | `and_await_void_typed` | and(void, T) → T | ⬜ |
-| C10 | `and_await_typed_typed` | and(T, U) → tuple<T, U> | ⬜ |
+| C8 | `compose_extra_fixture.and_await_typed_void` | Обе последовательности доставки проверяют ожидание обоих операндов и возврат только левого int. | ✅ |
+| C9 | `compose_extra_fixture.and_await_void_typed` | Обе последовательности доставки проверяют ожидание обоих операндов и возврат только правого int. | ✅ |
+| C10 | `compose_extra_fixture.and_await_typed_typed` | При завершении правой ветки первой проверены ожидание левой, тип tuple<int, long> и порядок значений в кортеже. | ✅ |
 | C11 | `operator_pipe` | pipe: цепочка выполняется | ✅ |
-| C12 | `operator_pipe_void` | void >> void: вызов без аргументов | ⬜ |
-| C13 | `compose_function` | compose(sender, responder) | ⬜ |
+| C12 | `compose_extra_fixture.operator_pipe_void` | После завершения void-отправителя вызывается ровно один раз обработчик без параметров. До открытия канала обработчик не вызывается. | ✅ |
+| C13 | `compose_extra_fixture.compose_function` | Прямой вызов ace::core::compose с отложенным чтением передаёт значение вызываемому объекту и возвращает преобразованный результат. | ✅ |
 | C14 | `or_await_composed_3` | or(a, b, c) — три future | ✅ (исправлен баг variant emplace в or_await::observer для typed-race) |
-| C15 | `and_await_composed_3` | and(a, b, c) — три future | ⬜ |
-| C16 | `or_await_cancel_observer` | cancel одного из observer-ов в or | ⬜ |
-| C17 | `or_await_router_cancel` | cancel во время гонки | ⬜ |
+| C15 | `compose_extra_fixture.and_await_composed_3` | Три ветки заканчиваются в порядке 3, 1, 2. Продолжение ждёт все три и получает tuple в порядке операндов. | ✅ |
+| C16 | `compose_extra_fixture.or_await_cancel_observer` | Проверены состояния обоих observer через control_block_handle на реальных ожиданиях канала. Победитель finished, проигравший done без finished и не забирает новые данные. | ✅ |
+| C17 | `compose_extra_fixture.or_await_router_cancel` | Отмена внешней гонки с двумя зарегистрированными observer останавливает обоих без продолжения, после чего оба канала сохраняют новые сообщения. | ✅ |
 | C18 | `or_await_two_typed` | or(T, T) — одинаковые типы: проверка что emplace вместо get работает | ✅ (фикс: или в or_ping_automaton_loop_no_value_loss) |
 
 ---
@@ -529,14 +525,14 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
-| AH1 | `join_handler_await_ready` | await_ready = false пока не done | ⬜ |
-| AH2 | `join_handler_await_ready_done` | await_ready = true когда done | ⬜ |
-| AH3 | `join_handler_await_suspend` | await_suspend регистрирует waiter | ⬜ |
-| AH4 | `join_handler_await_resume` | await_resume возвращает finished для успешной void-корутины (регрессия B4) | ⬜ |
+| AH1 | `spawn_fixture.join_handler_await_ready` | Обработчик join остаётся неготовым до первого запуска и на промежуточной приостановке задачи. | ✅ |
+| AH2 | `spawn_fixture.join_handler_await_ready_done` | После завершения задачи готовы и ранее полученный, и новый обработчики join. | ✅ |
+| AH3 | `spawn_fixture.join_handler_await_suspend` | Ожидающий join паркуется до запуска цели, а после её завершения возвращается на runner с результатом true. | ✅ |
+| AH4 | `spawn_fixture.join_handler_await_resume` | Регрессия B4 проверяет bool-результат сохранённого обработчика после успешного co_return и отмены void-задачи. | ✅ |
 | AH5 | `spawn_and_join` | spawn → done-опрос → задача завершена | ✅ |
 | AH6 | `join_after_cancel` | join() на отменённой → false | ✅ |
 | AH7 | `handle_done` | done() возвращает true после завершения | ✅ |
-| AH8 | `handle_cancel` | cancel() отменяет корутину | ⬜ |
+| AH8 | `spawn_fixture.handle_cancel` | Двойной cancel остановленной на канале spawn-задачи даёт false через ранее полученный join, освобождает кадр, сохраняет позднее сообщение и не запускает продолжение. | ✅ |
 | AH9 | `check_valued_spawn_cancel` | join() на отменённой valued-таске → nullopt (cancel не даёт статусу стать e_finished) | ✅ |
 | AH10 | `check_valued_spawn_join_value` | join() на завершённой valued-таске → возвращает правильное значение из co_return | ✅ |
 | AH11 | `automaton_join_returns_nullopt_when_pending_yield_was_consumed` | Валидная ready/resume race возвращает nullopt после consumed yield и отменяет automaton (B16/B29) | ✅ |
@@ -598,7 +594,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | AY4 | `any_release` | release() освобождает память через deleter | ✅ |
 | AY5 | `any_move` | Move-конструктор с exchange обнуляет источник | ✅ |
 | AY6 | `any_destructor` | Деструктор с данными не падает | ✅ |
-| AY7 | `any_copy` | Копирование запрещено (shallow-copy → double-free) | ⬜ (удалён) |
+| AY7 | `io_any_fixture.any_copy`, `io_any_fixture.any_owns_lvalue_copy`, `io_any_fixture.any_overaligned_lvalue`, `io_any_fixture.any_throwing_copy` | Сам holder остаётся move-only. До исправления is_constructible ошибочно принимал any& и const any&&, а обычные lvalue не компилировались из-за placement new ссылки. Проверены независимое владение копиями mutable и const lvalue, отказ для некопируемого lvalue, alignment 128 и очистка при исключении конструктора. | ✅ |
 
 #### `io_hanged_fixture`
 
@@ -742,7 +738,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | CH9 | `channel_mpmc` | 4 producer-а и 4 consumer-а: exact-once delivery и отсутствие stale waiters | ✅ |
 | CH10 | `channel_st` | local<T,N> на одном потоке | ✅ |
 | CH11 | `channel_bounded` | полный канал отклоняет push, pending_push ожидает | ✅ |
-| CH12 | `channel_dyn` | dyn шина: динамическое расширение | ⬜ |
+| CH12 | `channel_extra_fixture.channel_dyn` | Две серии по 8192 move-only сообщений проверяют рост динамической шины, FIFO и повторное использование после опустошения. | ✅ |
 | CH13 | `channel_router_cancel` | cancel во время ожидания pull | ✅ |
 | CH14 | `channel_notify` | notify пробуждает ожидающих | ✅ |
 | CH15 | `channel_router_redirect` | redirect сохраняет waiter | ✅ |
@@ -768,21 +764,21 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
 | CX1 | `try_lock_free` | try_lock() на свободном → true | ✅ |
-| CX2 | `cutex_try_lock_busy` | try_lock() на занятом → false | ⬜ |
-| CX3 | `cutex_capture_suspends` | capture() на занятом → корутина суспендится | ⬜ |
-| CX4 | `cutex_sync_wakes` | sync() пробуждает следующего ожидающего | ⬜ |
+| CX2 | `cutex_extra_fixture.busy_without_waiter` | Повторный try_lock на занятом control возвращает false. | ✅ |
+| CX3 | `cutex_extra_fixture.fifo_channel_handoff` | До освобождения владельцем ни один из 128 ожидающих не записал результат. | ✅ |
+| CX4 | `cutex_extra_fixture.roaming_with_spawn_and_cutex` | Освобождение владельцем будит ожидающий sync на его раннере. После release задача возвращается на исходный раннер. | ✅ |
 | CX5 | `proxy_double_capture` | Повторный capture() без sync() → logic_error | ✅ |
 | CX6 | `proxy_double_sync` | Повторный sync() — no-op | ✅ |
 | CX7 | `proxy_destructor_sync` | ~proxy() вызывает sync() автоматически | ✅ |
-| CX8 | `cutex_proxy_volatile` | volatile proxy корректно работает | ⬜ |
-| CX9 | `cutex_notify_rescheduling` | _rescheduling = true → waiter мигрирует | ⬜ |
-| CX10 | `cutex_pending_notify` | pending_notify: если notify() не удался → повтор | ⬜ |
-| CX11 | `cutex_cancel_in_queue` | cancel задачи в очереди ожидания | ⬜ |
-| CX12 | `cutex_cancel_after_capture` | cancel после захвата → proxy деструктор освобождает | ⬜ |
-| CX13 | `cutex_guard_raii` | ace::guard + co_await capture → авто sync | ⬜ |
-| CX14 | `cutex_high_contention` | 100+ корутин на одном cutex → порядок FIFO | ⬜ |
-| CX15 | `cutex_notify_no_waiter` | notify() без ожидающих → false | ⬜ |
-| CX16 | `cutex_router_redirect` | redirect сохраняет waiter в очередь | ⬜ |
+| CX8 | `cutex_extra_fixture.volatile_guard` | Один volatile guard поддерживает capture, sync и явное освобождение после каждого захвата. | ✅ |
+| CX9 | `cutex_extra_fixture.roaming_with_spawn_and_cutex`, `cutex_extra_fixture.nested_sync_restores_active_runner` | Действующая политика roaming разрешает перенос к владельцу при sync и восстанавливается после release. | ✅ |
+| CX10 | `cutex_extra_fixture.pending_notify` | Первый опрос пустой очереди повторяется после публикации ожидающей задачи на другом раннере. | ✅ |
+| CX11 | `cutex_extra_fixture.cancel_in_queue`, `cutex_extra_fixture.cancel_sync_waiter_and_owner` | Отменённая задача не входит в критическую секцию, а следующая успешно захватывает cutex. | ✅ |
+| CX12 | `cutex_extra_fixture.cancel_after_capture`, `cutex_extra_fixture.cancel_sync_waiter_and_owner`, `cutex_extra_fixture.teardown_keeps_nested_sync_diagnostic` | Отмена владельца, ожидающего чтения канала, уничтожает guard и позволяет следующему захвату завершиться. | ✅ |
+| CX13 | `cutex_extra_fixture.fifo_channel_handoff` | Каждая из 128 задач передаёт владение через деструктор guard без явного release. | ✅ |
+| CX14 | `cutex_extra_fixture.fifo_channel_handoff` | 128 последовательно зарегистрированных задач входят в критическую секцию в порядке FIFO. | ✅ |
+| CX15 | `cutex_extra_fixture.busy_without_waiter` | При наличии конкуренции до регистрации узла notify возвращает false. | ✅ |
+| CX16 | `cutex_extra_fixture.notify_without_runner` | После перенаправления в очередь единственный notify с внешнего потока возвращает задачу исходному раннеру. | ✅ |
 | CX17 | `explicit_release_allows_reacquire` | Ручной release после sync позволяет повторный захват | ✅ |
 #### `cutex_fixture`: regression misuse contract
 
@@ -799,10 +795,10 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
 | SP1 | `spawn_returns_handle` | co_await spawn(task) → async_handle | ✅ |
-| SP2 | `spawn_on_specific_runner` | spawn с указанием runner | ⬜ |
+| SP2 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | Текущий spawn принимает только дочернюю задачу. Родитель явно переходит на выбранный runner, get_runner ребёнка подтверждает наследование цели, join завершается успешно. | ✅ |
 | SP3 | `post_uses_attach_front` | post → задача в начало очереди | ✅ |
-| SP4 | `reattach_changes_runner` | reattach(runner*) → _runner обновляется | ⬜ |
-| SP5 | `reattach_router_redirect` | reattach_router::redirect обновляет _runner + reattach | ⬜ |
+| SP4 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | get_runner возвращает исходный runner до reattach и целевой после возобновления на нём. | ✅ |
+| SP5 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | После выполнения только исходного runner у цели load равен 1, продолжение ещё не началось. Router меняет цель, а публикацию узла выполняет runner после redirect. | ✅ |
 | SP6 | `roaming_true` | roaming(true) → _roaming = true | ✅ |
 | SP7 | `roaming_false` | roaming(false) → _roaming = false | ✅ |
 | SP8 | `polling_true` | polling(true) → задача идёт в _service_pool | ✅ |
@@ -836,16 +832,16 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
-| FS1 | `file_open_rdonly` | open_rdonly() → file_link | ⬜ |
-| FS2 | `file_open_wronly` | open_wronly() → file_link | ⬜ |
-| FS3 | `file_open_rewrite` | open_rewrite() → file_link | ⬜ |
+| FS1 | `fs_fixture.file_open_rdonly` | Чтение возвращает исходные байты, попытка записи даёт -EBADF через outcast. | ✅ |
+| FS2 | `fs_fixture.file_open_wronly` | Создание отсутствующего файла, запрет чтения с -EBADF и сохранение обеих записей при повторном открытии на добавление. | ✅ |
+| FS3 | `fs_fixture.file_open_rewrite` | Новый файл доступен для чтения и записи, начальное чтение даёт EOF, после записи проверено содержимое. Усечение существующего файла отдельно проверяет FS12. | ✅ |
 | FS4 | `file_open_fail` | open() несуществующего файла на чтение → error | ✅ |
 | FS5 | `file_write` | write() через file_link | ✅ (в file_write_and_read) |
 | FS6 | `file_writeln` | writeln() через file_link | ✅ (в file_write_and_read) |
 | FS7 | `file_read` | read() через file_link | ✅ (в file_write_and_read) |
-| FS8 | `file_read_str` | read_str() через file_link | ⬜ |
-| FS9 | `file_output_action` | output_action использует kernel_controller::writev | ⬜ |
-| FS10 | `file_input_action` | input_action использует read_query | ⬜ |
+| FS8 | `fs_fixture.file_read_str` | Взамен отсутствующего read_str проверены read(std::string&) и read_buf с as<std::string>(), включая встроенный NUL, неперезаписанный хвост, EOF и две полные порции данных. | ✅ |
+| FS9 | `fs_fixture.file_output_action` | Управляемая очередь фиксирует один IORING_OP_WRITEV с двумя iovec для текста и перевода строки. Данные сверены до доставки CQE. | ✅ |
+| FS10 | `fs_fixture.file_input_action` | Публичный file_link::read формирует IORING_OP_READ с адресом и размером буфера и offset -1 для общей позиции, возвращает длину короткого чтения. | ✅ |
 | FS11 | `file_write_and_read` | Полный цикл write → read → verify | ✅ (добавлен) |
 | FS12 | `open_rewrite_truncates_existing_file` | Повторная короткая запись усекает старый хвост (B15) | ✅ |
 | FS13 | `file_self_move_preserves_path` | Self-move сохраняет pathname и idle FD state (B31) | ✅ |
@@ -863,20 +859,20 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 (свободные функции в `ace`, определены в `console.h` под `#ifdef ACE_H` —
 доступны, т.к. `tests/environment.h` включает `ace/ace.h` раньше `ace/console.h`).
 `ace::println("{}", 42)` ≡ `ace::console::println("{}", 42)` — покрывается тот
-же код консоли. Алиас `ace::input` (≡ `ace::console::input`) в тестах не
-используется (stdin не покрыт).
+же код консоли. Тест `input_link` вызывает `ace::input` с подменой stdin,
+проверяет чтение до EOF и восстановление исходного потока.
 
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
-| CN1 | `println_format` | println(fmt, args...) | ⬜ |
+| CN1 | `console_fixture.println_format` | Короткий алиас println подставляет строку и число с ведущими нулями, добавляет ровно один перевод строки. | ✅ |
 | CN2 | `println_string_view` | println(string_view) через `ace::println` | ✅ |
 | CN3 | `println_empty` | println() — пустая строка | ✅ |
 | CN4 | `print_format` | print(fmt, args...) без newline через `ace::print` | ✅ |
 | CN5 | `print_string_view` | print(string_view) | ✅ |
-| CN6 | `stdin_link` | stdin_link() возвращает валидный link | ⬜ |
-| CN7 | `stdout_link` | stdout_link() возвращает валидный link | ⬜ |
-| CN8 | `input_link` | input_link() для stdin | ⬜ |
-| CN9 | `output_link` | output_link() для stdout | ⬜ |
+| CN6 | `console_fixture.stdin_link` | Повторные обращения возвращают один валидный file_link, совпадающий с исходным input_link. | ✅ |
+| CN7 | `console_fixture.stdout_link` | Стандартный file_link вывода валиден, отличен от stdin и сохраняет идентичность при перенаправлении. | ✅ |
+| CN8 | `console_fixture.input_link` | Проверены установка и восстановление stdin, чтение через ace::input до EOF и независимость вывода. Источник в памяти исключает зависимость от терминала. | ✅ |
+| CN9 | `console_fixture.output_link` | Два последовательных перенаправления разделяют байты print и println, установка возвращает выбранный link и сохраняет ввод. | ✅ |
 
 ---
 
@@ -990,27 +986,27 @@ its thread-local protocol.
 |---|------|---------------|--------|
 | X1 | `cancel_spawned_with_timeout` | spawn → timeout → cancel: проверка что cancel освобождает таймер и корутину | ✅ |
 | X2 | `cancel_spawned_with_channel` | spawn → channel.pull → cancel: waiter удаляется из канала | ✅ |
-| X3 | `cancel_spawned_with_cutex` | spawn → cutex.capture → cancel: proxy освобождает cutex | ⬜ |
-| X4 | `cancel_spawned_with_recv` | spawn → recv → cancel: io_uring запрос отменяется | ⬜ |
-| X5 | `reattach_during_timeout` | timeout → reattach на другой раннер → таймер срабатывает на новом раннере | ⬜ |
-| X6 | `roaming_with_spawn_and_cutex` | roaming + spawn на другом раннере + cutex: гонка с миграцией | ⬜ |
-| X7 | `polling_with_timeout` | polling(true) → timeout → задача в service + clock | ⬜ |
-| X8 | `or_compose_with_cancel` | timeout or recv → cancel ор-композиции → оба observer-а отменяются | ⬜ |
+| X3 | `cutex_extra_fixture.cancel_after_capture` | После отмены spawned-задачи join сообщает об отмене, а следующий владелец входит в критическую секцию. | ✅ |
+| X4 | `io_submission_fixture.cancel_spawned_with_recv` | В управляемом кольце проверено, что отмена после spawn и RECV адресует ASYNC_CANCEL исходному user_data. Подтверждение и завершение операции разделены, тело не продолжается, кадр освобождён. | ✅ |
+| X5 | `dispatcher_fixture.reattach_during_timeout` | Задача сначала ждёт таймер на исходном runner, переносит созданный timeout через reattach и регистрирует его на целевом runner при co_await. Проверены смена потока, место пробуждения и нижняя граница времени. Уже ожидающая таймер корутина сама вызвать reattach не может. | ✅ |
+| X6 | `cutex_extra_fixture.roaming_with_spawn_and_cutex` | Проверены runner до sync, внутри критической секции и после release, исходный roaming и результат join. | ✅ |
+| X7 | `spawn_extra_fixture.polling_with_timeout` | Задача переходит в очередь сервисов, затем таймер забирает узел до истечения срока. Проверены единственная готовая задача clock, нижняя граница ожидания и возврат в polling после пробуждения. | ✅ |
+| X8 | `io_submission_fixture.or_compose_with_cancel` | Внешняя отмена после регистрации обоих наблюдателей снимает таймер, отменяет конкретный RECV и освобождает задачу без продолжения. | ✅ |
 | X9 | `and_compose_with_cancel` | spawn and channel → cancel → оба observer-а отменяются | ✅ |
-| X10 | `pipe_with_channel` | pusher >> channel.pull: значение передаётся через канал | ⬜ |
+| X10 | `compose_extra_fixture.pipe_with_channel` | Цепочка operator>> передаёт через канал отложенное значение. Следующий обработчик получает только указатель на канал и читает payload через pull(). Тест размещён рядом с другими проверками operator>>. | ✅ |
 | X11 | `spawn_post_interaction` | spawn + post одновременно → порядок выполнения | ✅ |
 | X12 | `channel_with_timeout` | timeout or timeout → гонка | ✅ |
 | X13 | `cutex_with_timeout` | cutex.capture or timeout → гонка за мьютексом | ✅ |
-| X14 | `cutex_with_channel` | Под cutex пишем в channel | ⬜ |
-| X15 | `reattach_with_cancel` | reattach во время выполнения → cancel на новом раннере | ⬜ |
-| X16 | `dispatcher_reload_during_run` | reload() во время run() → раннеры переконфигурируются | ⬜ |
+| X14 | `cutex_extra_fixture.fifo_channel_handoff` | Запись в канал под cutex доставляет ровно один идентификатор за каждую передачу владения. | ✅ |
+| X15 | `spawn_extra_fixture.reattach_with_cancel` | После миграции и парковки на канале задача отменяется на целевом runner. Наблюдатель видит отмену, последующая отправка не будит задачу и не теряет значение. | ✅ |
+| X16 | `dispatcher_fixture.dispatcher_reload_during_run` | По действующему контракту смена числа runners во время run отклоняется. Задача продолжает работу на прежнем runner, повторный reload после завершения успешно применяет ту же конфигурацию. | ✅ |
 | X17 | `multi_runner_cutex_count` | 4 раннера, 4×1000 корутин на cutex → счётчик корректен | ✅ |
-| X18 | `multi_runner_channel` | 4 раннера, producer/consumer через канал | ⬜ |
+| X18 | `channel_extra_fixture.bounded_pending_push_multiple_producers` | Существующий тест на четырёх раннерах с четырьмя отправителями и четырьмя получателями проверяет все 400 сообщений без потерь и повторов. | ✅ |
 | X19 | `multi_runner_spawn` | spawn на разных раннерах, все завершаются | ✅ |
 | X20 | `interrupt_during_timeout` | interrupt() во время timeout → корутина завершается | ✅ |
 | X21 | `terminate_during_run` | terminate() во время run → все раннеры останавливаются | ✅ |
-| X22 | `socket_echo_multi_client` | 2+ клиентов на одном сервере | ⬜ |
-| X23 | `socket_echo_with_cancel` | recv or timeout → cancel выигравшей ветки | ⬜ |
+| X22 | `socket_echo_fixture.socket_echo_multi_client` | Два TCP-клиента подключаются до accept на одном loopback listener. Сервер обслуживает их в обратном порядке, каждый клиент получает свой байт. | ✅ |
+| X23 | `socket_echo_fixture.socket_echo_with_cancel` | Обе ветки поочерёдно выигрывают на одном TCP-соединении. Согласно контракту or отменяется проигравший наблюдатель. После таймаута и дренирования CQE проверены повторный recv, снятие таймера и точное эхо. | ✅ |
 | X24 | `fs_write_read_cycle` | write → read → verify | ✅ |
 | X25 | `stress_spawn_cancel` | 100 spawn → cancel всех → нет утечек | ✅ |
 | X26 | `channel_clean_after_run` | Каналы пусты после run (no waiter leak) | ✅ (добавлен) |
@@ -1059,52 +1055,52 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/arena_fixture.cpp` | `arena_fixture` | 26 |
 | `tests/backup_fixture.cpp` | `backup_fixture` | 20 |
 | `tests/base_fixture.cpp` | `base_fixture` | 19 |
-| `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 28 |
+| `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 29 |
 | `tests/channel_fixture.cpp` | `channel_fixture` | 1 |
 | `tests/clock_initialization_fixture.cpp` | `clock_initialization_fixture` | 2 |
-| `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 3 |
-| `tests/console_fixture.cpp` | `console_fixture` | 4 |
-| `tests/context_fixture.cpp` | `context_fixture` | 17 |
+| `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 17 |
+| `tests/console_fixture.cpp` | `console_fixture` | 9 |
+| `tests/context_fixture.cpp` | `context_fixture` | 29 |
 | `tests/control_block_fixture.cpp` | `control_block_fixture` | 14 |
 | `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 15 |
-| `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 5 |
+| `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 17 |
 | `tests/cutex_fixture.cpp` | `cutex_fixture` | 5 |
-| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 17 |
-| `tests/fs_fixture.cpp` | `fs_fixture` | 13 |
+| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 23 |
+| `tests/fs_fixture.cpp` | `fs_fixture` | 19 |
 | `tests/future_traits_fixture.cpp` | `future_traits_fixture` | 8 |
 | `tests/get_runner_fixture.cpp` | `get_runner_fixture` | 1 |
-| `tests/id_alloc_fixture.cpp` | `id_alloc_fixture` | 3 |
-| `tests/io_any_fixture.cpp` | `io_any_fixture` | 4 |
+| `tests/id_alloc_fixture.cpp` | `id_alloc_fixture` | 4 |
+| `tests/io_any_fixture.cpp` | `io_any_fixture` | 8 |
 | `tests/io_buffer_fixture.cpp` | `io_buffer_fixture` | 40 |
 | `tests/io_entity_fixture.cpp` | `io_entity_fixture` | 51 |
 | `tests/frame_alignment_fixture.cpp` | `frame_alignment_fixture` | 7 |
-| `tests/io_submission_fixture.cpp` | `io_submission_fixture` | 18 |
+| `tests/io_submission_fixture.cpp` | `io_submission_fixture` | 20 |
 | `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 9 |
 | `tests/io_hanged_fixture.cpp` | `io_hanged_fixture` | 5 |
-| `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 12 |
+| `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 14 |
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 13 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 20 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 9 |
-| `tests/runner_fixture.cpp` | `runner_fixture` | 11 |
-| `tests/service_fixture.cpp` | `service_fixture` | 8 |
-| `tests/signal_fixture.cpp` | `signal_fixture` | 4 |
-| `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 12 |
-| `tests/spawn_extra_fixture.cpp` | `spawn_extra_fixture` | 9 |
-| `tests/spawn_fixture.cpp` | `spawn_fixture` | 10 |
+| `tests/runner_fixture.cpp` | `runner_fixture` | 20 |
+| `tests/service_fixture.cpp` | `service_fixture` | 10 |
+| `tests/signal_fixture.cpp` | `signal_fixture` | 7 |
+| `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 14 |
+| `tests/spawn_extra_fixture.cpp` | `spawn_extra_fixture` | 12 |
+| `tests/spawn_fixture.cpp` | `spawn_fixture` | 15 |
 | `tests/timer_fixture.cpp` | `timer_fixture` | 20 |
 | `tests/yield_fixture.cpp` | `yield_fixture` | 10 |
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **492** |
+| **Итого: 40 файлов** | | **581** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **500 ACE** tests:
-492 GTests, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **590 ACE** tests:
+581 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 499 tests. `ace_entry=true` добавляет fallback test.
+capability и содержит 589 tests. `ace_entry=true` добавляет fallback test.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -1222,7 +1218,7 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 python3 discover_tests.py discover tests/*_fixture.cpp
 ```
 
-Команда возвращает 492 уникальных имён GTest. Meson выполняет эту же
+Команда возвращает 581 уникальных имён GTest. Meson выполняет эту же
 команду при setup, регистрирует каждый name отдельным `--gtest_filter`, а
 `ace_tests.discovery_consistency` через `verify` подтверждает совпадение списка
 source declarations с `ace_tests --gtest_list_tests`.
@@ -1744,3 +1740,26 @@ ASan+UBSan с проверкой LSan прошёл 500/500, TSan прошёл 49
 В каждом профиле `ace_tests --gtest_shuffle --gtest_repeat=3` прошёл
 1476/1476, а `ace_tests --gtest_shuffle --gtest_repeat=20 --gtest_filter='arena_fixture.*:channel_extra_fixture.*:channel_fixture.*'`
 прошёл 1100/1100. Пропущенных тестов нет.
+
+## Покрытие 108 сценариев на ветке brainstorm
+
+Для 108 карточек из `board/Tasks/testing/` проверено соответствие действующему API.
+Добавлено 89 GTest. Часть критериев проверяется совместно или уже имела
+подходящий тест. В том числе X18 проверяют четыре отправителя и четыре
+получателя с точной сверкой 400 сообщений. Ограничение R8 проверяет
+`tests/check_router_size_contract.py` для копирования и перемещения.
+Регрессии B99–B107 покрывают очередь join, владение io::any, допустимые
+типы omniptr, жизненный цикл guard при миграции и отмене, сохранение runner при припаркованном cutex waiter и сборку typed/void корутин Clang.
+
+Повторная проверка 2026-12-22 на хосте с io_uring и loopback: GCC 16.2.1, ASan+UBSan с LSan — 590/590, TSan — 589/589. В каждом профиле все 581 GTest прошли пять перемешанных запусков. Clang 22.1.8, ASan+UBSan с LSan — 590/590. Проверка router.size_contract прошла во всех трёх сборках.
+
+Команды для каждого каталога сборки с настройкой `test_sanitizers`
+в `address,undefined` или `thread` соответственно.
+
+```sh
+meson compile -C "$build" -j8
+"$build"/ace_tests --gtest_shuffle --gtest_repeat=5
+meson test -C "$build" --suite ace --no-rebuild --print-errorlogs --num-processes 6
+```
+
+Дополнительно выполнена отдельная GCC ASan coverage-сборка (`-Dtests=true -Dcoverage=true -Dtest_sanitizers=address`), полный `ace_tests --gtest_shuffle --gtest_random_seed=527` — 581/581. По всем 40 fixture TU собраны `gcov -j` JSON и объединены уникальные строки `include/ace/**`: 3108/3206 = 96.94%. Doxygen завершился без предупреждений. Журналы: `/tmp/ace-108-cov-run.log`, `/tmp/ace-108-coverage-union.json`, `/tmp/ace-108-doxygen/warnings.log`.

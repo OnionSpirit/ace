@@ -41,10 +41,13 @@
 
 #include <climits>
 #include <cerrno>
+#include <concepts>
 #include <format>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <unistd.h>
 
@@ -832,10 +835,9 @@ namespace ace::io::detail {
     /**
      * @brief Type-erased heap-allocated value holder.
      *
-     * @details Stores an arbitrary copy-constructible value on the heap and
-     * destroys it when the @c any goes out of scope.  Supports move semantics
-     * and explicit @c release() to drop the managed value without destroying
-     * the @c any itself.
+     * @details Owns one heap-allocated value, copied from an lvalue or moved
+     * from an rvalue. The holder itself is move-only. Its destructor and
+     * @c release() destroy the value exactly once.
      */
     class ace::io::any {
 
@@ -848,9 +850,8 @@ namespace ace::io::detail {
          * @param mem Raw heap pointer to destroy.
          */
         template <typename target_t>
-        static void deleter_impl(void* mem) {
-            static_cast<target_t*>(mem)->~target_t();
-            free(mem);
+        static void deleter_impl(void* mem) noexcept {
+            ::delete static_cast<target_t*>(mem);
         }
 
     public:
@@ -883,16 +884,24 @@ namespace ace::io::detail {
         }
 
         /**
-         * @brief Constructs from an arbitrary value (heap-allocated copy/move).
-         * @tparam data_t Value type to store.
-         * @param data Value to store.
+         * @brief Stores a copy or move of the supplied value.
+         * @tparam data_t Source type. Its decayed type must be constructible
+         * from the argument and have a non-throwing destructor. Excludes
+         * @c any itself so forwarding cannot bypass deleted copy operations.
+         * @param data Value to store. Pointers, including decayed arrays, do
+         * not transfer ownership of their pointees.
+         * @details Allocation failure leaves an empty holder. The allocation
+         * respects the stored type's alignment and is freed if construction fails.
+         * @throws Propagates exceptions from the stored value's constructor.
          */
         template <typename data_t>
-        any(data_t&& data) noexcept {
-            if (void* mem = malloc(sizeof(data_t))) {
-                new (mem) data_t(std::forward<data_t>(data));
-                _data = mem;
-                _deleter = deleter_impl<data_t>;
+        requires (not std::same_as<std::decay_t<data_t>, any>)
+            and std::constructible_from<std::decay_t<data_t>, data_t&&>
+        any(data_t&& data) noexcept(std::is_nothrow_constructible_v<std::decay_t<data_t>, data_t&&>) {
+            using payload_t = std::decay_t<data_t>;
+            if (auto* stored = ::new (std::nothrow) payload_t(std::forward<data_t>(data))) {
+                _data = stored;
+                _deleter = deleter_impl<payload_t>;
             }
         }
 

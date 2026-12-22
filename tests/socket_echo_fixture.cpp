@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -16,6 +18,7 @@
 #include "environment.h"
 
 #include <ace/console.h>
+#include <ace/futures/timeout.h>
 #include <ace/io.h>
 #include <ace/net.h>
 
@@ -449,6 +452,119 @@ struct socket_echo_fixture : base_fixture {
         completed = true;
     }
 };
+
+struct loopback_pair {
+    ace::net::connection client;
+    ace::net::connection server;
+};
+
+ace::async<bool> connect_clients(std::span<loopback_pair> connections) {
+    auto socket = co_await ace::net::socket_tcp{};
+    if (not expect_open(socket, "create server")) co_return false;
+    auto bound = co_await socket.bind("127.0.0.1", 0);
+    if (not expect_open(bound, "bind server")) co_return false;
+    auto listener = co_await bound.listen(static_cast<int>(connections.size()));
+    if (not expect_open(listener, "listen")) co_return false;
+    const auto [fd, closed] = listener.extract();
+    listener = ace::net::listener{fd, closed};
+    sockaddr_in endpoint{};
+    if (not read_local_address(fd, endpoint)) co_return false;
+
+    // Queue every connection before accepting any of them on the one listener.
+    for (auto& pair : connections) {
+        auto client = co_await ace::net::socket_tcp{};
+        if (not expect_open(client, "create client")) co_return false;
+        pair.client = co_await client.connect("127.0.0.1", address_port(endpoint));
+        if (not expect_open(pair.client, "connect")) co_return false;
+    }
+    for (auto& pair : connections) {
+        pair.server = co_await listener.accept();
+        if (not expect_open(pair.server, "accept")) co_return false;
+    }
+    EXPECT_EQ(0, co_await listener.close());
+    co_return true;
+}
+
+ace::task multi_client_echo(bool& completed) {
+    std::array<loopback_pair, 2> connections;
+    if (not co_await connect_clients(connections)) co_return;
+    constexpr std::array<std::string_view, 2> messages{"a", "b"};
+    for (std::size_t i = 0; i < connections.size(); ++i) {
+        const auto sent = co_await connections[i].client.send(messages[i], MSG_NOSIGNAL);
+        EXPECT_EQ(1, sent);
+        if (sent != 1) co_return;
+    }
+    // Reverse the service order while both clients have data in flight.
+    for (std::size_t i = connections.size(); i-- > 0;) {
+        auto& server = connections[i].server;
+        char byte = 0;
+        const auto received = co_await server.recv(&byte, 1);
+        EXPECT_EQ(1, received);
+        if (received != 1) co_return;
+        EXPECT_EQ(messages[i].front(), byte);
+        const auto sent = co_await server.send(std::string_view{&byte, 1}, MSG_NOSIGNAL);
+        EXPECT_EQ(1, sent);
+        if (sent != 1) co_return;
+    }
+    for (std::size_t i = 0; i < connections.size(); ++i) {
+        char echo = 0;
+        EXPECT_EQ(1, co_await connections[i].client.recv(&echo, 1));
+        EXPECT_EQ(messages[i].front(), echo);
+    }
+    completed = true;
+}
+
+// Verifies two simultaneously connected TCP clients get their own echoes.
+TEST_F(socket_echo_fixture, socket_echo_multi_client) {
+    bool completed = false;
+    run_loopback<AF_INET>(multi_client_echo(completed), SOCK_STREAM);
+    if (IsSkipped() or HasFatalFailure()) return;
+    EXPECT_TRUE(completed);
+}
+
+ace::task echo_after_timeout(bool& completed) {
+    std::array<loopback_pair, 1> connections;
+    if (not co_await connect_clients(connections)) co_return;
+    auto& [client, server] = connections.front();
+    char first = '#';
+    auto idle = server.recv(&first, 1);
+    auto timed_out = co_await (idle or ace::timeout(std::chrono::milliseconds(5)));
+    EXPECT_FALSE(timed_out.has_value());
+    // The losing observer borrows idle and first until both CQEs have drained.
+    while (ace::services::kernel_controller::ping())
+        co_await ace::suspend();
+    EXPECT_EQ('#', first);
+    const auto sent = co_await client.send(std::string_view{"x"}, MSG_NOSIGNAL);
+    EXPECT_EQ(1, sent);
+    if (sent != 1) co_return;
+
+    char byte = 0;
+    auto next = server.recv(&byte, 1);
+    auto received = co_await (next or ace::timeout(std::chrono::seconds(10)));
+    while (ace::services::kernel_controller::ping())
+        co_await ace::suspend();
+    EXPECT_FALSE(ace::services::clock::ping());
+    EXPECT_EQ(1, received);
+    if (received != 1) co_return;
+    // The canceled receive must not consume any part of the next message.
+    EXPECT_EQ('#', first);
+    EXPECT_EQ('x', byte);
+    const auto echoed = co_await server.send(std::string_view{&byte, 1}, MSG_NOSIGNAL);
+    EXPECT_EQ(1, echoed);
+    if (echoed != 1) co_return;
+    char reply = 0;
+    EXPECT_EQ(1, co_await client.recv(&reply, 1));
+    EXPECT_EQ('x', reply);
+    completed = true;
+}
+
+// Verifies both timeout and recv can win a race and cancel the other observer.
+TEST_F(socket_echo_fixture, socket_echo_with_cancel) {
+    bool completed = false;
+    run_loopback<AF_INET>(echo_after_timeout(completed), SOCK_STREAM);
+    if (IsSkipped() or HasFatalFailure()) return;
+    EXPECT_TRUE(completed);
+}
 
 // Verifies five fixed-size TCP frames arrive intact in both directions.
 TEST_F(socket_echo_fixture, do_io_socket_echo) {

@@ -886,3 +886,54 @@ CPU 0–7, млн сообщений/с.
 taskset -c 2 ./ace_benchmarks --benchmark_filter='^bm_(bounded_channel|channel_cancel_storm|channel_pending_push$|channel_push_pull$)' --benchmark_min_time=0.05s --benchmark_repetitions=3 --benchmark_out=results.json
 taskset -c 0-7 ./ace_benchmarks --benchmark_filter='^bm_(bounded_channel|channel_cancel_storm|channel_pending_push$|channel_push_pull$|spawn_join$|io_buffer_clone$|io_buffer_append$|automaton_ping$|schedule_throughput/[14]$|buffer_materialize|connection_link_idle_cancel|kernel_deferred_submission$|cutex_race_capture$|pipe_io_roundtrip$|timer_ordering$)' --benchmark_min_time=0.05s --benchmark_repetitions=5 --benchmark_out=results.json
 ```
+
+## Повтор после расширения покрытия
+
+22 декабря 2026, ветка `brainstorm`: baseline `56481dc` собран из `git archive HEAD`, текущая рабочая версия содержит B99–B107. GCC 16.2.1, C++23, release target `-O3 -DNDEBUG`, Google Benchmark 1.8.4, одно окружение AMD Ryzen 5 7500F, CPU 0–7, governor powersave. Зафиксированы исходная версия, затем изменённая, каждая по 108 вариантов × 5 повторов. Все 1080 измерений завершились без ошибок. После этого 11 вариантов повторены в обратном порядке, ещё 110 измерений.
+
+```sh
+# Для каждого из двух release-бинарников
+taskset -c 0-7 ./ace_benchmarks --benchmark_min_time=0.05s --benchmark_repetitions=5 --benchmark_out=results.json
+```
+
+В карточках BM1–BM29 указаны медианы `real_time` на итерацию и диапазоны по всем вариантам. Для многопоточной нагрузки `real_time` учитывает работу всех runner-ов. В первой серии 98 из 108 вариантов имеют изменение медианы в пределах ±10%; медиана изменений составляет +0,49%. Контрольный повтор показывает, что большинство более крупных изменений зависят от порядка прогона и шума планирования. Условия CPU scaling сохранялись одинаковыми.
+
+BM2 выполняет 800 000 sync/release операций на восьми runner-ах. B102 исправляет возврат на исходный runner после contended sync, прежде пропускавшийся из-за `reattach{nullptr}`. Исправленная версия выполняет дополнительные межпоточные возвраты, поэтому старый и новый прогоны различаются фактической маршрутизацией. Рост wall time воспроизводится в обоих порядках. Вклад отдельных изменений B102 и B106 не выделялся.
+
+### Контрольные сценарии
+
+| Сценарий | Ед. | До, диапазон | После, диапазон | Δ времени |
+|---|---|---:|---:|---:|
+| `bm_cutex_race_sync` | ms | 65.49 [64.17–71.12] | 294 [285.2–297.6] | +348.9% |
+| `bm_compose_and` | ms | 2.141 [2.129–2.165] | 1.786 [1.771–1.825] | -16.6% |
+| `bm_compose_or` | ms | 1.871 [1.863–1.874] | 1.582 [1.58–1.584] | -15.4% |
+| `bm_compose_variadic` | ms | 3.372 [3.018–3.449] | 2.812 [2.806–3.128] | -16.6% |
+| `bm_repeated_short_run/2/10` | us | 1.558 [1.513–1.649] | 1.721 [1.63–1.846] | +10.5% |
+| `bm_repeated_short_run/8/100` | us | 23.12 [21.92–25.21] | 25.41 [23.13–25.86] | +9.9% |
+| `bm_repeated_short_run/16/100` | us | 23.86 [21.39–24.93] | 28.06 [24.57–28.89] | +17.6% |
+| `bm_buffer_materialize<conversion::text>/4096/16` | ns | 113.2 [112.5–113.7] | 131.8 [131.7–132.5] | +16.5% |
+| `bm_buffer_materialize<conversion::bytes>/64/16` | ns | 71.6 [70.62–71.61] | 63 [61.21–67.91] | -12.0% |
+| `bm_buffer_materialize<conversion::bytes>/4096/16` | ns | 106.4 [106.1–106.7] | 125.8 [124.2–127] | +18.3% |
+| `bm_buffer_materialize<conversion::clone>/64/1` | ns | 21.11 [21.08–21.19] | 13.49 [13.04–13.6] | -36.1% |
+
+### Те же сценарии в обратном порядке
+
+| Сценарий | Ед. | До, диапазон | После, диапазон | Δ времени |
+|---|---|---:|---:|---:|
+| `bm_cutex_race_sync` | ms | 68.94 [66.01–74.84] | 289.8 [283–320.2] | +320.4% |
+| `bm_compose_and` | ms | 1.757 [1.756–1.764] | 1.807 [1.801–1.812] | +2.9% |
+| `bm_compose_or` | ms | 1.613 [1.605–1.615] | 1.626 [1.622–1.634] | +0.8% |
+| `bm_compose_variadic` | ms | 2.864 [2.833–2.871] | 2.89 [2.888–2.892] | +0.9% |
+| `bm_repeated_short_run/2/10` | us | 1.554 [1.493–1.686] | 1.618 [1.565–1.852] | +4.1% |
+| `bm_repeated_short_run/8/100` | us | 25.84 [23.06–26.09] | 25.8 [24.41–26.02] | -0.2% |
+| `bm_repeated_short_run/16/100` | us | 24.69 [24.17–27.92] | 25.75 [24.34–26.96] | +4.3% |
+| `bm_buffer_materialize<conversion::text>/4096/16` | ns | 156.1 [135.8–158.1] | 142 [141.8–143.4] | -9.1% |
+| `bm_buffer_materialize<conversion::bytes>/64/16` | ns | 71.31 [69.53–71.33] | 62.43 [61.26–66.93] | -12.5% |
+| `bm_buffer_materialize<conversion::bytes>/4096/16` | ns | 133.5 [131.8–155.4] | 132.7 [132.5–133.2] | -0.6% |
+| `bm_buffer_materialize<conversion::clone>/64/1` | ns | 13.35 [13.14–13.35] | 13.39 [13.38–13.39] | +0.3% |
+
+Артефакты текущей сессии: `/tmp/ace-108-baseline.json`, `/tmp/ace-108-final.json`, `/tmp/ace-108-baseline-reverse.json`, `/tmp/ace-108-final-reverse.json`. Для повторного запуска дополнительной серии использовался фильтр:
+
+```sh
+^(bm_cutex_race_sync|bm_repeated_short_run/(16/100|2/10|8/100)|bm_buffer_materialize<conversion::(bytes|text)>/4096/16|bm_buffer_materialize<conversion::clone>/64/1|bm_buffer_materialize<conversion::bytes>/64/16|bm_compose_(and|or|variadic))$
+```

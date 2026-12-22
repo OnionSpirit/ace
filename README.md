@@ -190,8 +190,8 @@ use `co_await channel.pending_push(std::move(value))`. The operation owns the
 payload from the call onward. On a dynamic channel, `pending_push` delivers
 eagerly and throws `std::bad_alloc` if it cannot allocate a node. Keep the channel alive through
 completion or cancellation. A named pull can be reused after completion.
-Parked channel operations prevent changes to the runner count via `reload()`
-even when no work is runnable.
+Parked channel and cutex operations prevent changes to the runner count via
+`reload()` even when no work is runnable.
 
 ### Service affinity
 
@@ -361,6 +361,23 @@ Timer futures route to the clock's hierarchical time wheel. I/O queries route to
 the current thread's `io_uring` controller. Channels and `cutex` maintain waiter
 queues. `ace::reattach()` can move a suspended coroutine to another runner.
 
+When multiple tasks await the same ordinary task through `join()`, completion
+wakes each registered waiter. Keep handle operations serialized on the owning
+runner. Sharing a move-only result still requires a single consumer.
+
+Use one `ace::guard guard(mutex)` per coroutine. With `co_await guard.capture()`,
+the waiter stays on its runner and scope exit unlocks the mutex. A contended
+`co_await guard.sync()` can move the task to the releasing runner. Always use
+`co_await guard.release()` after `sync()` to return to the original runner.
+Avoid thread-local references across migration. Ordinary and volatile guards
+support both forms. Cancellation destroys a guard stored directly in the
+coroutine frame without reporting a missing release. After `sync()`, a guard
+stored outside that frame must be explicitly released before destruction.
+Otherwise its destructor unlocks the mutex and throws `std::logic_error`;
+destruction through a `noexcept` owner such as `std::unique_ptr` terminates.
+On normal scope exit, a missing release after `sync()` also unlocks the mutex
+and throws `std::logic_error`.
+
 The thread-local clock samples `std::chrono::steady_clock` once when a timer is
 registered and once on each clock-service poll. A positive relative timeout is
 converted immediately to an absolute deadline and rounded up to the 1 ms wheel
@@ -383,6 +400,11 @@ Do not use `&&` or `||` with non-`bool` ACE-related values. Those operators are
 also composition syntax and can select an unintended overload.
 
 ## I/O Buffers
+
+`ace::io::any` owns a decayed copy of an lvalue or a moved value. The holder
+is move-only and requires a non-throwing payload destructor. Allocation failure
+leaves it empty. Exceptions from value construction propagate. Storing a
+pointer, including a decayed array, does not extend the pointee's lifetime.
 
 `ace::io::buffer::shape(length)` shrinks the last appended or expanded chunk.
 Growing that chunk throws `std::out_of_range`. Calling `shape()` after

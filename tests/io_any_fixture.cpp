@@ -1,4 +1,8 @@
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -16,6 +20,66 @@ struct tracked_payload {
         : live(other.live), destroyed(other.destroyed) { ++*live; }
     ~tracked_payload() { --*live; ++*destroyed; }
 };
+}
+
+// Verifies the payload constructor cannot bypass the deleted copy operations.
+TEST_F(io_any_fixture, any_copy) {
+    using holder = ace::io::any;
+    EXPECT_FALSE(std::is_copy_constructible_v<holder>);
+    EXPECT_FALSE(std::is_copy_assignable_v<holder>);
+    // A forwarding constructor is a better match for a mutable lvalue than const&.
+    EXPECT_FALSE((std::is_constructible_v<holder, holder&>));
+    EXPECT_FALSE((std::is_constructible_v<holder, const holder&&>));
+    EXPECT_TRUE(std::is_nothrow_move_constructible_v<holder>);
+    EXPECT_TRUE(std::is_nothrow_move_assignable_v<holder>);
+    using move_only = std::unique_ptr<int>;
+    EXPECT_FALSE((std::is_constructible_v<holder, move_only&>));
+    EXPECT_TRUE((std::is_nothrow_constructible_v<holder, move_only&&>));
+}
+
+// Verifies mutable and const lvalues are copied into independently owned storage.
+TEST_F(io_any_fixture, any_owns_lvalue_copy) {
+    auto source = std::make_shared<std::string>("payload");
+    const std::weak_ptr<std::string> lifetime = source;
+    ace::io::any retained(source);
+    ASSERT_EQ(2, source.use_count());
+    {
+        ace::io::any second(std::as_const(source));
+        EXPECT_EQ(3, source.use_count());
+    }
+    // The stored copy keeps the payload alive after the original is gone.
+    source.reset();
+    EXPECT_EQ(1, lifetime.use_count());
+    retained.release();
+    EXPECT_TRUE(lifetime.expired());
+}
+
+// Verifies the heap allocation respects the alignment of the copied payload.
+TEST_F(io_any_fixture, any_overaligned_lvalue) {
+    struct alignas(128) payload {
+        bool& aligned;
+        explicit payload(bool& aligned) : aligned(aligned) {}
+        payload(const payload& source) : aligned(source.aligned) {
+            aligned = reinterpret_cast<std::uintptr_t>(this) % alignof(payload) == 0;
+        }
+    };
+    bool aligned = false;
+    payload source(aligned);
+    ace::io::any copy(source);
+    EXPECT_TRUE(aligned);
+}
+
+// Verifies a failed copy propagates the exception and releases its partial payload.
+TEST_F(io_any_fixture, any_throwing_copy) {
+    struct payload {
+        std::shared_ptr<int> data = std::make_shared<int>(42);
+        payload() = default;
+        payload(const payload& source) : data(source.data) { throw std::runtime_error("copy"); }
+    };
+    payload source;
+    EXPECT_FALSE((std::is_nothrow_constructible_v<ace::io::any, payload&>));
+    EXPECT_THROW((void)ace::io::any(source), std::runtime_error);
+    EXPECT_EQ(1, source.data.use_count());
 }
 
 // Verifies release destroys the owned payload once and permits repeated release.

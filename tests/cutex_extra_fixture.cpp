@@ -3,6 +3,8 @@
 #include "environment.h"
 
 #include <ace/futures/cutex.h>
+#include <ace/futures/spawn.h>
+#include <ace/futures/get_runner.h>
 
 namespace {
 
@@ -113,4 +115,326 @@ TEST_F(cutex_extra_fixture, explicit_release_allows_reacquire) {
     EXPECT_EQ(2, values[1]);
 }
 
-} // namespace
+
+struct read_roaming : ace::core::traits::future_traits<read_roaming> {
+    IMPORT_FUTURE_ENV(read_roaming)
+    bool value {};
+    bool await_suspend(auto caller) {
+        value = caller.promise()._roaming;
+        return false;
+    }
+    bool await_resume() const { return value; }
+};
+
+struct handoff {
+    ace::cutex lock;
+    ace::bus<int> ready, queued;
+    ace::core::runner* owner {};
+    ace::core::runner* start {};
+    ace::core::runner* acquired {};
+    ace::core::runner* released {};
+    ace::core::runner* reported_inside {};
+    ace::core::runner* reported_after {};
+    bool joined {};
+    bool roaming {};
+    bool original {};
+};
+
+ace::task hold_for_sender(handoff& state) {
+    ace::guard guard(state.lock);
+    co_await guard.capture();
+    state.owner = ace::core::runner::get();
+    state.ready << 1;
+    static_cast<void>(co_await state.queued.pull());
+    co_await guard.release();
+}
+
+ace::task report_queued(handoff& state) {
+    state.queued << 1;
+    co_return;
+}
+
+ace::task roaming_sender(handoff& state) {
+    state.start = ace::core::runner::get();
+    co_await ace::roaming(state.original);
+    // This task cannot run on the same runner until sync() parks the sender.
+    ace::schedule(report_queued(state), state.start);
+    ace::guard guard(state.lock);
+    co_await guard.sync();
+    state.acquired = ace::core::runner::get();
+    state.reported_inside = co_await ace::get_runner{};
+    co_await guard.release();
+    state.released = ace::core::runner::get();
+    state.reported_after = co_await ace::get_runner{};
+    state.roaming = co_await read_roaming{};
+}
+
+ace::task spawn_sender(handoff& state) {
+    static_cast<void>(co_await state.ready.pull());
+    auto child = co_await ace::spawn(roaming_sender(state));
+    state.joined = co_await child.join();
+}
+
+// The contended sync moves a spawned waiter to the owner and release restores its runner.
+TEST_F(cutex_extra_fixture, roaming_with_spawn_and_cutex) {
+    ace::cfg::g_config._runners_amount = 2;
+    ASSERT_TRUE(ace::reload());
+    handoff state;
+    ace::schedule(hold_for_sender(state));
+    ace::schedule(spawn_sender(state));
+    ace::run();
+    ASSERT_TRUE(state.joined);
+    ASSERT_NE(state.owner, state.start);
+    EXPECT_EQ(state.owner, state.acquired);
+    EXPECT_EQ(state.start, state.released);
+    EXPECT_EQ(state.owner, state.reported_inside);
+    EXPECT_EQ(state.start, state.reported_after);
+    EXPECT_FALSE(state.roaming);
+}
+}
+
+namespace {
+ace::task send_locked(ace::cutex& lock, ace::bus<int>& result, int id) {
+    ace::guard guard(lock);
+    co_await guard.capture();
+    result << id;
+}
+
+// Each parked waiter must get exactly one turn, in registration order, through RAII.
+TEST_F(cutex_extra_fixture, fifo_channel_handoff) {
+    ace::bus<int> result;
+    ace::core::runner runner;
+    ace::guard owner(cutex);
+    ASSERT_TRUE(owner.capture().await_ready());
+    for (int id = 0; id < 128; ++id) {
+        runner.attach(send_locked(cutex, result, id));
+        ASSERT_TRUE(runner.yank());
+        ASSERT_FALSE(runner.yank());
+    }
+    ASSERT_TRUE(fetch(result).empty());
+    auto unlock = owner.release();
+    for (int id = 0; id < 128; ++id) {
+        ASSERT_TRUE(runner.yank());
+        EXPECT_EQ(fetch(result), std::vector<int>{id});
+    }
+    EXPECT_FALSE(runner.yank());
+}
+
+// A second lock attempt registers contention, but there is no queued node yet.
+TEST_F(cutex_extra_fixture, busy_without_waiter) {
+    ace::cutex_control control;
+    ASSERT_TRUE(control.try_lock());
+    EXPECT_FALSE(control.try_lock());
+    EXPECT_FALSE(control.notify());
+}
+
+ace::task park(ace::cutex_control& control, bool& resumed) {
+    co_await ace::capture_future{&control, true};
+    resumed = true;
+}
+
+// The retry must bridge the gap between a failed lock attempt and queue publication.
+TEST_F(cutex_extra_fixture, pending_notify) {
+    ace::cutex_control control;
+    ace::core::runner retry, worker;
+    bool resumed = false;
+    ASSERT_TRUE(control.try_lock());
+    retry.attach(control.pending_notify());
+    ASSERT_TRUE(retry.yank());
+    worker.attach(park(control, resumed));
+    ASSERT_TRUE(worker.yank());
+    EXPECT_FALSE(resumed);
+    // After draining external work the runner switches back to its local queue.
+    if (!retry.yank()) { ASSERT_TRUE(retry.yank()); }
+    ASSERT_TRUE(worker.yank());
+    EXPECT_TRUE(resumed);
+}
+
+// A thread without a runner cannot accept a roaming waiter. Keep its original target.
+TEST_F(cutex_extra_fixture, notify_without_runner) {
+    ace::cutex_control control;
+    ace::core::runner worker;
+    bool resumed = false;
+    ASSERT_TRUE(control.try_lock());
+    worker.attach(park(control, resumed));
+    ASSERT_TRUE(worker.yank());
+    ASSERT_TRUE(control.notify());
+    ASSERT_TRUE(worker.yank());
+    EXPECT_TRUE(resumed);
+}
+
+ace::task use_volatile_guard(ace::cutex& lock, bool& done) {
+    volatile ace::guard guard(lock);
+    co_await guard.capture();
+    co_await guard.release();
+    co_await guard.sync();
+    co_await guard.release();
+    done = true;
+}
+
+// A volatile guard supports both acquisition modes and explicit reuse.
+TEST_F(cutex_extra_fixture, volatile_guard) {
+    bool done = false;
+    ace::schedule(use_volatile_guard(cutex, done));
+    ace::run();
+    EXPECT_TRUE(done);
+}
+}
+
+namespace {
+struct cancellation {
+    ace::cutex lock;
+    ace::bus<int> ready, blocked;
+    bool entered {}, joined {true}, successor {};
+};
+
+ace::task canceled_owner(cancellation& state, bool migrate) {
+    ace::guard guard(state.lock);
+    state.ready << 1;
+    if (migrate) co_await guard.sync();
+    else co_await guard.capture();
+    state.entered = true;
+    static_cast<void>(co_await state.blocked.pull());
+    co_await guard.release();
+}
+
+ace::task cancel_and_reacquire(cancellation& state, bool queued, bool migrate = false) {
+    ace::guard first(state.lock);
+    if (queued) co_await first.capture();
+    {
+        auto child = co_await ace::spawn(canceled_owner(state, migrate));
+        // With one runner the child reaches its suspension before we resume.
+        static_cast<void>(co_await state.ready.pull());
+        child.cancel();
+        if (queued) co_await first.release();
+        state.joined = co_await child.join();
+    }
+    ace::guard next(state.lock);
+    co_await next.capture();
+    state.successor = true;
+}
+
+// A canceled queued task must pass ownership to its successor without entering.
+TEST_F(cutex_extra_fixture, cancel_in_queue) {
+    cancellation state;
+    ace::schedule(cancel_and_reacquire(state, true));
+    ace::run();
+    EXPECT_FALSE(state.joined);
+    EXPECT_FALSE(state.entered);
+    EXPECT_TRUE(state.successor);
+}
+
+// Canceling a spawned owner destroys its guard and makes the lock available.
+TEST_F(cutex_extra_fixture, cancel_after_capture) {
+    cancellation state;
+    ace::schedule(cancel_and_reacquire(state, false));
+    ace::run();
+    EXPECT_FALSE(state.joined);
+    EXPECT_TRUE(state.entered);
+    EXPECT_TRUE(state.successor);
+}
+}
+
+// Cancellation destroys the frame before the mandatory explicit release can run.
+TEST_F(cutex_extra_fixture, cancel_sync_waiter_and_owner) {
+    for (bool queued : {true, false}) {
+        cancellation state;
+        ace::schedule(cancel_and_reacquire(state, queued, true));
+        // A throwing destructor can be caught by the coroutine's unhandled_exception.
+        testing::internal::CaptureStderr();
+        ace::run();
+        EXPECT_EQ(std::string::npos, testing::internal::GetCapturedStderr().find("Unhandled exception."));
+        EXPECT_FALSE(state.joined);
+        EXPECT_EQ(!queued, state.entered);
+        EXPECT_TRUE(state.successor);
+    }
+}
+
+namespace {
+ace::task await_sender(handoff& state, ace::task inner) {
+    static_cast<void>(co_await state.ready.pull());
+    co_await std::move(inner);
+    state.joined = true;
+}
+
+// The nested task predates the runner that first awaits it.
+TEST_F(cutex_extra_fixture, nested_sync_restores_active_runner) {
+    ace::cfg::g_config._runners_amount = 2;
+    ASSERT_TRUE(ace::reload());
+    handoff state;
+    state.original = true;
+    ace::schedule(hold_for_sender(state));
+    ace::schedule(await_sender(state, roaming_sender(state)));
+    ace::run();
+    ASSERT_TRUE(state.joined);
+    ASSERT_NE(state.owner, state.start);
+    EXPECT_EQ(state.owner, state.acquired);
+    EXPECT_EQ(state.start, state.released);
+    EXPECT_EQ(state.owner, state.reported_inside);
+    EXPECT_EQ(state.start, state.reported_after);
+    EXPECT_TRUE(state.roaming);
+}
+}
+
+namespace {
+ace::promise<> check_nested_diagnostic(ace::cutex& lock, bool& caught) {
+    try {
+        ace::guard guard(lock);
+        co_await guard.sync();
+    } catch (const std::logic_error&) {
+        caught = true;
+    }
+}
+
+struct on_teardown {
+    ace::cutex& lock;
+    bool& caught;
+    ~on_teardown() {
+        auto check = check_nested_diagnostic(lock, caught);
+    }
+};
+
+ace::task suspend_with_callback(ace::cutex& lock, bool& caught) {
+    on_teardown callback{lock, caught};
+    co_await ace::suspend{};
+}
+
+// An eager coroutine called during teardown still exits its own scope normally.
+TEST_F(cutex_extra_fixture, teardown_keeps_nested_sync_diagnostic) {
+    bool caught = false;
+    {
+        auto outer = suspend_with_callback(cutex, caught);
+        outer.awake();
+        ASSERT_FALSE(caught);
+    }
+    EXPECT_TRUE(caught);
+}
+}
+
+namespace {
+ace::task wait_across_run(ace::cutex& lock, bool migrate, bool& finished) {
+    ace::guard guard(lock);
+    if (migrate) co_await guard.sync();
+    else co_await guard.capture();
+    co_await guard.release();
+    finished = true;
+}
+
+// A parked cutex node still references its runner while the dispatcher is idle.
+TEST_F(cutex_extra_fixture, reload_preserves_waiting_runner) {
+    for (bool migrate : {false, true}) {
+        ace::guard owner(cutex);
+        ASSERT_TRUE(owner.capture().await_ready());
+        bool finished = false;
+        ace::schedule(wait_across_run(cutex, migrate, finished));
+        ace::run();
+        ASSERT_FALSE(finished);
+        ace::cfg::g_config._runners_amount = migrate ? 1 : 2;
+        EXPECT_FALSE(ace::reload());
+        auto unlock = owner.release();
+        ace::run();
+        EXPECT_TRUE(finished);
+        EXPECT_TRUE(ace::reload());
+    }
+}
+}

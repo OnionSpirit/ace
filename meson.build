@@ -211,6 +211,13 @@ if tests_enabled
         suite: 'ace',
         timeout: 120,
     )
+    test(
+        'router.size_contract',
+        python,
+        args: [files('tests/check_router_size_contract.py')[0], meson.project_source_root()] + cpp_compiler.cmd_array(),
+        suite: 'ace',
+        timeout: 120,
+    )
     buffer_conversion_contract = executable(
         'ace_buffer_conversion_contract',
         'tests/buffer_conversion_contract.cpp',

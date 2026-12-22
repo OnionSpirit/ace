@@ -1,10 +1,13 @@
 #include "allocation_failure.h"
 #include "environment.h"
 #include <ace/fs.h>
+#include <ace/futures/spawn.h>
+#include <ace/futures/timeout.h>
 #include <ace/net.h>
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <fcntl.h>
 #include <poll.h>
@@ -286,6 +289,66 @@ TEST_F(io_submission_fixture, canceled_deferred_direct_close_preserves_borrowed_
 
 #include "kernel_ring_fixture.h"
 namespace {
+ace::task wait_for_recv(ace::net::recv_query& receive, bool composed, bool& destroyed, bool& resumed) {
+    close_lifetime lifetime{destroyed};
+    if (composed)
+        (void)co_await (ace::timeout(std::chrono::seconds(30)) or receive);
+    else
+        (void)co_await receive;
+    resumed = true;
+}
+
+ace::task cancel_pending_recv(bool composed, bool& destroyed, bool& resumed) {
+    ace::net::connection socket{42, true};
+    char byte = 0;
+    // Both the borrowed byte and the query must outlive the canceled observers.
+    auto receive = socket.recv(&byte, 1);
+    auto handle = co_await ace::spawn(wait_for_recv(receive, composed, destroyed, resumed));
+    while (not handle.done()) {
+        if (kernel_ring_fixture::active->sq.sqe_tail != 0) {
+            if (not composed or ace::services::clock::ping()) break;
+        }
+        co_await ace::suspend();
+    }
+    if (handle.done()) {
+        ADD_FAILURE() << "receive completed before cancellation";
+        co_return;
+    }
+    const auto operation = kernel_ring_fixture::submitted(0);
+    EXPECT_EQ(IORING_OP_RECV, operation.opcode);
+    EXPECT_EQ(42, operation.fd);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(&byte), operation.addr);
+    kernel_ring_fixture::consume();
+    handle.cancel();
+    // The timer must be detached immediately, without advancing to its deadline.
+    if (composed) { EXPECT_FALSE(ace::services::clock::ping()); }
+    EXPECT_EQ(2u, kernel_ring_fixture::active->sq.sqe_tail);
+    if (kernel_ring_fixture::active->sq.sqe_tail == 2) {
+        const auto cancellation = kernel_ring_fixture::submitted(1);
+        EXPECT_EQ(IORING_OP_ASYNC_CANCEL, cancellation.opcode);
+        EXPECT_EQ(operation.user_data, cancellation.addr);
+        kernel_ring_fixture::consume();
+        kernel_ring_fixture::complete(cancellation, 0);
+        // An acknowledgement alone cannot retire the original receive.
+        EXPECT_TRUE(controller::ping());
+        EXPECT_FALSE(resumed);
+    }
+    kernel_ring_fixture::complete(operation, -ECANCELED);
+    EXPECT_FALSE(controller::ping());
+    EXPECT_FALSE(co_await handle.join());
+}
+
+void check_recv_cancellation(bool composed) {
+    kernel_ring_fixture ring;
+    ASSERT_TRUE(controller::available());
+    bool destroyed = false, resumed = false;
+    ace::schedule(cancel_pending_recv(composed, destroyed, resumed));
+    ace::run();
+    EXPECT_TRUE(ace::empty());
+    EXPECT_TRUE(destroyed);
+    EXPECT_FALSE(resumed);
+}
+
 ace::promise<void> controlled_read(int fd, bool& destroyed, bool& resumed) {
     close_lifetime lifetime{destroyed};
     char byte = 0;
@@ -368,6 +431,16 @@ ace::task controlled_socket_cancellation(int returned_fd, bool early) {
     EXPECT_EQ(EBADF, errno);
     co_return;
 }
+}
+
+// Verifies cancel targets the spawned task's exact recv SQE and drains both CQEs.
+TEST_F(io_submission_fixture, cancel_spawned_with_recv) {
+    check_recv_cancellation(false);
+}
+
+// Verifies canceling a pending timeout-or-recv race detaches both observers.
+TEST_F(io_submission_fixture, or_compose_with_cancel) {
+    check_recv_cancellation(true);
 }
 
 // Verifies an eager read retains its frame until both possible CQE orders drain.

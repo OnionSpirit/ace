@@ -10,6 +10,9 @@
 #ifndef ACE_OMNIPTR_H
 #define ACE_OMNIPTR_H
 
+#include <bit>
+#include <concepts>
+
 namespace ace::core::tools {
 
     /**
@@ -26,6 +29,9 @@ namespace ace::core::tools {
      * @details Implicitly convertible from/to any of the allowed types,
      * from/to @c void*, and exposes @c as<T>() for explicit casts.
      *
+     * @warning The platform must represent object pointers uniformly. Only
+     * access a stored pointer through its actual type. Use the address-of
+     * operator for output parameters of the first listed type.
      * @tparam option_t   First allowed type (used by @c operator->).
      * @tparam option_ts  Remaining allowed types.
      */
@@ -38,7 +44,12 @@ namespace ace::core::tools {
         /// @brief Constructs from a raw pointer.
         /// @param p Raw pointer to store.
         // ReSharper disable once CppNonExplicitConvertingConstructor
-        omniptr(void* p) { _ptr = p; }
+        omniptr(void* p) : _ptr(std::bit_cast<option_t*>(p)) {}
+
+        /// @brief Reject unlisted types before they implicitly convert to void*.
+        template <typename T>
+        requires (not is_contained<T, void, option_t, option_ts...>)
+        omniptr(T*) = delete;
 
         /// @brief Copy constructor — shares the stored pointer.
         /// @param p Source omniptr to copy.
@@ -70,7 +81,7 @@ namespace ace::core::tools {
         template <typename expected_t>
         // ReSharper disable once CppNonExplicitConvertingConstructor
         omniptr(expected_t* p) requires is_contained<expected_t, option_t, option_ts...> {
-            _ptr = p;
+            _ptr = std::bit_cast<option_t*>(p);
         }
 
         /**
@@ -86,7 +97,7 @@ namespace ace::core::tools {
         template <typename expected_t>
         // ReSharper disable once CppNonExplicitConversionOperator
         operator expected_t* () requires is_contained<expected_t, option_t, option_ts...> {
-            return static_cast<expected_t*>(_ptr);
+            return std::bit_cast<expected_t*>(_ptr);
         }
 
         /**
@@ -96,16 +107,16 @@ namespace ace::core::tools {
         template <typename expected_t>
         // ReSharper disable once CppNonExplicitConversionOperator
         operator const expected_t* () const requires is_contained<expected_t, option_t, option_ts...> {
-            return static_cast<const expected_t*>(_ptr);
+            return std::bit_cast<const expected_t*>(_ptr);
         }
 
         /// @brief Implicit conversion to @c void*.
         // ReSharper disable once CppNonExplicitConversionOperator
-        operator void* () const { return _ptr; }
+        operator void* () const { return std::bit_cast<void*>(_ptr); }
 
         /// @brief Implicit conversion to @c const void*.
         // ReSharper disable once CppNonExplicitConversionOperator
-        operator const void* () const { return _ptr; }
+        operator const void* () const { return std::bit_cast<const void*>(_ptr); }
 
         /**
          * @brief Explicit cast to a typed pointer.
@@ -114,7 +125,7 @@ namespace ace::core::tools {
          */
         template <typename expected_t>
         expected_t* as () requires is_contained<expected_t, option_t, option_ts...> {
-            return static_cast<expected_t*>(_ptr);
+            return std::bit_cast<expected_t*>(_ptr);
         }
 
         /**
@@ -125,7 +136,7 @@ namespace ace::core::tools {
          */
         template <typename expected_t>
         bool operator== (const expected_t* rhs) const requires is_contained<expected_t, option_t, option_ts...> {
-            return static_cast<expected_t*>(_ptr) == rhs;
+            return std::bit_cast<expected_t*>(_ptr) == rhs;
         }
 
         /// @brief Default equality comparison between two omniptrs.
@@ -136,7 +147,7 @@ namespace ace::core::tools {
          * @return The stored pointer cast to @c option_t*.
          */
         auto* operator->() const {
-            return static_cast<option_t*>(_ptr);
+            return _ptr;
         }
 
         /**
@@ -144,7 +155,7 @@ namespace ace::core::tools {
          * @return Pointer to the internal pointer, typed as @c option_t**.
          */
         auto operator&() { // NOLINT(*-runtime-operator)
-            return reinterpret_cast<option_t**>(&_ptr);
+            return &_ptr;
         }
 
         /// @brief Clears the stored pointer.
@@ -154,7 +165,9 @@ namespace ace::core::tools {
 
     private:
 
-        void* _ptr {nullptr}; ///< Stored raw pointer.
+        // A real primary slot lets C APIs write through operator& without
+        // aliasing a void* as T*. Keep other object addresses bit-for-bit.
+        option_t* _ptr {nullptr};
 
     };
 

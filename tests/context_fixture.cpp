@@ -1,10 +1,12 @@
 #include <concepts>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 #include "environment.h"
 
 #include <ace/console.h>
+#include <ace/futures/get_runner.h>
 
 namespace {
 
@@ -50,7 +52,200 @@ struct context_fixture : base_fixture {
         co_await blocker;
     }
 
+    enum class event { canceled, released, resumed };
+    using events = std::vector<event>;
+
+    // Track the installed router only. Moving it into a slot leaves an inert temporary.
+    struct traced_router final : ace::runner_router {
+        events* log;
+        explicit traced_router(events& log) : log(&log) {}
+        traced_router(traced_router&& other) noexcept : log(std::exchange(other.log, nullptr)) {}
+        void cancel() override { log->push_back(event::canceled); }
+        ~traced_router() override {
+            if (log) log->push_back(event::released);
+        }
+    };
+
+    struct traced_wait : ace::core::traits::future_traits<traced_wait> {
+        IMPORT_FUTURE_ENV(traced_wait)
+        events& log;
+        explicit traced_wait(events& log) : log(log) {}
+        void await_suspend(auto caller) { caller.promise()._runner_router = traced_router(log); }
+        void await_resume() { log.push_back(event::resumed); }
+    };
+
+    static ace::task routed_task(events& log) {
+        co_await traced_wait(log);
+    }
+
+    static ace::task await_child(ace::task child) {
+        co_await std::move(child);
+    }
 };
+
+// Verifies an explicit release wakes every joiner exactly once after completion.
+TEST_F(context_fixture, release_waiters) {
+    ace::core::runner runner;
+    auto target = completed_task();
+    int first = 0;
+    int second = 0;
+    runner.attach(joining_task(target.observe(), first));
+    runner.attach(joining_task(target.observe(), second));
+    while (runner.run()) {}
+    ASSERT_EQ(first, 0);
+    ASSERT_EQ(second, 0);
+
+    // Keep the owner alive so only the explicit drain can publish the parked nodes.
+    target.awake();
+    target.release_waiters();
+    target.release_waiters();
+    while (runner.run()) {}
+    EXPECT_EQ(first, 1);
+    EXPECT_EQ(second, 1);
+    EXPECT_TRUE(runner.empty());
+}
+
+// Verifies release_router destroys the installed router once without canceling the operation.
+TEST_F(context_fixture, release_router) {
+    events log;
+    {
+        auto task = routed_task(log);
+        task.awake();
+        ASSERT_FALSE(task.is_resumable());
+        task.release_router();
+        task.release_router();
+        EXPECT_TRUE(task.is_resumable());
+        EXPECT_EQ(log, events{event::released});
+    }
+    EXPECT_EQ(log, events{event::released});
+}
+
+// Verifies destroying a suspended task cancels its router before releasing it.
+TEST_F(context_fixture, async_destructor_with_router) {
+    events log;
+    {
+        auto task = routed_task(log);
+        task.awake();
+        ASSERT_TRUE(log.empty());
+    }
+    EXPECT_EQ(log, (events{event::canceled, event::released}));
+}
+
+// Verifies destruction of an unobserved, router-free suspension releases its frame immediately.
+TEST_F(context_fixture, async_destructor_no_router) {
+    int destroyed = 0;
+    {
+        auto task = tracked_task(std::make_unique<lifetime_token>(destroyed), true);
+        task.awake();
+        ASSERT_TRUE(task.is_exist());
+        ASSERT_EQ(destroyed, 0);
+    }
+    EXPECT_EQ(destroyed, 1);
+}
+
+// Verifies a completed coroutine remains ready on repeated checks without a second resume.
+TEST_F(context_fixture, await_ready_done) {
+    auto task = completed_task();
+    task.awake();
+    ASSERT_FALSE(task.is_exist());
+    EXPECT_TRUE(task.await_ready());
+    EXPECT_TRUE(task.await_ready());
+}
+
+// Verifies repeated readiness checks cannot resume an operation until its router is released.
+TEST_F(context_fixture, await_ready_with_router) {
+    events log;
+    auto task = routed_task(log);
+    task.awake();
+    EXPECT_FALSE(task.await_ready());
+    EXPECT_FALSE(task.await_ready());
+    EXPECT_TRUE(log.empty());
+    task.release_router();
+    EXPECT_TRUE(task.await_ready());
+    EXPECT_EQ(log, (events{event::released, event::resumed}));
+}
+
+// Verifies await_ready drives a lazy coroutine to its first suspension and then to completion.
+TEST_F(context_fixture, await_ready_resumable) {
+    int destroyed = 0;
+    auto task = tracked_task(std::make_unique<lifetime_token>(destroyed), true);
+    auto status = task.observe();
+    EXPECT_FALSE(task.await_ready());
+    EXPECT_FALSE(status.done());
+    EXPECT_TRUE(task.await_ready());
+    EXPECT_TRUE(status.finished());
+}
+
+// Verifies a child created outside a runner inherits the runner of its waiting parent.
+TEST_F(context_fixture, await_suspend_propagates_runner) {
+    ace::core::runner runner;
+    ace::core::runner* observed = nullptr;
+    auto child = [](ace::core::runner*& observed) -> ace::task {
+        // Force the parent's await_suspend to bind the child before asking for the runner.
+        co_await ace::suspend{};
+        observed = co_await ace::get_runner{};
+    };
+    runner.attach(await_child(child(observed)));
+    while (runner.run()) {}
+    EXPECT_EQ(observed, &runner);
+    EXPECT_TRUE(runner.empty());
+}
+
+// Verifies the waiting parent takes sole ownership of a suspended child's router.
+TEST_F(context_fixture, await_suspend_steals_router) {
+    events log;
+    {
+        auto parent = await_child(routed_task(log));
+        parent.awake();
+        ASSERT_TRUE(log.empty());
+        // Releasing through the parent must free the child's router before either frame dies.
+        parent.release_router();
+        ASSERT_EQ(log, events{event::released});
+        parent.awake();
+        EXPECT_FALSE(parent.is_exist());
+    }
+    EXPECT_EQ(log, (events{event::released, event::resumed}));
+}
+
+// Verifies void await_resume completes without producing a value or altering terminal status.
+TEST_F(context_fixture, await_resume_void) {
+    auto task = completed_task();
+    auto status = task.observe();
+    ASSERT_TRUE(task.await_ready());
+    static_assert(std::same_as<decltype(task.await_resume()), void>);
+    task.await_resume();
+    EXPECT_TRUE(status.finished());
+}
+
+// Verifies typed await_resume transfers ownership of the exact value returned by the coroutine.
+TEST_F(context_fixture, await_resume_typed) {
+    auto produce = [](std::unique_ptr<int> value) -> ace::async<std::unique_ptr<int>> {
+        co_return std::move(value);
+    };
+    auto input = std::make_unique<int>(42);
+    auto* original = input.get();
+    auto task = produce(std::move(input));
+    ASSERT_TRUE(task.await_ready());
+    auto result = task.await_resume();
+    static_assert(std::same_as<decltype(result), std::unique_ptr<int>>);
+    EXPECT_EQ(result.get(), original);
+}
+
+// Verifies get_current_pool is scoped to the active runner and clears on returning to its caller.
+TEST_F(context_fixture, get_current_pool) {
+    ace::core::runner runner;
+    ace::runner_pool_t* observed = nullptr;
+    auto inspect = [](ace::runner_pool_t*& observed) -> ace::task {
+        observed = ace::task::get_current_pool();
+        EXPECT_EQ(observed, ace::core::runner::get().as<ace::runner_pool_t>());
+        co_return;
+    };
+    EXPECT_EQ(ace::task::get_current_pool(), nullptr);
+    runner.attach(inspect(observed));
+    while (runner.run()) {}
+    EXPECT_NE(observed, nullptr);
+    EXPECT_EQ(ace::task::get_current_pool(), nullptr);
+}
 
 // Verifies that an eager coroutine crosses its single busy suspension and finishes.
 TEST_F(context_fixture, do_co_await_test) {

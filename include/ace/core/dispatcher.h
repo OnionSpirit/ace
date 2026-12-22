@@ -358,8 +358,9 @@ namespace ace {
 
     /**
      * @brief Reload the balancer configuration.
-     * @details Only takes effect when all queues are empty.
-     * @return @c true on success, @c false if queues are not empty.
+     * @details Changing runner count requires idle queues and no parked channel
+     * or cutex waiters. Serialize configuration changes with external scheduling.
+     * @return @c true on success, @c false if the requested configuration cannot be applied.
      */
     inline bool reload() noexcept {
         try {
@@ -369,12 +370,15 @@ namespace ace {
                 return false;
             if (candidate == self._runners.size())
                 return true;
-            if (self._run_active.load(std::memory_order_acquire) or not empty())
-                return false;
+            if (self._run_active.load(std::memory_order_acquire)) return false;
 
-            // Channel waiters are quiescent but retain their runner address.
-            for (const auto& runner : self._runners)
+            // Check pins before runnable work. A waking cutex waiter publishes
+            // its node before dropping the pin on the original runner.
+            for (const auto& runner : self._runners) {
                 if (runner._parked_channels != 0) return false;
+                if (runner._parked_cutex_waiters.load(std::memory_order_acquire) != 0) return false;
+            }
+            if (not empty()) return false;
             std::vector<core::runner> new_runners(candidate);
             self.stop_workers();
             self._runners.swap(new_runners);

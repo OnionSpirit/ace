@@ -23,6 +23,9 @@
 /// owner subtracts all reported bytes while processing the release context.
 /// Every chunk also holds one lifetime reference to that context, so queued
 /// coroutine frames remain valid after their producer thread exits.
+/// One locally returned pool chunk keeps its reference until exact-size reuse,
+/// replacement or thread exit. Reuse observes the same memory limit and drain
+/// cadence as a fresh allocation and never includes transient chunks.
 /// The owner drains its channel according to the utilization formula:
 ///     N = max_allocation_size / occupied_bytes
 /// every N-th allocation/deallocation operation drains the channel; with no
@@ -39,6 +42,7 @@
 #include <memory_resource>
 #include <new>
 #include <type_traits>
+#include <utility>
 
 #include <nukes/details/node_allocation.h>
 
@@ -130,8 +134,8 @@ namespace ace::core {
      *
      * @details All pool state is touched by the owner while it is alive. The
      * external-release queue and lifetime counter are atomic. After owner
-     * retirement, the last foreign releaser exclusively drains and destroys
-     * the storage.
+     * retirement, the final releaser drains and destroys the storage. A TLS
+     * destructor may still return a pinned chunk through a saved arena pointer.
      * @warning Returned payloads are guaranteed to be aligned only to
      * @c kAlignment (16 bytes). Objects placed directly in that storage must
      * require no stricter alignment. This does not lower the alignment of a
@@ -208,7 +212,9 @@ namespace ace::core {
          * @brief Returns an allocation to its owning arena.
          * @param mem_ptr Pointer returned by @c allocate().
          * @details The unnamed size argument is unused because the chunk size is
-         * read from the allocation header.
+         * read from the allocation header. A TLS destructor that outlives
+         * the owner can return its own outstanding chunk through a saved arena
+         * pointer. The final return may destroy that arena immediately.
          */
         void deallocate(void* mem_ptr, std::size_t) noexcept {
             if (not mem_ptr) return;
@@ -231,6 +237,10 @@ namespace ace::core {
                     }
                 }(release);
                 std::free(chunk);
+                if (release == &_extern_release and _retired) {
+                    release_reference(*release, false);
+                    return;
+                }
                 release_reference(*release, release == &_extern_release);
             } else if (release != &_extern_release) {
                 // NOTE: The freed header becomes an intrusive stack node. Its
@@ -242,10 +252,21 @@ namespace ace::core {
                     head, chunk, std::memory_order_release, std::memory_order_relaxed));
                 release_reference(*release, false);
             } else {
-                // NOTE: Local pooled chunk — back to the pool free list (never to the system).
-                _small_pool.deallocate(chunk, size);
+                // Keep one free chunk and its lifetime reference on the owner.
+                // Repeated same-size frames bypass both PMR and reference churn.
                 _occupied -= size;
-                release_reference(*release, true);
+                // An earlier TLS holder may still own this chunk after retire().
+                // The last release can delete this arena, so do no further work.
+                if (_retired) [[unlikely]] {
+                    _small_pool.deallocate(chunk, size);
+                    release_reference(*release, false);
+                    return;
+                }
+                if (_cached) {
+                    _small_pool.deallocate(_cached, _cached->_size);
+                    release_reference(*release, true);
+                }
+                _cached = chunk;
             }
             maybe_drain(false);
         }
@@ -262,15 +283,23 @@ namespace ace::core {
         arena() { _extern_release._owner = this; }
 
         /// @brief Releases the thread owner's lifetime reference at thread exit.
-        void retire() noexcept { release_reference(_extern_release, false); }
+        void retire() noexcept {
+            _retired = true;
+            if (_cached) {
+                _small_pool.deallocate(_cached, _cached->_size);
+                _cached = nullptr;
+                release_reference(_extern_release, true);
+            }
+            release_reference(_extern_release, false);
+        }
 
         /**
          * @brief Releases one owner-storage reference held by an allocated chunk.
-         * @details Local releases cannot destroy the arena because its thread
-         * owner reference is still held, so they use relaxed ordering.  A
-         * foreign release may be the last reference after owner-thread exit;
-         * acquire-release ordering then makes every queued chunk visible before
-         * the arena drains and destroys its pool.
+         * @param release Owner storage pinned by the chunk or thread.
+         * @param local True only for a local return with an active owner reference.
+         * @details Foreign and post-retirement releases can drop the last
+         * reference. Acquire-release ordering makes all queued chunks visible
+         * before the final releaser drains and destroys the pool.
          */
         static void release_reference(extern_release& release, const bool local) noexcept {
             const auto order = local ? std::memory_order_relaxed : std::memory_order_acq_rel;
@@ -340,6 +369,14 @@ namespace ace::core {
                     }
                 }(_extern_release);
             } else {
+                if (_cached != nullptr and _cached->_size == total) {
+                    auto* chunk = _cached;
+                    _cached = nullptr;
+                    // Re-establish implicit-lifetime storage for a new payload
+                    // type, as a fresh memory_resource allocation would.
+                    ::new (static_cast<void*>(chunk + 1)) std::byte[total - kHeaderSize];
+                    return chunk;
+                }
                 mem = _small_pool.allocate(total);
                 if (mem == nullptr) throw std::bad_alloc();
             }
@@ -382,7 +419,12 @@ namespace ace::core {
                 if constexpr (is_debug)
                     owner->note_drain();
             }(this);
-            _occupied -= _extern_release._released_bytes.exchange(0, std::memory_order_relaxed);
+            // The owner is the only consumer. A racing return missed by a
+            // snapshot stays published for the next drain, including teardown.
+            if (_extern_release._released_bytes.load(std::memory_order_relaxed) != 0)
+                _occupied -= _extern_release._released_bytes.exchange(0, std::memory_order_relaxed);
+            if (_extern_release._released_chunks.load(std::memory_order_relaxed) == nullptr)
+                return;
             auto* chunk = _extern_release._released_chunks.exchange(
                 nullptr, std::memory_order_acquire);
             while (chunk) {
@@ -436,8 +478,10 @@ namespace ace::core {
         }
 
         extern_release _extern_release;                                 ///< Cross-thread release state.
+        chunk_header* _cached { nullptr };                              ///< One free local pooled chunk, excluded from occupancy.
         std::size_t _occupied { 0 };                                    ///< Bytes in use (pool + transient).
         std::size_t _op_counter { 0 };                                  ///< Operation counter.
+        bool _retired { false };                                       ///< Late TLS releases must bypass the cache.
         bool _breach_notified { false };                                ///< One-time breach notice.
         memory_controller _controller { this };                         ///< Backing memory resource.
         std::pmr::unsynchronized_pool_resource _small_pool { &_controller }; ///< Small-buffer pool.

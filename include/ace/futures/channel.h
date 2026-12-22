@@ -509,7 +509,10 @@ struct ACE_FUTURE_CHANNEL_SPACE channel_router : runner_router {
 
 ACE_FUTURE_CHANNEL_MEMBER(void)
 notify(bool producer) {
-    if constexpr (data_allocation_v != allocation_type::e_dynamic) {
+    // A single slot cannot hide a second ready ticket behind a reservation.
+    // Its publication or reclamation only changes readiness on one side.
+    constexpr bool single_slot = data_allocation_v == allocation_type::e_static and data_buffer_size_v == 1;
+    if constexpr (data_allocation_v != allocation_type::e_dynamic and not single_slot) {
         notify_bounded(producer);
         return;
     }
@@ -561,13 +564,14 @@ public:
     push_impl(channel* owner, data_t* data) : _owner(owner), _data(data) { _state.producer = true; }
     bool await_ready() override {
         if (_done) return true;
+        // The eager entry already attempted delivery. Retry only after
+        // await_suspend has installed a slot for a possible second wait.
+        if (not _state.slot) return false;
         _done = _owner->push(std::move(*_data));
         if (not _done) {
             // Reattachment clears the previous router. A failed retry must
             // register again instead of remaining on the runner's polling path.
-            if (_state.slot) {
-                if (not *_state.slot) *_state.slot = channel_router{_owner, &_state};
-            }
+            if (not *_state.slot) *_state.slot = channel_router{_owner, &_state};
         }
         return _done;
     }
@@ -582,6 +586,9 @@ public:
 
 ACE_FUTURE_CHANNEL_MEMBER(ace::promise<>)
 pending_push(data_t data) requires (data_allocation_v != allocation_type::e_dynamic) {
+    // Keep a real, observable promise even for immediate delivery. Construct
+    // the intrusive waiter only if the queue cannot accept the payload.
+    if (push(std::move(data))) co_return;
     co_await push_impl{this, &data};
 }
 

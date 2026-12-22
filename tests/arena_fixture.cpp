@@ -588,3 +588,121 @@ TEST_F(arena_fixture, cross_thread_iovec_release) {
 }
 
 } // namespace
+
+namespace {
+// Verify the last local return is reused only after a fresh limit check.
+TEST_F(arena_fixture, last_local_chunk_obeys_updated_limit) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    ace::cfg::g_config._breach_memory_limit = false;
+    ace::cfg::g_config._runners_amount = 1;
+    on_fresh_arena([] {
+        auto& arena = ace::core::arena::get_instance();
+        auto* first = arena.allocate(100);
+        auto* last = arena.allocate(100);
+        arena.deallocate(first, 100);
+        arena.deallocate(last, 100);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
+
+        // A hit must respect a lowered limit without losing the cached block.
+        ace::cfg::g_config._max_allocation_size = 127;
+        EXPECT_THROW(static_cast<void>(arena.allocate(100)), std::bad_alloc);
+        ace::cfg::g_config._max_allocation_size = 128;
+        auto* reused = arena.allocate(112);
+        EXPECT_EQ(last, reused);
+        EXPECT_EQ(128u, arena.stats().in_use_bytes);
+        EXPECT_THROW(static_cast<void>(arena.allocate(1)), std::bad_alloc);
+        arena.deallocate(reused, 112);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
+    });
+}
+
+// A cached block must neither retain an exited owner nor consume foreign references.
+TEST_F(arena_fixture, cached_chunk_and_concurrent_foreign_releases) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    auto& local = ace::core::arena::get_instance();
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    for (int pass = 0; pass < 16; ++pass) {
+        std::promise<std::array<void*, 3>> ready;
+        auto incoming = ready.get_future();
+        std::thread owner([&] {
+            auto& arena = ace::core::arena::get_instance();
+            auto* pooled = arena.allocate(112);
+            arena.deallocate(pooled, 112);
+            auto* transferred = arena.allocate(112);
+            auto* transient = arena.allocate(5000);
+            auto* retained = arena.allocate(256);
+            auto* cached = arena.allocate(64);
+            arena.deallocate(cached, 64);
+            ready.set_value({transferred, transient, retained});
+        });
+        auto chunks = incoming.get();
+        // Two releases can race retirement. The third pins the owner until join.
+        std::thread other([&] { ace::core::arena::get_instance().deallocate(chunks[1], 5000); });
+        local.deallocate(chunks[0], 112);
+        other.join();
+        owner.join();
+        EXPECT_GT(ace::core::arena::live_system_chunks.load(), baseline);
+        local.deallocate(chunks[2], 256);
+        EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+    }
+}
+}
+
+namespace {
+// A TLS holder created before the arena may release its chunk after owner retirement.
+TEST_F(arena_fixture, late_tls_return_does_not_repopulate_retired_cache) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    auto& local = ace::core::arena::get_instance();
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    for (const auto size : {112u, 5000u}) {
+        for (const bool keep_foreign : {false, true}) {
+            void* remaining = nullptr;
+            std::thread owner([&] {
+                struct holder {
+                    ace::core::arena* storage {};
+                    void* payload {};
+                    ~holder() { storage->deallocate(payload, 0); }
+                };
+                // Register this destructor first. The live chunk pins storage
+                // without calling get_instance() after its TLS owner is gone.
+                static thread_local holder late;
+                auto& earlier = late;
+                earlier.storage = &ace::core::arena::get_instance();
+                earlier.payload = earlier.storage->allocate(size);
+                if (keep_foreign) remaining = earlier.storage->allocate(256);
+            });
+            owner.join();
+            if (remaining) local.deallocate(remaining, 256);
+            EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+        }
+    }
+}
+}
+
+namespace {
+// Reusing storage for a different type must honor fallback and start a fresh payload lifetime.
+TEST_F(arena_fixture, typed_reuse_after_transient_fallback) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    ace::cfg::g_config._breach_memory_limit = true;
+    on_fresh_arena([] {
+        auto& arena = ace::core::arena::get_instance();
+        auto* raw = arena.allocate_as<std::byte>(sizeof(iovec));
+        raw[0] = std::byte{1};
+        arena.deallocate_as(raw, sizeof(iovec));
+        ace::cfg::g_config._max_allocation_size = 1;
+        auto* overflow = arena.allocate_as<iovec>();
+        EXPECT_EQ(1u, arena.stats().malloc_count);
+        arena.deallocate_as(overflow);
+        // Fallback must leave the reusable pool entry intact.
+        ace::cfg::g_config._max_allocation_size = 0;
+        auto* typed = arena.allocate_as<iovec>();
+        EXPECT_EQ(static_cast<void*>(raw), static_cast<void*>(typed));
+        typed->iov_base = typed;
+        typed->iov_len = sizeof(iovec);
+        EXPECT_EQ(typed, typed->iov_base);
+        EXPECT_EQ(sizeof(iovec), typed->iov_len);
+        arena.deallocate_as(typed);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
+    });
+}
+}

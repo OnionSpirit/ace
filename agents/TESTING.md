@@ -1056,10 +1056,10 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 
 | Fixture source | Fixture | GTests |
 |----------------|---------|-------:|
-| `tests/arena_fixture.cpp` | `arena_fixture` | 22 |
+| `tests/arena_fixture.cpp` | `arena_fixture` | 26 |
 | `tests/backup_fixture.cpp` | `backup_fixture` | 20 |
 | `tests/base_fixture.cpp` | `base_fixture` | 19 |
-| `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 27 |
+| `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 28 |
 | `tests/channel_fixture.cpp` | `channel_fixture` | 1 |
 | `tests/clock_initialization_fixture.cpp` | `clock_initialization_fixture` | 2 |
 | `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 3 |
@@ -1096,15 +1096,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **487** |
+| **Итого: 40 файлов** | | **492** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **495 ACE** tests:
-487 GTests, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **500 ACE** tests:
+492 GTests, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 494 tests. `ace_entry=true` добавляет fallback test.
+capability и содержит 499 tests. `ace_entry=true` добавляет fallback test.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -1222,7 +1222,7 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 python3 discover_tests.py discover tests/*_fixture.cpp
 ```
 
-Команда возвращает 487 уникальных имён GTest. Meson выполняет эту же
+Команда возвращает 492 уникальных имён GTest. Meson выполняет эту же
 команду при setup, регистрирует каждый name отдельным `--gtest_filter`, а
 `ace_tests.discovery_consistency` через `verify` подтверждает совпадение списка
 source declarations с `ace_tests --gtest_list_tests`.
@@ -1729,3 +1729,18 @@ ASan+UBSan с проверкой LSan прошёл 495/495, TSan прошёл 49
 В одном процессе `ace_tests --gtest_shuffle --gtest_random_seed=527 --gtest_repeat=10`
 прошёл 4870/4870 под ASan+UBSan. Под TSan
 `ace_tests --gtest_shuffle --gtest_repeat=3` прошёл 1461/1461. Пропусков нет.
+
+## BM15 — повторное использование памяти при отправке
+
+В arena_fixture добавлены проверки смены лимита при совпадении класса размера,
+возврата из других потоков при завершении владельца, позднего освобождения
+из TLS-деструктора и повторного использования после временного перехода на malloc.
+В channel_extra_fixture проверяется наблюдаемое завершение немедленного
+pending_push и отказ до публикации при нехватке памяти.
+
+В двух каталогах с GCC 16.2.1 после `meson compile -C <build> -j9` выполнены
+`meson test -C <build> --suite ace --no-rebuild --num-processes 6 --print-errorlogs`.
+ASan+UBSan с проверкой LSan прошёл 500/500, TSan прошёл 499/499.
+В каждом профиле `ace_tests --gtest_shuffle --gtest_repeat=3` прошёл
+1476/1476, а `ace_tests --gtest_shuffle --gtest_repeat=20 --gtest_filter='arena_fixture.*:channel_extra_fixture.*:channel_fixture.*'`
+прошёл 1100/1100. Пропущенных тестов нет.

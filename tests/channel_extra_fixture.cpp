@@ -688,3 +688,30 @@ TEST_F(channel_extra_fixture, abandoned_named_pull_does_not_wake_peer) {
     EXPECT_TRUE(source.empty());
 }
 }
+
+namespace {
+// Immediate bounded delivery still returns a completed, observable eager promise.
+TEST_F(channel_extra_fixture, immediate_pending_push_preserves_observer_and_failure) {
+    ace::bus<int, 1> source;
+    {
+        auto operation = source.pending_push(41);
+        auto observer = operation.observe();
+        EXPECT_TRUE(observer.finished());
+        EXPECT_TRUE(operation.await_ready());
+        operation.await_resume();
+    }
+    auto receive = source.pull();
+    ASSERT_TRUE(receive.await_ready());
+    EXPECT_EQ(41, receive.await_resume());
+    // Frame allocation must fail before publication, even after warming the cache.
+    auto& config = ace::cfg::g_config;
+    const auto limit = config._max_allocation_size;
+    const auto breach = config._breach_memory_limit;
+    config._max_allocation_size = 1;
+    config._breach_memory_limit = false;
+    EXPECT_THROW(static_cast<void>(source.pending_push(42)), std::bad_alloc);
+    config._max_allocation_size = limit;
+    config._breach_memory_limit = breach;
+    EXPECT_TRUE(source.empty());
+}
+}

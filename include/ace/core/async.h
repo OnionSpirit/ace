@@ -80,7 +80,7 @@ namespace ace::core {
         }
 
         /// @brief Active while forced teardown prevents suspended code from releasing guards.
-        inline thread_local const control_block* unwinding_suspended_frame = nullptr;
+        inline thread_local const control_block* teardown_frame = nullptr;
 
         /**
          * @brief Test whether an object belongs to the suspended frame being destroyed.
@@ -88,7 +88,7 @@ namespace ace::core {
          * @return False for unrelated coroutines run synchronously by a destructor.
          */
         inline bool destroying_local(const void* object) noexcept {
-            const auto* block = unwinding_suspended_frame;
+            const auto* block = teardown_frame;
             if (not block) return false;
             const auto offset = reinterpret_cast<std::uintptr_t>(object)
                               - reinterpret_cast<std::uintptr_t>(block);
@@ -105,15 +105,15 @@ namespace ace::core {
                 frame.destroy();
                 return;
             }
-            const auto* previous = std::exchange(unwinding_suspended_frame,
+            const auto* previous = std::exchange(teardown_frame,
                 control_block::get_block_from_address(frame.address()));
             frame.destroy();
-            unwinding_suspended_frame = previous;
+            teardown_frame = previous;
         }
     }
 
     /**
-     * @brief Core coroutine async type.
+     * @brief Owns one coroutine frame and exposes nested awaiting and external observation.
      *
      * @details @c async<returnT, promise_rule_t> represents a single
      * coroutine instance.  It is move-only (copy is deleted) and owns the
@@ -137,7 +137,7 @@ namespace ace::core {
 
         struct promise_type;
 
-        /// @brief Implemented rule type
+        /// @brief Selects initial suspension, return storage and observer operations.
         typedef promise_rule_t<returnT> rule_t;
 
         /// @brief Type of the underlying coroutine handle.
@@ -146,9 +146,9 @@ namespace ace::core {
         typedef nukes::dynamic::reg_queue<async<>>                             runner_pool_t;
         /// @brief Queue type used for cross-thread task insertion from other runners.
         typedef nukes::dynamic::mpsc_queue<async<>>                            insert_pool_t;
-        /// @brief Secured void* for any nodes
+        /// @brief Transfers a node from either the local or cross-thread task queue.
         typedef tools::omniptr<runner_pool_t::node_t, insert_pool_t::node_t>   omni_node;
-        /// @brief Secured void* for runner and it's pool
+        /// @brief Carries runner affinity before and after the task is bound to a queue.
         typedef tools::omniptr<runner, runner_pool_t>                          omni_runner;
         /// @brief Abstract router interface for this async type.
         typedef traits::runner_router_handle<omni_node>                        runner_router;
@@ -157,8 +157,7 @@ namespace ace::core {
 
         coroutine_t _coroutine; ///< Underlying coroutine handle.  Null after move.
 
-        /// @brief Helper to get active runner pool ptr or @c nullptr
-        /// if @c async<...> is constructed out of runner context
+        /// @brief Inherit the active runner pool at creation, or defer binding outside a runner.
         static runner_pool_t* get_current_pool() noexcept;
 
         /// @brief Default constructor — creates an empty @c async with a null coroutine handle.
@@ -205,7 +204,7 @@ namespace ace::core {
         };
 
         /**
-         * @brief Check whether the coroutine is exist.
+         * @brief Determine whether this owner still has an unfinished coroutine.
          * @details Returns @c true iff all of the following hold:
          *  - The handle is non-null.
          *  - The coroutine has not finished (@c !done()).
@@ -378,7 +377,7 @@ namespace ace::core {
             empty_router_storage, std::optional<promise_router>>;
 
         /**
-         * @brief Mandatory promise type fields
+         * @brief Per-frame state required for routing and direct-await failure delivery.
          */
         struct mandatory_locals {
             runner_router_slot_t   _runner_router {};        ///< Arena-backed router owner.  Set by the awaited future; read by the runner.
@@ -409,7 +408,7 @@ namespace ace::core {
         struct automaton_locals : lazy_locals { omni_node _yield_waiter; };
 
         /**
-         * @brief All possible promise type fields for coroutines
+         * @brief Supply all optional frame fields to custom coroutine rules.
          */
         struct full_locals : automaton_locals { };
 
@@ -451,10 +450,10 @@ namespace ace::core {
             IMPORT_PROMISE_TRAITS_ENV
             using promise_traits_t::_flags;
 
-            /// @brief Default constructor.
+            /// @brief Start the frame with the selected rule and no outstanding waiter or failure.
             promise_type() = default;
 
-            /// @brief Defaulted destructor.
+            /// @brief Release per-frame state only after the final owning or observing reference is gone.
             ~promise_type() = default;
 
             /**
@@ -758,7 +757,7 @@ namespace ace {
     // NOTE: Type of a router handler for runner and future objects [Relates 'future' and 'runner']
     typedef task::runner_router runner_router;
 
-    /// @brief Standard no-suspension point — alias of @c std::suspend_always.
+    /// @brief Suspend the coroutine until a later scheduler resume.
     // NOTE: Type alias for std standard type
     typedef std::suspend_always suspend;
 }

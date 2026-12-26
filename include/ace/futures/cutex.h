@@ -92,8 +92,8 @@ namespace ace::futures {
         friend class cutex;
 
         /**
-         * @brief Dequeue and reattach one waiter.
-         * @param managed Only the owner of a private cutex can initiate a handoff.
+         * @brief Transfer lock ownership to a queued task without allocating a new node.
+         * @param managed True for a guard-owned control whose queue serializes consumers.
          * @return True when a waiter was published to a runner.
          */
         bool notify_impl(bool managed);
@@ -124,6 +124,7 @@ namespace ace::futures {
         bool _roaming { false };     ///< Whether the waiter may migrate while waiting.
         bool _roaming_state {};      ///< Original roaming value of the caller, restored on resume.
 
+        /// @brief Retain acquisition and migration state until the guard releases ownership.
         struct return_state {
             core::runner* runner {}; ///< Original runner for a contended isolate().
             bool roaming {};         ///< Caller policy before suspension.
@@ -181,7 +182,7 @@ namespace ace::futures {
             if (_caller_flags) _caller_flags->roaming = _roaming_state;
         }
 
-        /// @brief Default destructor.
+        /// @brief Leave acquisition ownership with the guard that requested it.
         ~capture_future() override = default;
 
     };
@@ -211,7 +212,7 @@ namespace ace::futures {
         cutex(const cutex&) = delete; ///< Mutexes are not copyable.
         cutex(cutex&&) = delete;      ///< Mutexes are not movable.
 
-        /// @brief Default destructor.
+        /// @brief Release mutex storage after all guards and waiters have gone.
         ~cutex() = default;
     };
 
@@ -226,7 +227,7 @@ namespace ace::futures {
     class cutex::proxy {
 
         cutex& _cutex;                    ///< Managed mutex.
-        capture_future::return_state _return {};
+        capture_future::return_state _return {}; ///< Shared with the pending capture; proxy must outlive it.
         bool _is_isolated { false };         ///< Explicit release required.
 
     public:
@@ -285,9 +286,9 @@ namespace ace::futures {
             const bool isolated = self._is_isolated;
             self._is_isolated = false;
             if (isolated and self._return.runner != nullptr) {
-                const bool policy = self._return.roaming;
+                const bool caller_roaming = self._return.roaming;
                 co_await ace::reattach{self._return.runner};
-                co_await roaming(policy);
+                co_await roaming(caller_roaming);
             }
         }
 

@@ -97,21 +97,21 @@ namespace ace::core {
             return reinterpret_cast<std::byte*>(this) + sizeof(control_block);
         }
 
-        /// @brief Default constructor.
+        /// @brief Initialize the frame prefix with its owning reference before promise binding.
         control_block() = default;
 
-        /// @brief Default destructor.
+        /// @brief End prefix lifetime after all frame references have been released.
         ~control_block() = default;
 
         /**
-         * @brief Check reference count is zero.
+         * @brief Determine whether frame storage can be returned to its arena.
          * @param v_block  Pointer to the control block.
          * @return @c true if @c _refcount is 0.
          */
         static bool is_untracked(void* v_block);
 
         /**
-         * @brief Increment the refcount.
+         * @brief Pin the frame while another external observer refers to it.
          * @details Called when a new @c control_block_handle is constructed.
          * @param v_block  Pointer to the control block.
          * @return @c true if the block became untracked after the operation
@@ -120,7 +120,7 @@ namespace ace::core {
         static bool track(void* v_block);
 
         /**
-         * @brief Decrement the refcount.
+         * @brief Release a frame pin and report whether destruction may proceed.
          * @details Called from @c control_block_handle's destructor or @c cancel().
          * @param v_block  Pointer to the control block.
          * @return @c true if the block became untracked and can be freed.
@@ -178,7 +178,7 @@ namespace ace::core {
 
     public:
 
-        /// @brief Default constructor — idle handle, references nothing.
+        /// @brief Represent an absent observer without pinning a coroutine frame.
         control_block_handle() = default;
 
         /**
@@ -270,7 +270,7 @@ namespace ace::core {
         }
 
         /**
-         * @brief Taking return value from a task
+         * @brief Retrieve the completed result through the coroutine rule's observer protocol.
          * @param mem_ptr  Pointer to store the return value.
          * @return True if the coroutine finished and its router supplied a result.
          */
@@ -280,7 +280,7 @@ namespace ace::core {
         }
 
         /**
-         * @brief Take a yielded value from automaton coroutine.
+         * @brief Consume an automaton value through its bound observer protocol.
          * @details Only succeeds when coroutine is in e_executed_with_value state.
          * @param mem_ptr  Pointer to store the yielded value.
          * @return @c true if value was captured, @c false if not yielded.
@@ -301,7 +301,7 @@ namespace ace::core {
         }
 
         /**
-         * @brief Registers a waiter to be notified of the next yielded value.
+         * @brief Register the consumer node to wake when the automaton next yields.
          * @param node_ptr  Pointer to the waiter task node.
          * @return @c true if the waiter was accepted by the router.
          */

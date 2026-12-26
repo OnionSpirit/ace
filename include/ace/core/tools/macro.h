@@ -24,14 +24,14 @@
 #define ACE_CACHE_LINE_SIZE std::hardware_constructive_interference_size
 
 /**
- * @brief Insert a named zero-size padding sentinel at a cache-line boundary.
+ * @brief Insert a named zero-length marker for documenting cache-line layout.
  * @details Used inside @c alignas(ACE_CACHE_LINE_SIZE) structs to visually
- * mark where one cache line ends and another begins.
+ * mark layout sections; the marker itself does not add alignment or padding.
  * @param number  A unique integer suffix to prevent name collisions.
  */
 #define ACE_CACHE_LINE(number) [[maybe_unused]] struct {} _ace_cache_line_##number[0] {};
 
-/// @brief A zero-byte type used as a default template argument placeholder.
+/// @brief An empty placeholder type for template branches that need no payload.
 typedef struct {} ACE_EMPTY_TYPE;
 
 /// @brief Message emitted by @c ACE_AWAIT_NODISCARD when the await is missing.
@@ -44,13 +44,13 @@ typedef struct {} ACE_EMPTY_TYPE;
 #define ACE_INCOMPATIBLE_COMPOSE_ERROR "Receiver's (Right Operand) input does not compatible with Sender's (Left Operand) return type"
 
 #if defined(__GNUC__) || defined(__clang__)
-/// @brief Force-inline attribute (GCC/Clang).
+/// @brief Request call-site expansion for hot helpers on GCC and Clang.
 #define ACE_INLINE inline __attribute__((always_inline))
 #elif defined(_MSC_VER)
-/// @brief Force-inline attribute (MSVC).
+/// @brief Request call-site expansion for hot helpers on MSVC.
 #define ACE_INLINE __forceinline
 #else
-/// @brief Force-inline fallback — plain inline.
+/// @brief Preserve header-only linkage when no force-inline annotation is available.
 #define ACE_INLINE inline
 #endif
 
@@ -83,10 +83,10 @@ typedef struct {} ACE_EMPTY_TYPE;
 /// @brief Weak symbol attribute (GCC/Clang) — allows user override of @c main().
 #define ACE_WEAK __attribute__((weak))
 #elif defined(_MSC_VER)
-/// @brief Weak symbol attribute (MSVC) — selectany.
+/// @brief Select the MSVC weak-definition annotation for the injected entry point.
 #define ACE_WEAK __declspec(selectany)
 #else
-/// @brief Weak symbol fallback — no attribute.
+/// @brief Keep the declaration portable when no weak-definition annotation is available.
 #define ACE_WEAK
 #endif
 

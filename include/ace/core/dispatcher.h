@@ -50,7 +50,7 @@ namespace ace {
      * @param new_task Task to schedule.
      * @param rnr      Target runner; @c nullptr for automatic selection.
      */
-    inline void schedule(task &&new_task, core::runner* = nullptr);
+    inline void schedule(task &&new_task, core::runner* rnr = nullptr);
 
     /// @brief Execute until the published runnable load reaches quiescence.
     /// @throws std::logic_error during dispatcher teardown or a concurrent @c run().
@@ -126,8 +126,8 @@ namespace ace::core {
         }
 
         /**
-         * @brief Per-thread status record.  Cache-line aligned to prevent
-         * false sharing between worker threads.
+         * @brief Keep the rotating anchor and random sequence local to each submitter
+         * so picking a destination requires no shared generator or lock.
          */
         struct selector_state {
             std::uint64_t _random { 0x9e3779b97f4a7c15ULL }; ///< Per-thread pseudo-random state.
@@ -202,7 +202,7 @@ namespace ace::core {
         [[nodiscard]] std::size_t select_runner() noexcept;
 
         /**
-         * @brief Returns the dispatcher singleton.
+         * @brief Initialize the node allocator before creating the shared dispatcher queues.
          * @return Reference to the unique dispatcher instance.
          */
         static dispatcher &get_instance() {
@@ -216,7 +216,7 @@ namespace ace::core {
     public:
 
         /**
-         * @brief Returns the dispatcher's signal pipe.
+         * @brief Expose the common signal pipe so all services observe the same stop requests.
          * @return Reference to the shared signal pipe.
          */
         static sig_pipe_t &get_sig_pipe() {

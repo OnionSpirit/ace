@@ -45,6 +45,8 @@ using namespace std::chrono_literals;
 
 namespace ace::futures {
 
+struct expire;
+
 /**
  * @brief Future that suspends the coroutine for a relative duration.
  *
@@ -54,8 +56,6 @@ namespace ace::futures {
  * remain immediate. Scheduler load may delay completion, but a positive
  * timeout never completes before its armed deadline.
  */
-struct expire;
-
 class ACE_AWAIT_NODISCARD timeout : public core::traits::future_traits<timeout> {
 
     services::duration_t  _duration {}; ///< Relative suspension duration in milliseconds.
@@ -63,14 +63,14 @@ class ACE_AWAIT_NODISCARD timeout : public core::traits::future_traits<timeout> 
     bool                  _absolute {}; ///< Whether this future preserves an absolute deadline.
 
     /**
-     * @brief Constructs the storage shared by @c expire.
+     * @brief Preserve an absolute deadline without converting it into a relative wait.
      * @param expires Absolute monotonic deadline to preserve until routing.
      */
     explicit timeout(const services::timepoint_t expires)
         : _expires(expires)
         , _absolute(true) {}
 
-    std::exception_ptr _registration_error; ///< Error delivered to the awaiting coroutine.
+    std::exception_ptr _error; ///< Registration failure rethrown inside the awaiting coroutine.
 
     struct timeout_router;
     friend timeout_router;
@@ -81,7 +81,7 @@ public:
     IMPORT_FUTURE_ENV(timeout)
 
     /**
-     * @brief Construct a timeout future.
+     * @brief Retain a relative wait, rounding positive fractions up to a clock tick.
      * @tparam I  Integer representation type of the duration.
      * @tparam T  Period type of the duration.
      * @param t Duration to wait. Positive values are rounded up to
@@ -99,7 +99,7 @@ public:
         _duration = std::chrono::ceil<std::chrono::milliseconds>(t);
     };
 
-    /// @brief Default constructor — zero duration.
+    /// @brief Request an immediate clock wait without a positive delay.
     timeout() = default;
 
     /**
@@ -116,8 +116,8 @@ public:
      * The exception is delivered inside the awaiting coroutine and can be caught there.
      */
     void await_resume() {
-        if (_registration_error)
-            std::rethrow_exception(std::exchange(_registration_error, {}));
+        if (_error)
+            std::rethrow_exception(std::exchange(_error, {}));
     }
 };
 
@@ -137,13 +137,13 @@ public:
  */
 struct ACE_AWAIT_NODISCARD expire : timeout {
     /**
-     * @brief Construct from an absolute timepoint.
+     * @brief Preserve the deadline even if scheduling delays the start of the wait.
      * @param expires Absolute monotonic deadline preserved until routing.
      */
     explicit expire(services::timepoint_t expires)
         : timeout(expires) {}
 
-    /// @brief Default constructor — zero duration.
+    /// @brief Request an immediate clock wait without a positive delay.
     expire() = default;
 };
 
@@ -154,9 +154,9 @@ struct ACE_AWAIT_NODISCARD expire : timeout {
 // guard switches aliases on.
 #ifdef ACE_H
 namespace ace {
-    /// @brief Short alias for @c ace::futures::timeout.
+    /// @brief Wait for a relative delay through the quick-start namespace.
     using timeout = futures::timeout;
-    /// @brief Short alias for @c ace::futures::expire.
+    /// @brief Wait for an absolute deadline through the quick-start namespace.
     using expire = futures::expire;
 }
 #endif
@@ -205,7 +205,7 @@ struct ACE_FUTURE_TIMEOUT_SPACE timeout_router : runner_router {
                 _injected_node = inserted;
             return true;
         } catch (...) {
-            _timeout->_registration_error = std::current_exception();
+            _timeout->_error = std::current_exception();
             return false;
         }
     }
@@ -214,9 +214,9 @@ struct ACE_FUTURE_TIMEOUT_SPACE timeout_router : runner_router {
      * @brief Cancels the pending timer and returns the node to its runner.
      */
     void cancel() override {
-        if (auto* injected = std::exchange(_injected_node, nullptr)) {
+        if (auto* timer = std::exchange(_injected_node, nullptr)) {
             // detach() reattaches the task and destroys this router.
-            services::clock::detach(injected);
+            services::clock::detach(timer);
         }
     }
 

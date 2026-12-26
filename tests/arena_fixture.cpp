@@ -21,6 +21,14 @@
 
 namespace {
 
+// Returning threads update the pin count for every block while polling the
+// publication fields. A shared line makes those reads contend on every release.
+using returns = ace::core::extern_release_base;
+static_assert(offsetof(returns, _references) / ACE_CACHE_LINE_SIZE
+              != offsetof(returns, _pending) / ACE_CACHE_LINE_SIZE);
+static_assert(offsetof(returns, _references) / ACE_CACHE_LINE_SIZE
+              != offsetof(returns, _single) / ACE_CACHE_LINE_SIZE);
+
 struct arena_fixture : ::testing::Test {
     std::size_t saved_max = 0;
     bool saved_breach = true;

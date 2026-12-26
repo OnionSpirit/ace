@@ -44,7 +44,7 @@ namespace ace::futures {
     namespace detail {
 
         /**
-         * @brief Invoke a cleanup payload with its supported signature.
+         * @brief Prefer lifecycle-aware cleanup while accepting plain callbacks and tasks.
          * @tparam PayloadT Stored callable or @c ace::task.
          * @param payload Owned payload that can be consumed once.
          * @return Nothing for a synchronous callback or its cleanup task.
@@ -104,9 +104,9 @@ namespace ace::futures {
         /**
          * @brief Own a callable inside its coroutine without owning that coroutine.
          * @tparam PayloadT Decayed callback or task type.
-         * @tparam AsynchronousT Whether invocation produces a cleanup task.
+         * @tparam async_v Whether invocation produces a cleanup task.
          */
-        template <typename PayloadT, bool AsynchronousT = std::same_as<
+        template <typename PayloadT, bool async_v = std::same_as<
                 std::remove_cvref_t<decltype(invoke_backup(std::declval<PayloadT&>()))>, ace::task>>
         class [[nodiscard("keep the backup guard in a local variable")]] backup_guard;
 

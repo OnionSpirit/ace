@@ -70,12 +70,17 @@ namespace ace::net {
 
     namespace detail {
 
-        /// @brief Address metadata for IPv4, IPv6, or a socket using a raw address.
+        /// @brief Select family-sized metadata so IPv6 addresses are not truncated.
         template <int domain_v>
         using address_type = std::conditional_t<domain_v == AF_INET6, sockaddr_in6,
             std::conditional_t<domain_v == AF_INET, sockaddr_in, sockaddr_storage>>;
 
-        /// @brief Builds an IPv4 address from host-order address and port.
+        /**
+         * @brief Convert host-order IPv4 values for kernel socket operations.
+         * @param address IPv4 address in host byte order.
+         * @param port Port in host byte order.
+         * @return Socket address with network-order address and port.
+         */
         inline sockaddr_in ipv4_address(in_addr_t address, uint16_t port) noexcept {
             sockaddr_in result{};
             result.sin_family = AF_INET;
@@ -85,8 +90,11 @@ namespace ace::net {
         }
 
         /**
-         * @brief Parses exactly the supplied numeric address and host-order port.
-         * @return Typed address, or an empty result for malformed input.
+         * @brief Validate a bounded numeric address without reading past its string view.
+         * @tparam domain_v IPv4 or IPv6 address family.
+         * @param text Numeric address; embedded NUL bytes are rejected.
+         * @param port Port in host byte order.
+         * @return Family-sized address, or an empty result for malformed input.
          */
         template <int domain_v>
         auto parse_address(std::string_view text, uint16_t port) noexcept
@@ -114,22 +122,35 @@ namespace ace::net {
 
         /// @brief Keeps raw address bytes valid until a bind or connect completes.
         struct transition_address {
-            sockaddr_storage storage{};
-            socklen_t length = 0;
-            bool present = false;
+            sockaddr_storage storage{}; ///< Owned bytes, independent of the source entity.
+            socklen_t length = 0; ///< Original length, retained to reject oversized input.
+            bool present = false; ///< Preserves a null address instead of fabricating one.
 
+            /// @brief Represent an omitted address without borrowing caller storage.
             transition_address() = default;
+            /**
+             * @brief Preserve an address for deferred submission without borrowing it.
+             * @param address Bytes to copy, or nullptr to preserve a null address.
+             * @param size Address length; oversized input is retained as invalid.
+             */
             transition_address(const sockaddr* address, socklen_t size)
                 : length(size), present(address != nullptr) {
                 if (present and size <= sizeof(storage) and size != 0)
                     std::memcpy(&storage, address, size);
             }
 
+            /// @brief Reject lengths that cannot fit in the owned submission storage.
             [[nodiscard]] bool valid() const noexcept { return length <= sizeof(storage); }
+            /// @brief Expose stable submission bytes, preserving an omitted address.
             [[nodiscard]] const sockaddr* data() const noexcept {
                 return present ? reinterpret_cast<const sockaddr*>(&storage) : nullptr;
             }
 
+            /**
+             * @brief Copy the stored address prefix and zero any missing metadata bytes.
+             * @tparam address_t Family-specific socket address structure.
+             * @return Value copy independent of the query lifetime.
+             */
             template <typename address_t>
             [[nodiscard]] address_t as() const noexcept {
                 address_t result{};
@@ -153,7 +174,7 @@ namespace ace::net {
         mutable address_t _self_sin {};  ///< Local address supplied at bind.
         mutable address_t _peer_sin {};  ///< Remote address supplied at connect or returned by accept.
 
-        /** @brief Default constructor. */
+        /** @brief Create an invalid socket entity without taking descriptor ownership. */
         net_entity() = default;
 
         /**
@@ -165,13 +186,13 @@ namespace ace::net {
             , _self_sin(io._self_sin)
             , _peer_sin(io._peer_sin) {}
 
-        /** @brief Constructs an entity from a raw fd. */
+        /** @brief Adopt the descriptor and closed state supplied by an entity transition. */
         net_entity(int fd, bool is_closed) {
             io::entity<derived_t>::_fd = fd;
             io::entity<derived_t>::_is_closed = is_closed;
         }
 
-        /** @brief Constructs an entity from a raw fd and addresses. */
+        /** @brief Adopt descriptor ownership and retain endpoint metadata for later transitions. */
         net_entity(int fd, bool is_closed, const address_t self_sin, const address_t peer_sin) {
             io::entity<derived_t>::_fd = fd;
             io::entity<derived_t>::_is_closed = is_closed;
@@ -208,7 +229,7 @@ namespace ace::net {
 /** @brief Imports the @c net_entity base constructors. */
 #define IMPORT_IO_NET_ENTITY_FABRICATION using io_net_entity_t::io_net_entity_t;
 
-    /** @brief Concept: type exposes @c _self_sin and @c _peer_sin address fields. */
+    /** @brief Require endpoint metadata so entity transitions can preserve socket addresses. */
     template <typename io_net_entity_t>
     concept is_net_entity = requires(io_net_entity_t entity) {
         entity._self_sin;
@@ -277,7 +298,8 @@ namespace ace::net {
      * @brief @c io::link implementation for connected sockets.
      *
      * @details Implements @c output_action() via async @c sendmsg() (with
-     * fallback to blocking @c ::sendmsg()) and @c input_action() via the
+     * fallback to blocking @c ::sendmsg() when no runner or command slot is available)
+     * and @c input_action() via the
      * cancelable @c io_uring receive query.
      */
     struct connection_link;
@@ -389,9 +411,9 @@ namespace ace::net {
         }
 
     private:
-        detail::transition_address _address;
-        address_t _local{};
-        io::detail::transition_descriptor _descriptor;
+        detail::transition_address _address; ///< Peer address kept until connect completes.
+        address_t _local{}; ///< Local metadata transferred to the connected entity.
+        io::detail::transition_descriptor _descriptor; ///< Closes the source FD unless the result claims it.
     };
 
     /**
@@ -409,7 +431,7 @@ namespace ace::net {
         send_query() = delete;
 
         /**
-         * @brief Constructs a send query.
+         * @brief Borrow outgoing bytes until the connected send completes.
          * @param fd     Socket descriptor.
          * @param buf    Data buffer to send.
          * @param len    Buffer length.
@@ -463,7 +485,7 @@ namespace ace::net {
         recv_query() = delete;
 
         /**
-         * @brief Constructs a receive query.
+         * @brief Borrow writable storage until the receive completes.
          * @param fd Socket descriptor.
          * @param buf Destination buffer.
          * @param len Writable buffer size in bytes.
@@ -565,7 +587,7 @@ namespace ace::net {
 
     public:
 
-        /** @brief Default constructor. */
+        /** @brief Create an empty connection link for later assignment. */
         connection_link() = default;
 
     };
@@ -635,7 +657,7 @@ namespace ace::net {
         IMPORT_IO_NET_ENTITY_ENV(transport_entity)
         IMPORT_IO_NET_ENTITY_FABRICATION
 
-        /** @brief Default constructor. */
+        /** @brief Create an invalid transport without an owned socket. */
         transport_entity() = default;
 
         /// @brief Query type used to connect this entity to a peer.
@@ -675,7 +697,7 @@ namespace ace::net {
             sendto_query() = delete;
 
             /**
-             * @brief Constructs a sendto query.
+             * @brief Borrow outgoing bytes and their destination until datagram send completes.
              * @param fd       Socket descriptor.
              * @param buf      Data buffer to send.
              * @param len      Buffer length.
@@ -731,7 +753,7 @@ namespace ace::net {
             sendmsg_query() = delete;
 
             /**
-             * @brief Constructs a sendmsg query.
+             * @brief Borrow scatter-gather payload and message metadata until send completion.
              * @param fd     Socket descriptor.
              * @param msg    Scatter-gather message header.
              * @param flags  Send flags (default 0).
@@ -764,7 +786,7 @@ namespace ace::net {
             recvmsg_query() = delete;
 
             /**
-             * @brief Constructs a recvmsg query.
+             * @brief Borrow scatter-gather storage and message metadata until receive completion.
              * @param fd     Socket descriptor.
              * @param msg    Scatter-gather message header.
              * @param flags  Receive flags (default 0).
@@ -1075,7 +1097,7 @@ namespace ace::net {
         IMPORT_IO_NET_ENTITY_ENV(listener_entity);
         IMPORT_IO_NET_ENTITY_FABRICATION
 
-        /** @brief Default constructor. */
+        /** @brief Create an invalid listener without an owned socket. */
         listener_entity() = default;
 
         friend io::caster<listener_entity>;
@@ -1103,7 +1125,7 @@ namespace ace::net {
             /// @brief Borrows a listener and provides its own peer output.
             explicit accept_query(const listener_entity* entity)
                 : io::detail::transition_query<accept_query>(entity->_fd)
-                , _entity(entity), _internal_output(true)
+                , _entity(entity), _own_output(true)
                 , _peer_length(std::min<socklen_t>(entity->_self_sin_size, sizeof(address_t))) {}
 
             /// @brief Completes with EINVAL before submission.
@@ -1113,8 +1135,8 @@ namespace ace::net {
 
             /// @brief Saves output capacity and submits the accept operation.
             bool setup_query(services::kernel_observer* kwp) {
-                auto* addr = _internal_output ? reinterpret_cast<sockaddr*>(&_peer_output) : _addr;
-                auto* length = _internal_output ? &_peer_length : _addrlen;
+                auto* addr = _own_output ? reinterpret_cast<sockaddr*>(&_peer_output) : _addr;
+                auto* length = _own_output ? &_peer_length : _addrlen;
                 _addr_capacity = addr and length ? *length : 0;
                 return services::kernel_controller::accept(kwp, this->_fd, addr, length, _flags);
             }
@@ -1135,8 +1157,8 @@ namespace ace::net {
                 if (this->_res >= 0) {
                     address_t peer{};
                     if (_addr_capacity != 0) {
-                        const auto length = _internal_output ? _peer_length : *_addrlen;
-                        const auto* addr = _internal_output ? static_cast<const void*>(&_peer_output) : _addr;
+                        const auto length = _own_output ? _peer_length : *_addrlen;
+                        const auto* addr = _own_output ? static_cast<const void*>(&_peer_output) : _addr;
                         const auto copied = std::min<std::size_t>(std::min(_addr_capacity, length), sizeof(peer));
                         std::memcpy(&peer, addr, copied);
                     }
@@ -1147,15 +1169,15 @@ namespace ace::net {
             }
 
         private:
-            const listener_entity* _entity = nullptr;
-            sockaddr* _addr = nullptr;
-            socklen_t* _addrlen = nullptr;
-            int _flags = 0;
-            bool _internal_output = false;
-            socklen_t _addr_capacity = 0;
-            address_t _peer_output{};
-            socklen_t _peer_length = sizeof(address_t);
-            io::detail::transition_descriptor _descriptor;
+            const listener_entity* _entity = nullptr; ///< Borrowed listener, alive through completion.
+            sockaddr* _addr = nullptr; ///< Optional borrowed peer output, stable through completion.
+            socklen_t* _addrlen = nullptr; ///< Borrowed in/out length, stable through completion.
+            int _flags = 0; ///< Kernel accept flags.
+            bool _own_output = false; ///< Selects query-owned peer output instead of borrowed buffers.
+            socklen_t _addr_capacity = 0; ///< Submission capacity limits metadata copies after completion.
+            address_t _peer_output{}; ///< Peer storage for accept() without output arguments.
+            socklen_t _peer_length = sizeof(address_t); ///< Kernel-updated length of query-owned peer output.
+            io::detail::transition_descriptor _descriptor; ///< Releases an unclaimed FD on error or cancellation.
         };
 
         /// @brief Accepts the next connection and records its peer address.
@@ -1219,7 +1241,7 @@ namespace ace::net {
         IMPORT_IO_NET_ENTITY_ENV(stream_mode_entity)
         IMPORT_IO_NET_ENTITY_FABRICATION
 
-        /** @brief Default constructor. */
+        /** @brief Create an invalid bound-socket entity without an owned descriptor. */
         stream_mode_entity() : io_entity_t() {};
 
         /// @brief Listener entity type produced by @c listen().
@@ -1257,10 +1279,10 @@ namespace ace::net {
             }
 
         private:
-            io::detail::transition_descriptor _descriptor;
-            address_t _local;
-            address_t _peer;
-            const int _backlog;
+            io::detail::transition_descriptor _descriptor; ///< Releases an unclaimed FD on error or cancellation.
+            address_t _local; ///< Local metadata transferred to the listener.
+            address_t _peer; ///< Peer metadata retained across the consuming transition.
+            const int _backlog; ///< Pending-connection limit submitted to the kernel.
         };
 
 
@@ -1321,10 +1343,10 @@ namespace ace::net {
         IMPORT_IO_NET_ENTITY_ENV(socket_entity)
         IMPORT_IO_NET_ENTITY_FABRICATION
 
-        /** @brief Default constructor. */
+        /** @brief Create an invalid unbound entity without an owned socket. */
         socket_entity() : io_entity_t() {};
 
-        /** @brief Constructs an entity from a raw fd. */
+        /** @brief Adopt an already-created socket for bind or connect operations. */
         explicit socket_entity(const int fd) {
             io_entity_t::_fd = fd;
             if (io_entity_t::_fd > -1) io_entity_t::_is_closed = false;
@@ -1380,9 +1402,9 @@ namespace ace::net {
             }
 
         private:
-            detail::transition_address _address;
-            address_t _peer{};
-            io::detail::transition_descriptor _descriptor;
+            detail::transition_address _address; ///< Local address kept until bind completes.
+            address_t _peer{}; ///< Peer metadata retained for the bound stream result.
+            io::detail::transition_descriptor _descriptor; ///< Closes the source FD unless the result claims it.
         };
 
         /**
@@ -1474,7 +1496,7 @@ namespace ace::net {
         socket(socket&&) noexcept = default;
 
         /**
-         * @brief Constructs a socket query.
+         * @brief Describe a socket to create when this query is awaited.
          * @param flags Flags passed to the kernel socket operation.
          */
         explicit socket(const int flags = 0)
@@ -1522,6 +1544,7 @@ namespace ace::net {
     private:
         friend io_query_t;
 
+        /// @brief Release an abandoned socket only after every completion stops using it.
         void on_completion_drained() noexcept {
             if (_abandoned)
                 _descriptor.reset();

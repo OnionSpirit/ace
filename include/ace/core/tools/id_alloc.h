@@ -28,7 +28,7 @@ namespace ace::core::tools {
 
     public:
 
-        /// @brief Default constructor.
+        /// @brief Start an independent ID namespace with an empty recycle queue.
         id_allocator() = default;
 
         /**
@@ -60,7 +60,7 @@ namespace ace::core::tools {
      */
     class async_id_allocator : public id_allocator {
 
-        /// @brief Private constructor — singleton.
+        /// @brief Restrict creation so all traced coroutines share one ID namespace.
         async_id_allocator() = default;
 
     public:

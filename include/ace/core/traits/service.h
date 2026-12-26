@@ -106,7 +106,7 @@ namespace ace::core::traits {
      *
      * @details Manages the service lifecycle: construction of the derived
      * instance, respawning when the service marked itself detached, and the
-     * eternal coroutine loop (@c service()) that calls @c ping() and reacts to
+     * polling coroutine (@c service()) that calls @c ping() and reacts to
      * dispatcher signals.
      *
      * @tparam derived_t      Concrete service type (CRTP).
@@ -128,9 +128,10 @@ namespace ace::core::traits {
 
         friend derived_t;
         static constexpr bool shared = spawn_mode_v == service_spawn_mode::e_thread_shared;
+        /// @brief Coordinate publication and remember touches racing the final poll.
         enum class phase { detached, starting, queued, polling };
-        inline static thread_local phase _local_phase = phase::detached;
-        inline static std::atomic<phase> _phase {phase::detached};
+        inline static thread_local phase _local_phase = phase::detached; ///< Owner-thread lifecycle without atomic traffic.
+        inline static std::atomic<phase> _phase {phase::detached}; ///< Serialize shared starts and publish coalesced work.
 
         service_traits() { crtp_asserter(); }
 
@@ -183,7 +184,7 @@ namespace ace::core::traits {
         }
 
         /**
-         * @brief The eternal service coroutine loop.
+         * @brief Poll until idle or shutdown, preserving touches that race the last ping.
          * @details Polls @c ping() (synchronously or asynchronously depending on
          * the derived type), handles dispatcher signals from the signal pipe, and
          * suspends after each iteration until the next resume.
@@ -206,11 +207,11 @@ namespace ace::core::traits {
                         _phase.exchange(phase::polling, std::memory_order_acq_rel);
                     else
                         _local_phase = phase::polling;
-                    bool keep;
+                    bool poll_again;
                     if constexpr (is_service_promise<derived_t>)
-                        keep = co_await instance.ping();
+                        poll_again = co_await instance.ping();
                     else
-                        keep = instance.ping();
+                        poll_again = instance.ping();
                     if (sig_pipe.pop(sig)) [[unlikely]] {
                         const auto action_result = co_await sig->action();
                         sig_pipe.push(std::move(sig));
@@ -231,14 +232,14 @@ namespace ace::core::traits {
                         // A touch racing this poll requests another iteration. Once
                         // detached, this generation must never read the new state.
                         auto expected = phase::polling;
-                        if (not keep) {
+                        if (not poll_again) {
                             if (_phase.compare_exchange_strong(expected, phase::detached,
                                                                 std::memory_order_acq_rel)) co_return;
                         } else {
                             _phase.exchange(phase::queued, std::memory_order_acq_rel);
                         }
                     } else {
-                        if (not keep and _local_phase == phase::polling) {
+                        if (not poll_again and _local_phase == phase::polling) {
                             _local_phase = phase::detached;
                             co_return;
                         }

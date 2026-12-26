@@ -71,12 +71,16 @@ namespace ace::core {
         struct observer_return final : traits::future_traits<observer_return> {
             IMPORT_FUTURE_ENV(observer_return)
             omni_runner home; ///< Runner on which the observer started.
+            /// @brief Remember the runner that serializes this composition's state.
             explicit observer_return(omni_runner origin) : home(origin) {}
+            /// @brief Skip the handoff when the observer already runs at home.
             bool await_ready() override { return not home or home == runner::get(); }
+            /// @brief Return the existing observer node home without allocating another router.
             void await_suspend(auto caller) const noexcept {
                 caller.promise()._runner = home;
                 caller.promise()._flags.roaming = false;
             }
+            /// @brief Continue only after affinity permits access to shared composition state.
             void await_resume() const noexcept {}
         };
     }

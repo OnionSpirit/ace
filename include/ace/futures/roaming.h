@@ -85,7 +85,7 @@ namespace ace::futures {
 // switches aliases on.
 #ifdef ACE_H
 namespace ace {
-    /// @brief Short alias for @c ace::futures::roaming.
+    /// @brief Control migration through the quick-start namespace.
     using roaming = futures::roaming;
 }
 #endif

@@ -59,14 +59,14 @@ namespace ace::futures {
         reattach& operator=(const reattach&) = delete;
 
         /**
-         * @brief Constructs the command from a runner pool pointer.
+         * @brief Select the destination through its runner pool identity.
          * @param new_pool Target runner pool.
          */
         explicit reattach(omni_runner new_pool)
             : _new_runner(new_pool) {}
 
         /**
-         * @brief Constructs the command from a runner pointer.
+         * @brief Select the runner that should execute the continuation.
          * @param new_runner Target runner.
          */
         explicit reattach(core::runner* new_runner)
@@ -84,7 +84,7 @@ namespace ace::futures {
          */
         bool await_suspend(auto coroutine);
 
-        /// @brief No value produced.
+        /// @brief Continue on the destination runner without producing a value.
         void await_resume() { }
 
     };
@@ -110,7 +110,7 @@ rtype ACE_FUTURE_REATTACH_SPACE
  */
 struct ACE_FUTURE_REATTACH_SPACE reattach_router : runner_router {
 
-    /// @brief Default construction is forbidden.
+    /// @brief Require a destination before a router can publish a task.
     reattach_router() = delete;
 
     /**
@@ -167,7 +167,7 @@ await_suspend(auto coroutine) {
 // switches aliases on.
 #ifdef ACE_H
 namespace ace {
-    /// @brief Short alias for @c ace::futures::reattach.
+    /// @brief Migrate a coroutine through the quick-start namespace.
     using reattach = futures::reattach;
 }
 #endif

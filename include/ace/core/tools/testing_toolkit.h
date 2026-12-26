@@ -22,10 +22,10 @@ namespace ace::core::tools {
     template <typename derived_t>
     class testing_mixin {
         /**
-         * @brief Selects a type without constructing the incomplete CRTP toolkit.
+         * @brief Erase diagnostic state from release objects without instantiating the CRTP toolkit.
          * @return Type identity of derived_t in debug, or of an empty type in release.
          */
-        static consteval auto define_tools() noexcept {
+        static consteval auto select_tools() noexcept {
             if constexpr (is_debug) {
                 return std::type_identity<derived_t> {};
             } else {
@@ -36,7 +36,7 @@ namespace ace::core::tools {
 
     public:
         /// @brief Base inherited by the owner; does not require a constructible toolkit.
-        using debug_tools = typename decltype(define_tools())::type;
+        using debug_tools = typename decltype(select_tools())::type;
     };
 
 }

@@ -60,13 +60,13 @@ namespace ace::core {
 
     struct extern_release;
 
-    /// @brief Per-chunk header: owner release context + size/flags.
+    /// @brief Prefix that routes deallocation to the allocating arena.
     struct chunk_header {
         union {
             extern_release* _release { nullptr }; ///< Owner while allocated or cached.
             chunk_header* _next; ///< Intrusive link after a foreign pooled return.
         };
-        std::size_t _size { 0 };
+        std::size_t _size { 0 }; ///< Aligned total bytes, with kTransientFlag for malloc storage.
     };
 
     static_assert(sizeof(chunk_header) == 16);
@@ -84,9 +84,11 @@ namespace ace::core {
         const unsigned _lane { _next_lane.fetch_add(1, std::memory_order_relaxed) % kLanes };
         std::atomic<chunk_header*> _single {}; ///< One return needs no stack or mask update.
         std::atomic<unsigned> _pending {}; ///< One bit per stack that may need draining.
-        std::atomic<std::size_t> _released_bytes { 0 };
-        std::atomic<std::size_t> _references { 1 };
-        arena* _owner { nullptr };
+        std::atomic<std::size_t> _released_bytes { 0 }; ///< Foreign transient frees awaiting occupancy correction.
+        // Every returning thread drops a pin. Keep those writes off the line
+        // all producers read to choose a single slot or a return lane.
+        alignas(ACE_CACHE_LINE_SIZE) std::atomic<std::size_t> _references { 1 }; ///< Thread-owner pin plus one pin per live or cached chunk.
+        arena* _owner { nullptr }; ///< Storage destroyed by the final releaser after retirement.
         lane _released_chunks[kLanes];
     };
 
@@ -102,7 +104,7 @@ namespace ace::core {
         [[nodiscard]] std::size_t malloc_count() const noexcept { return _malloc_count.load(std::memory_order_relaxed); }
     };
 
-    /// @brief Runtime release protocol plus the selected diagnostic base.
+    /// @brief Keeps foreign-return state alive until every outstanding chunk is released.
     struct extern_release : extern_release_base, extern_release_testing::debug_tools {};
 
     /** @brief Debug-only arena observability; owner-local counters and a process-wide total. */
@@ -180,14 +182,16 @@ namespace ace::core {
         /// @brief Bit 63 of the header size field marks a transient (malloc-served) chunk.
         static constexpr std::size_t kTransientFlag = std::size_t{1} << 63;
 
-        /// @brief Returns the thread-local arena singleton.
+        /// @brief Lazily creates owner-thread storage that outstanding chunks may pin past thread exit.
         ACE_INLINE static arena& get_instance() {
+            /** @brief Retires the arena at thread exit while outstanding chunks retain storage. */
             struct owner {
                 arena* _instance;
 
-                // Keep pool construction out of the per-allocation TLS lookup.
+                /// @brief Keep pool construction out of the per-allocation TLS lookup.
                 ACE_COLD ACE_NOINLINE owner() : _instance(new arena) {}
 
+                /// @brief Drop the thread pin after releasing locally cached chunks.
                 ~owner() { _instance->retire(); }
             };
             static thread_local owner instance;
@@ -208,7 +212,8 @@ namespace ace::core {
                 throw std::bad_alloc();
             const auto total = align_up(size + kHeaderSize, kAlignment);
             // A lower limit also applies to chunks already held in the local cache.
-            const bool transient = breach_required(total) or (total > kMaxSize);
+            const bool limited = cfg::g_config._max_allocation_size != 0;
+            const bool transient = (limited and breach_required(total)) or (total > kMaxSize);
             if (not transient) [[likely]] {
                 auto& cached = cache_slot(total);
                 if (cached != nullptr and cached->_size == total) [[likely]] {
@@ -220,7 +225,7 @@ namespace ace::core {
                     return chunk + 1;
                 }
             }
-            auto* chunk = obtain_uncached(total, transient);
+            auto* chunk = new_chunk(total, transient);
             _occupied += total;
             return chunk + 1;
         }
@@ -269,10 +274,10 @@ namespace ace::core {
                 }(release);
                 std::free(chunk);
                 if (release == &_extern_release and _retired) {
-                    release_reference(*release, false);
+                    unpin(*release, false);
                     return;
                 }
-                release_reference(*release, release == &_extern_release);
+                unpin(*release, release == &_extern_release);
             } else if (release != &_extern_release) {
                 // A lone return between drains needs just one publication. Under
                 // contention, avoid writing the shared pointer while it is full.
@@ -296,7 +301,7 @@ namespace ace::core {
                     if ((release->_pending.load(std::memory_order_relaxed) & bit) == 0)
                         release->_pending.fetch_or(bit, std::memory_order_relaxed);
                 }
-                release_reference(*release, false);
+                unpin(*release, false);
             } else {
                 // Small routers and their coroutine frames alternate at suspension.
                 // Keep them from evicting each other on every local return.
@@ -305,7 +310,7 @@ namespace ace::core {
                 // The last release can delete this arena, so do no further work.
                 if (_retired) [[unlikely]] {
                     _small_pool.deallocate(chunk, size);
-                    release_reference(*release, false);
+                    unpin(*release, false);
                     return;
                 }
                 auto& cached = cache_slot(size);
@@ -318,7 +323,7 @@ namespace ace::core {
                         // permanently occupy the entire stack with another size.
                         auto* oldest = _frames[slot];
                         _small_pool.deallocate(oldest, oldest->_size);
-                        release_reference(*release, true);
+                        unpin(*release, true);
                         _frame_start = (_frame_start + 1) % kFrameCacheDepth;
                     } else {
                         ++_frame_count;
@@ -326,7 +331,7 @@ namespace ace::core {
                     _frames[slot] = cached;
                 } else if (cached) {
                     _small_pool.deallocate(cached, cached->_size);
-                    release_reference(*release, true);
+                    unpin(*release, true);
                 }
                 cached = chunk;
             }
@@ -342,6 +347,7 @@ namespace ace::core {
 
     private:
 
+        /// @brief Bind the release context so the final foreign releaser can destroy this storage.
         arena() { _extern_release._owner = this; }
 
         /// @brief Take the newest predecessor from the non-empty owner-local ring.
@@ -356,26 +362,26 @@ namespace ace::core {
             while (_frame_count != 0) {
                 auto* frame = pop_frame();
                 _small_pool.deallocate(frame, frame->_size);
-                release_reference(_extern_release, true);
+                unpin(_extern_release, true);
             }
             for (auto& cached : _cached) {
                 if (not cached) continue;
                 _small_pool.deallocate(cached, cached->_size);
                 cached = nullptr;
-                release_reference(_extern_release, true);
+                unpin(_extern_release, true);
             }
-            release_reference(_extern_release, false);
+            unpin(_extern_release, false);
         }
 
         /**
-         * @brief Releases one owner-storage reference held by an allocated chunk.
+         * @brief Drops a chunk or thread pin, destroying storage after its final release.
          * @param release Owner storage pinned by the chunk or thread.
          * @param local True only for a local return with an active owner reference.
          * @details Foreign and post-retirement releases can drop the last
          * reference. Acquire-release ordering makes all queued chunks visible
          * before the final releaser drains and destroys the pool.
          */
-        static void release_reference(extern_release& release, const bool local) noexcept {
+        static void unpin(extern_release& release, const bool local) noexcept {
             const auto order = local ? std::memory_order_relaxed : std::memory_order_acq_rel;
             if (release._references.fetch_sub(1, order) == 1)
                 delete release._owner;
@@ -386,7 +392,7 @@ namespace ace::core {
             return (value + alignment - 1) & ~(alignment - 1);
         }
 
-        /// @brief Real chunk size from the header flags word.
+        /// @brief Strip the transient marker to recover bytes returned to the pool or occupancy counter.
         static std::size_t chunk_size_of(std::size_t flags) noexcept {
             return flags & ~kTransientFlag;
         }
@@ -407,12 +413,11 @@ namespace ace::core {
         /**
          * @brief Whether the arena has reached its limit and the allocation must
          *        be served as a transient malloc (or rejected).
+         * @pre An application-wide limit is configured.
          * @return @c true when the limit is reached and the fallback is enabled.
          * @throws std::bad_alloc when the limit is reached and the fallback is disabled.
          */
-        [[nodiscard]] bool breach_required(std::size_t requested) {
-            const auto max = cfg::g_config._max_allocation_size;
-            if (max == 0) return false;
+        [[nodiscard]] ACE_NOINLINE bool breach_required(std::size_t requested) {
             const auto limit = arena_limit();
             if (requested <= limit and _occupied <= limit - requested) return false;
             if (cfg::g_config._breach_memory_limit) {
@@ -433,7 +438,7 @@ namespace ace::core {
          * @return Initialised header with one new owner reference.
          * @throws std::bad_alloc if the allocation fails.
          */
-        [[nodiscard]] ACE_NOINLINE chunk_header* obtain_uncached(std::size_t total, bool transient) {
+        [[nodiscard]] ACE_NOINLINE chunk_header* new_chunk(std::size_t total, bool transient) {
             void* mem = nullptr;
             if (transient) {
                 mem = std::malloc(total);
@@ -586,7 +591,7 @@ namespace ace::core {
         chunk_header* _frames[kFrameCacheDepth] {}; ///< Owner-only stack, at most 8 KiB of pooled storage.
 
         std::size_t _occupied { 0 };                                    ///< Bytes in use (pool + transient).
-        std::size_t _op_counter { 0 };                                  ///< Operation counter.
+        std::size_t _op_counter { 0 };                                  ///< Allocation/deallocation cadence for draining foreign returns.
         bool _retired { false };                                       ///< Late TLS releases must bypass the cache.
         bool _breach_notified { false };                                ///< One-time breach notice.
         memory_controller _controller { this };                         ///< Backing memory resource.
@@ -654,6 +659,7 @@ namespace ace::core {
      */
     class nukes_node_arena : public nukes_node_arena_testing::debug_tools {
     public:
+        /// @brief Allocate independently of TLS lifetime so queued nodes can survive producer exit.
         [[nodiscard]] static void* allocate(
             const std::size_t bytes, const std::size_t alignment)
         {
@@ -670,6 +676,7 @@ namespace ace::core {
             return storage;
         }
 
+        /// @brief Release node storage from any thread, including during static teardown.
         static void deallocate(
             void* storage, const std::size_t bytes, const std::size_t alignment) noexcept
         {
@@ -711,12 +718,14 @@ namespace ace::core {
             nukes_node_arena::deallocate(ptr, sizeof(data_t) * count, alignof(data_t));
         }
 
+        /// @brief Supply explicitly aligned node storage to Nukes without using an owner-thread pool.
         [[nodiscard]] static void* allocate_bytes(
             const std::size_t bytes, const std::size_t alignment)
         {
             return nukes_node_arena::allocate(bytes, alignment);
         }
 
+        /// @brief Return explicitly aligned storage with its original size and alignment.
         static void deallocate_bytes(
             void* storage, const std::size_t bytes, const std::size_t alignment) noexcept
         {
@@ -729,6 +738,7 @@ namespace ace::core {
         }
     };
 
+    /// @brief Install process-lifetime node storage before any framework queue allocates.
     [[nodiscard]] inline bool configure_nukes_node_allocator() noexcept {
         static const bool configured = nukes::detail::nodes::node_allocation::get_instance()
             .template set_allocator<nukes_node_allocator>();

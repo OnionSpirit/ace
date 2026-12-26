@@ -26,10 +26,10 @@ namespace ace::core::traits {
     struct future_handle {
 
         /**
-         * @details Future value check function,
-         * @b true if value is ready
-         * @b false otherwise
-         * @remark Specified by C++20 standard
+         * @brief Check whether the caller can continue without suspension.
+         * @return True when await_resume() may supply the operation result.
+         * @details Pending operations return false so the runner can poll or route them.
+         * @remark Implements the C++20 awaiter readiness protocol.
          */
         virtual bool await_ready() = 0;
 
@@ -40,16 +40,19 @@ namespace ace::core::traits {
          * @details Ordinary awaitables just retry readiness. Nested coroutine
          * frames also forward routing state before the scheduler regains control.
          */
-        virtual bool poll(poll_context& /* parent */) { return await_ready(); }
+        virtual bool poll(poll_context& parent) {
+            (void)parent;
+            return await_ready();
+        }
 
         /**
-         * @details Default destructor
+         * @brief Permit destruction through the type-erased readiness interface.
          */
         virtual ~future_handle() = default;
     };
 
     /**
-     * @details Trait class for future objects
+     * @brief Expose router-based awaitables to the ACE coroutine await protocol.
      * @tparam derivedT Derived type
      */
     template <typename derivedT>
@@ -59,10 +62,11 @@ namespace ace::core::traits {
         using derived_future_t = derivedT;
 
         /**
-         * @details Allows
-         * use created object with @b co_await
-         * @b operator inside async code,
-         * and makes derived class @b awaitable
+         * @brief Present the concrete router-based awaiter to the coroutine compiler.
+         * @return An rvalue reference to this derived awaiter.
+         * @details Forward the awaiter without copying it. A temporary used
+         * directly in the co_await expression survives suspension. A borrowed
+         * awaiter must remain alive until the operation completes.
          */
         auto&& operator co_await() {
             return std::move(*static_cast<derived_future_t*>(this));
@@ -79,7 +83,7 @@ namespace ace::core::traits {
 
 
     /**
-     * @details Traits class busy future objects. (Active polling of awaited tasks)
+     * @brief Expose awaitables whose readiness the runner checks repeatedly.
      * @tparam derivedT Derived type
      */
     template <typename derivedT>
@@ -89,20 +93,20 @@ namespace ace::core::traits {
         using derived_busy_future_t = derivedT;
 
         /**
-         * @details Allows
-         * use created object with @b co_await
-         * @b operator inside async code,
-         * and makes derived class @b awaitable
+         * @brief Let copyable busy futures retain their lvalue awaiter identity.
+         * @return A reference to this derived awaiter for repeated readiness checks.
+         * @details This overload uses the original awaiter directly,
+         * without copying it or transferring ownership.
          */
         derived_busy_future_t& operator co_await() requires (std::copy_constructible<derived_busy_future_t>) {
             return *static_cast<derived_busy_future_t*>(this);
         }
 
         /**
-         * @details Allows
-         * use created object with @b co_await
-         * @b operator inside async code,
-         * and makes derived class @b awaitable
+         * @brief Expose move-only busy futures through the rvalue await protocol.
+         * @return An rvalue reference to this derived awaiter.
+         * @details The original awaiter remains the readiness source and must
+         * stay alive until the suspended operation completes.
          */
         derived_busy_future_t&& operator co_await() requires (not std::copy_constructible<derived_busy_future_t>) {
             // static_assert(std::move_constructible<derived_future_t>, "At least move constructability required");
@@ -110,7 +114,7 @@ namespace ace::core::traits {
         }
 
         /**
-         * @details Default destructor
+         * @brief Permit destruction through the type-erased readiness interface.
          */
         ~busy_future_traits() override = default;
     };
@@ -283,7 +287,7 @@ namespace ace::core::meta {
         template <typename Tuple>
         struct tuple_to_variant;
 
-        /** @brief @c std::tuple specialization of @c tuple_to_variant. */
+        /** @brief Preserve tuple element types as the alternatives of a composition result. */
         template <typename... Ts>
         struct tuple_to_variant<std::tuple<Ts...>> {
             using type = std::variant<Ts...>;
@@ -300,7 +304,7 @@ namespace ace::core::meta {
     /** @brief Trait: @c true for @c std::tuple types. */
     template <typename ...T> struct is_tuple_t<std::tuple<T...>>: std::true_type::type {};
 
-    /** @brief Variable template form of @c is_tuple_t. */
+    /** @brief Select tuple-specific composition handling with a compile-time boolean. */
     template <typename type>
     inline constexpr bool is_tuple_v = is_tuple_t<type>::value;
 

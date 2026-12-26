@@ -30,7 +30,7 @@ namespace ace::core {
      * @brief Signal actions that service routines respond to.
      */
     enum signal_trivial_orders {
-        e_shutdown, ///< Stop the service permanently.
+        e_shutdown, ///< End the current service coroutine.
         e_idle,     ///< No action — continue normal operation.
         e_break     ///< Suspend the current service iteration.
     };
@@ -75,7 +75,7 @@ namespace ace::core {
     };
 
     /**
-     * @brief Factory function for creating signals.
+     * @brief Give the dispatcher pipe unique ownership of a copied control signal.
      * @tparam signal_t  Signal type (must derive from @c signal_handler).
      * @param sig  The signal to wrap.
      * @return A @c unique_ptr<signal_handler> owning a copy of @c sig.

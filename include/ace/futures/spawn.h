@@ -98,7 +98,7 @@ namespace ace::futures {
 #ifdef ACE_H
 namespace ace {
     /**
-     * @brief Short alias for @c ace::futures::spawn.
+     * @brief Start a child on the current runner through the quick-start namespace.
      * @tparam resume_t         Task result type (@c void for fire-and-forget).
      * @tparam promise_rule_t   Coroutine rule tag (must be spawnable).
      */

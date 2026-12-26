@@ -24,9 +24,9 @@ namespace ace::fs {
     /**
      * @brief @c io_link for open files — async read/write via @c io_uring.
      *
-     * @details @c output_action() writes via @c io::outcast (fallback to
-     * blocking @c ::write()).  @c input_action() reads via
-     * @c core::read_query.
+     * @details @c output_action() writes via @c io::outcast, using blocking
+     * @c ::writev() only without a runner or command slot. @c input_action()
+     * uses @c io::read_query to advance the shared file position.
      */
     struct file_link;
 
@@ -51,7 +51,7 @@ namespace ace::fs {
      * when no runner context or command slot is available. Rejected submissions
      * report the initialization error, @c -ENOMEM, or @c -EIO when no error
      * was supplied, through the failure handler.
-     * @c input_action() uses @c core::read_query for async reads.
+     * @c input_action() uses @c io::read_query for async reads.
      */
     struct ace::fs::file_link : io::link {
 
@@ -188,7 +188,7 @@ namespace ace::fs {
         std::filesystem::path _path;
 
         /**
-         * @brief Constructs a file entity for the given path.
+         * @brief Retain a pathname for a later consuming open operation.
          * @param path Path of the file.
          */
         file(std::filesystem::path path)
@@ -206,8 +206,11 @@ namespace ace::fs {
 
             using io::detail::transition_query<open_query>::_res;
 
+            /// @brief Opening requires an owned source pathname.
             open_query() = delete;
+            /// @brief Sole pathname and descriptor ownership cannot be duplicated.
             open_query(const open_query&) = delete;
+            /// @brief Transfer an unsubmitted request and its owned resources.
             open_query(open_query&&) noexcept = default;
 
             /**

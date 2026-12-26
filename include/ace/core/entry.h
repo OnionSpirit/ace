@@ -86,10 +86,10 @@ namespace ace {
      */
     struct entry_result {
         int code = 0; ///< Process exit code.
-        /// @brief Default constructor — zero exit code.
+        /// @brief Report successful completion of the coroutine entry point by default.
         entry_result() = default;
         /**
-         * @brief Constructs the result with an explicit exit code.
+         * @brief Pass the coroutine entry point's chosen status to the process exit code.
          * @param code Process exit code.
          */
         entry_result(const int code)

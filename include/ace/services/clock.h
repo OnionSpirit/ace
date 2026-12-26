@@ -103,17 +103,17 @@ namespace ace::services {
         timepoint_t _expires {}; ///< Absolute monotonic expiry time.
         omni_node _context {};   ///< Task node to wake on expiry.
 
-        /// @brief Default constructor — empty record.
+        /// @brief Create an unbound timer record for later deadline assignment.
         timer_record() = default;
 
-        /// @brief Copying a timer record is forbidden.
+        /// @brief Keep each timer associated with one queue record.
         timer_record(const timer_record&) = delete;
 
-        /// @brief Copy assignment is forbidden.
+        /// @brief Prevent duplicating queued timer ownership.
         timer_record& operator=(const timer_record&) = delete;
 
         /**
-         * @brief Move constructor.
+         * @brief Carry the task reference and deadline into a replacement timer record.
          * @param other Source record to move from.
          */
         timer_record(timer_record&& other) noexcept {
@@ -122,7 +122,7 @@ namespace ace::services {
         }
 
         /**
-         * @brief Move assignment.
+         * @brief Replace the stored task reference and deadline during record transfer.
          * @param other Source record to move from.
          * @return Reference to this record.
          */
@@ -148,17 +148,17 @@ namespace ace::services {
     using timer_node = core::tools::q_node<timer_record>;
 
     /**
-     * @brief A single slot in the time wheel holding timers with the same expiry.
+     * @brief Group timers mapped to one wheel position for bounded expiry processing.
      */
     struct time_slot {
 
-        /// @brief Default constructor — empty slot.
+        /// @brief Create a slot ready to collect timers for one wheel position.
         time_slot() = default;
 
-        /// @brief Copying a slot is forbidden.
+        /// @brief Keep a slot's linked timer nodes in one queue.
         time_slot(const time_slot&) = delete;
 
-        /// @brief Copy assignment is forbidden.
+        /// @brief Prevent duplicating queued timer ownership.
         time_slot& operator=(const time_slot&) = delete;
 
         /**
@@ -267,11 +267,11 @@ namespace ace::services {
         time_wheel*              _upper_time_wheel;       ///< Coarser wheel above this one.
         hierarchical_time_wheel* _hierarchical;           ///< Owning hierarchical wheel.
 
-        /// @brief Default construction is forbidden — parameters are required.
+        /// @brief Require tick and slot geometry before any timer can be indexed.
         time_wheel() = delete;
 
         /**
-         * @brief Constructs one wheel level.
+         * @brief Allocate a wheel level with the requested tick and slot geometry.
          * @tparam rep_t     Duration representation type.
          * @tparam period_t  Duration period type.
          * @param tick_duration    Duration of one hand step, truncated to whole milliseconds (at least 1ms).
@@ -413,7 +413,7 @@ namespace ace::services {
 
 
         /**
-         * @brief Floor-log base 2.
+         * @brief Find the binary scale used to place a duration into wheel levels.
          * @param x Input value.
          * @return The exponent of the largest power of two not exceeding @c x.
          * @throws std::runtime_error when @c x is zero.
@@ -428,7 +428,7 @@ namespace ace::services {
 
         // NOTE: Base replaces with the less power of 2
         /**
-         * @brief Floor-log with an arbitrary base.
+         * @brief Map a duration scale to levels spaced by a power-of-two slot count.
          * @param x    Input value.
          * @param base Logarithm base (must be a power of two).
          * @return Floor of @c log_base(x).
@@ -473,7 +473,7 @@ namespace ace::services {
         }
 
         /**
-         * @brief Calculates passed time
+         * @brief Measure elapsed time not yet consumed by wheel advancement.
          * @return Passed time interval
          */
         [[nodiscard]] duration_t elapsed() const {
@@ -481,7 +481,7 @@ namespace ace::services {
         }
 
         /**
-         * @brief Updates release bound
+         * @brief Record consumed wheel time so later advancement does not expire it twice.
          * @param [in] interval Passed time interval to increase released bound timestamp
          */
         void advance_release_bound(duration_t interval) {
@@ -533,7 +533,7 @@ namespace ace::services {
     public:
 
         /**
-         * @brief Constructs the full hierarchical wheel.
+         * @brief Build enough wheel levels to represent the configured timer range.
          * @tparam rep_t     Duration representation type.
          * @tparam period_t  Duration period type.
          * @param tick_duration Duration of one finest tick, truncated to whole milliseconds (at least 1ms).
@@ -755,7 +755,7 @@ namespace ace::services {
      */
     struct clock : core::traits::service_traits<clock, core::service_spawn_mode::e_thread_local> {
 
-        /// @brief Default constructor.
+        /// @brief Create the current thread's timer wheel for coroutine wakeups.
         clock() = default;
 
         /**

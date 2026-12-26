@@ -690,9 +690,36 @@ TEST_F(channel_extra_fixture, abandoned_named_pull_does_not_wake_peer) {
 }
 
 namespace {
-// Immediate bounded delivery still returns a completed, observable eager promise.
+// An eager unbounded send owns a distinct completion even after the channel is gone.
+TEST_F(channel_extra_fixture, dynamic_send_completion_outlives_queue) {
+    auto send = [] {
+        ace::bus<std::unique_ptr<int>> queue;
+        auto first = queue.pending_push(std::make_unique<int>(41));
+        auto second = queue.pending_push(std::make_unique<int>(42));
+        EXPECT_TRUE(first.observe().finished());
+        EXPECT_TRUE(second.observe().finished());
+        // Both publications must precede any wait on the returned promises.
+        auto check = [&](int expected) {
+            auto item = queue.pull();
+            ASSERT_TRUE(item.await_ready());
+            auto value = item.await_resume();
+            ASSERT_NE(nullptr, value);
+            EXPECT_EQ(expected, *value);
+        };
+        check(41);
+        check(42);
+        return first;
+    };
+    auto completion = send();
+    ASSERT_TRUE(completion.await_ready());
+    EXPECT_TRUE(completion.observe().finished());
+    EXPECT_NO_THROW(completion.await_resume());
+}
+
+// Immediate delivery needs an observable promise before either queue can accept data.
 TEST_F(channel_extra_fixture, immediate_pending_push_preserves_observer_and_failure) {
     ace::bus<int, 1> source;
+    ace::bus<int> dynamic;
     {
         auto operation = source.pending_push(41);
         auto observer = operation.observe();
@@ -710,9 +737,13 @@ TEST_F(channel_extra_fixture, immediate_pending_push_preserves_observer_and_fail
     config._max_allocation_size = 1;
     config._breach_memory_limit = false;
     EXPECT_THROW(static_cast<void>(source.pending_push(42)), std::bad_alloc);
+    // The dynamic queue itself is not arena-backed. A failure here can only
+    // precede the send if the completion frame is obtained before publication.
+    EXPECT_THROW(static_cast<void>(dynamic.pending_push(43)), std::bad_alloc);
     config._max_allocation_size = limit;
     config._breach_memory_limit = breach;
     EXPECT_TRUE(source.empty());
+    EXPECT_TRUE(dynamic.empty());
 }
 }
 

@@ -18,6 +18,19 @@
 
 struct io_buffer_fixture : ::testing::Test {};
 
+struct counted_text {
+    std::string_view text;
+    int& calls;
+};
+
+template<>
+struct std::formatter<counted_text> : std::formatter<std::string_view> {
+    auto format(const counted_text& value, std::format_context& context) const {
+        ++value.calls;
+        return std::formatter<std::string_view>::format(value.text, context);
+    }
+};
+
 namespace {
 
 struct recording_output_link final : ace::io::link {
@@ -312,6 +325,29 @@ TEST_F(io_buffer_fixture, buffer_prepend_format) {
     int id = 42;
     ASSERT_TRUE(buffer.prepend("[{:04}] ", id));
     EXPECT_EQ("[0042] hello world", buffer.as<std::string>());
+}
+
+// Short formatted chunks fit in one pass. Longer chunks must never be truncated.
+TEST_F(io_buffer_fixture, format_boundaries_and_clone) {
+    for (const std::size_t length : {0u, 1u, 127u, 128u, 129u, 4096u}) {
+        std::string text(length, 'x');
+        if (length > 1) text[length / 2] = '\0';
+        int calls = 0;
+        ace::io::buffer buffer;
+        ASSERT_TRUE(buffer.append("{}", counted_text{text, calls}));
+        // A separate sizing pass would double the work for every short message.
+        if (length <= 128) {
+            EXPECT_EQ(1, calls);
+        }
+        ASSERT_TRUE(buffer.prepend("[{:04}]", 42));
+        auto copy = buffer.clone();
+        EXPECT_EQ("[0042]" + text, copy.as<std::string>());
+        EXPECT_EQ(copy.len(), buffer.len());
+        ASSERT_NE(nullptr, buffer.assemble());
+        EXPECT_FALSE(buffer.append("{}", 7));
+        buffer.disassemble();
+        EXPECT_EQ("[0042]" + text, buffer.as<std::string>());
+    }
 }
 
 // Verifies that string-view prepend preserves the expected payload order.

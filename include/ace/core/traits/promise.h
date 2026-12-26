@@ -217,7 +217,7 @@ namespace ace::core {
     struct lazy_rule<void> : promise_primitives {
 
         /**
-         * @brief Called by the coroutine machinery when @c co_return (no value) is executed.
+         * @brief Mark successful completion for callers observing a void coroutine.
          * @return @c std::suspend_never — no suspension.
          */
         auto return_void() {
@@ -231,8 +231,8 @@ namespace ace::core {
 
 
     /**
-     * @brief Base that provides @c return_value() and @c yield_value()
-     *        to a promise type for non-void eager coroutines.
+     * @brief Store the completed result and finish eager coroutines
+     *        whose body starts immediately after construction.
      *
      * @details This specialization handles eager coroutines that return a value via
      * @c co_return expr.
@@ -277,7 +277,7 @@ namespace ace::core {
     struct eager_rule<void> : promise_primitives {
 
         /**
-         * @brief Called by the coroutine machinery when @c co_return (no value) is executed.
+         * @brief Mark successful completion for callers observing a void coroutine.
          * @return @c std::suspend_never — no suspension.
          */
         auto return_void() {
@@ -310,7 +310,7 @@ namespace ace::core {
         );
 
     /**
-     * @brief Concept that validates a rule that allowed to be spawned.
+     * @brief Restrict scheduling to lazy tasks and automata with waiter support.
      *
      * @tparam rule_t  The coroutine rule type to check.
      */
@@ -320,7 +320,7 @@ namespace ace::core {
         std::same_as<rule_t<std::monostate>, lazy_rule<std::monostate>>;
 
     /**
-     * @brief Concept that validates a rule that is a automaton.
+     * @brief Enable yield-specific observer operations only for automaton rules.
      *
      * @tparam rule_t  The coroutine rule type to check.
      */
@@ -355,7 +355,7 @@ namespace ace::core::traits {
 
     public:
 
-        /// @brief Default constructor — creates an unbound router.
+        /// @brief Represent an absent coroutine until a frame is supplied to the router.
         promise_router() = default;
 
         /**
@@ -423,7 +423,7 @@ namespace ace::core::traits {
         }
 
         /**
-         * @brief Copy the stored @c co_return value into caller-provided memory.
+         * @brief Transfer the stored @c co_return value to an external observer.
          * @param mem_ptr  Pointer to a @c returnT slot that receives the value.
          * @return @c false if the router is unbound, @c true otherwise.
          */
@@ -438,7 +438,7 @@ namespace ace::core::traits {
         }
 
         /**
-         * @brief Copy the pending @c co_yield value into caller-provided memory.
+         * @brief Consume the pending @c co_yield value so the automaton may produce another.
          * @details Only for automaton rules and only while the promise status is
          * @c e_executed_with_value; afterwards the status is reset to
          * @c e_executed so the automaton can resume producing.
@@ -498,7 +498,7 @@ namespace ace::core::traits {
             core::detail::destroy_frame(handle);
         }
 
-        /// @brief Defaulted destructor.
+        /// @brief Release the router view without independently owning the coroutine frame.
         ~promise_router() override = default;
     };
 
@@ -540,11 +540,11 @@ namespace ace::core::traits {
 
         using rule_t::status;
 
-        /** @brief Default constructor. */
+        /** @brief Start without a trace ID; allocate one only if tracing is requested. */
         promise_traits() = default;
 
         /**
-         * @brief Destructor.  Releases the tracing ID if one was allocated.
+         * @brief Recycle the tracing ID after this frame no longer needs it.
          */
         ~promise_traits() {
             if (_has_trace) [[unlikely]]

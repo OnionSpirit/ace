@@ -40,7 +40,7 @@ namespace ace::futures {
         /**
          * @brief Capture the current runner pointer from the promise.
          * @param coroutine  Handle to the calling coroutine's promise.
-         * @return Always @c false — no suspension.
+         * @return Always @c true, yielding once after capturing the runner.
          */
         bool await_suspend(auto coroutine) {
             _ptr = coroutine.promise()._runner;
@@ -64,7 +64,7 @@ namespace ace::futures {
 // switches aliases on.
 #ifdef ACE_H
 namespace ace {
-    /// @brief Short alias for @c ace::futures::get_runner.
+    /// @brief Capture the current runner through the quick-start namespace.
     using get_runner = futures::get_runner;
 }
 #endif

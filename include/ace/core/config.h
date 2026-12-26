@@ -1,6 +1,6 @@
 /**
  * @file config.h
- * @brief Template-based framework configuration — no macros.
+ * @brief Select framework startup settings through user-specializable parameter tags.
  *
  * ============================================================
  * PRIMARY USAGE — compile-time specialisation
@@ -30,12 +30,12 @@
  * WHY TEMPLATE SPECIALISATION?
  * ============================================================
  *
- * @c ace_param<Tag> is the engine-level gate: only tags listed here
- * can be specialised.  A parameter intentionally absent from
- * @c param<> cannot be accidentally overridden before the
- * framework internals are ready.
+ * @c ace_param<Tag> separates user settings from internal defaults.
+ * Startup resolves only the tags explicitly read by @c init();
+ * specializing another tag does not change framework behavior.
+ * This keeps new settings opt-in until startup supports them.
  *
- * @see ace::cfg::init, ace::cfg::update, ace::cfg::g_config, ace::reload
+ * @see ace::cfg::init, ace::cfg::g_config, ace::reload
  */
 
 #ifndef ACE_CORE_CONFIG_H
@@ -97,7 +97,7 @@ namespace ace::cfg {
     } // namespace detail
 
     /**
-     * @brief user-overridable entry point
+     * @brief Customize a startup parameter without modifying framework defaults.
      *
      * Primary template is intentionally empty.  Users specialise it:
      * @code
@@ -111,7 +111,7 @@ namespace ace::cfg {
      *             static std::size_t value() { return read_from_env("ACE_RUNNERS"); }
      *         };
      * @endcode
-     * Only tags with a primary template here are specialisable.
+     * Startup uses the supported tags read by @c init().
      */
     template <typename Tag>
     struct ace_param {};
@@ -119,8 +119,8 @@ namespace ace::cfg {
     /**
      * @brief Runtime configuration, read by the dispatcher.
      *
-     * Fields are initialised from detail::default_of.  init() and
-     * update() overwrite them via detail::resolve<Tag>().
+     * Fields are initialised from detail::default_of. Startup init()
+     * applies user settings through detail::resolve<Tag>().
      */
     struct config {
         /// @brief Number of runner threads. Default 1.
@@ -136,7 +136,7 @@ namespace ace::cfg {
         bool _breach_memory_limit = detail::default_of<breach_memory_limit>::value;
     };
 
-    /// @brief Global singleton runtime configuration.
+    /// @brief Share the resolved startup settings with runners and allocation clients.
     inline config g_config{};
 
     namespace detail {

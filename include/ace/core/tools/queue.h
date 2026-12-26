@@ -60,22 +60,22 @@ namespace ace::core::tools {
 
         alignas(T) unsigned char storage[sizeof(T)]{}; ///< In-place aligned storage for @c T.
 
-        /// @brief Mutable access to the stored element.
+        /// @brief Access a live payload in node storage without moving it.
         T* data() noexcept { return reinterpret_cast<T*>(storage); }
-        /// @brief Const access to the stored element.
+        /// @brief Inspect a live payload without changing queue membership.
         [[nodiscard]] const T* data() const noexcept { return reinterpret_cast<const T*>(storage); }
 
-        /// @brief Placement-constructs the element from a copy.
+        /// @brief Begin payload lifetime in a reserved node by copying the source.
         /// @param val Value to copy into storage.
         void construct(const T& val) noexcept(std::is_nothrow_copy_constructible_v<T>) {
             new (storage) T(val);
         }
-        /// @brief Placement-constructs the element by move.
+        /// @brief Begin payload lifetime in a reserved node by transferring the source.
         /// @param val Value to move into storage.
         void construct(T&& val) noexcept(std::is_nothrow_move_constructible_v<T>) {
             new (storage) T(std::move(val));
         }
-        /// @brief Destroys the stored element.
+        /// @brief End payload lifetime before the node returns to the free list.
         void destruct() noexcept { data()->~T(); }
 
         /**
@@ -102,7 +102,7 @@ namespace ace::core::tools {
         static constexpr size_t CHUNK_SIZE = 1024; ///< Nodes per slab allocation.
 
         /**
-         * @brief Allocates a new slab and links its nodes into the free list.
+         * @brief Grow node capacity only after slab allocation and registration both succeed.
          */
         void grow() {
             []<typename toolkit_t = slab_mempool_testing::debug_tools> {
@@ -140,13 +140,13 @@ namespace ace::core::tools {
         /// @brief Constructs an empty pool; allocation errors occur at alloc(), not TLS initialization.
         slab_mempool() noexcept = default;
 
-        /// @brief Destroys the pool, freeing all slabs.
+        /// @brief Return all slab storage after queues and detached nodes stop using it.
         ~slab_mempool() {
             for (auto* s : slabs) delete[] s;
         }
 
         /**
-         * @brief Takes a node from the free list, growing the pool if empty.
+         * @brief Reuse a free node, allocating a slab only when existing capacity is exhausted.
          * @return A cleared node ready for use.
          * @throws std::bad_alloc if slab allocation or ownership registration fails.
          * The pool remains usable after failure.
@@ -162,7 +162,7 @@ namespace ace::core::tools {
         }
 
         /**
-         * @brief Returns a node to the free list.
+         * @brief Make an unused node available to later enqueues without another allocation.
          * @param node Node to release.
          */
         void free(q_node<T>* node) noexcept {
@@ -197,7 +197,7 @@ namespace ace::core::tools {
 
     public:
         /**
-         * @brief Binds the queue to a shared node pool.
+         * @brief Reuse a caller-owned slab pool so queues can share node capacity.
          * @param mp The slab pool to allocate nodes from.
          */
         explicit queue(slab_mempool<T>& mp) : mempool(mp) {}

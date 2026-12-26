@@ -125,7 +125,7 @@ namespace ace::core {
 
         static thread_local omni_runner current_runner_ptr; ///< Runner active on the current thread (set inside @c run()).
 
-        /// @brief Default constructor.
+        /// @brief Start with empty task queues before the dispatcher binds its activity epoch.
         runner() = default;
 
         /**
@@ -263,39 +263,39 @@ namespace ace::core {
             _waiting.activity = nullptr;
         }
 
-        /// @brief Returns the current per-runner wake sequence.
+        /// @brief Capture the wake sequence before checking work to detect concurrent publication.
         [[nodiscard]] std::uint64_t wake_epoch() const noexcept {
             return _wake_epoch.load(std::memory_order_acquire);
         }
 
         /**
-         * @brief Blocks until this runner's wake sequence changes.
+         * @brief Park an idle runner only if publication has not advanced its wake sequence.
          * @param observed Sequence value previously returned by @c wake_epoch().
          */
         void wait_for_work(const std::uint64_t observed) const noexcept {
             detail::wait_for_epoch(_wake_epoch, observed, _waiting.workers, _waiting.spins);
         }
 
-        /// @brief Wakes a worker waiting for this runner.
+        /// @brief Advance the epoch so an idle worker cannot sleep through a new batch.
         void notify_worker() noexcept {
             _wake_epoch.fetch_add(1, std::memory_order_seq_cst);
             if (_waiting.workers.load(std::memory_order_seq_cst) != 0) _wake_epoch.notify_one();
         }
 
         /**
-         * @details Resumes only one ready task
+         * @brief Consume one runnable task so another queue can be serviced between pulls.
          * @return @b true if task was processed, @b false otherwise
          */
         bool yank() noexcept;
 
         /**
-         * @details Resumes only service polling tasks
+         * @brief Poll one service task to make progress on outstanding operations.
          * @return @b true if task was processed, @b false otherwise
          */
         bool yank_service() noexcept;
 
         /**
-         * @details Checks if runner has only service polling tasks
+         * @brief Identify service-only rounds so the dispatcher can apply polling backoff.
          * @return @c true if runner has only service tasks, @c false otherwise
          */
         bool is_polling() const noexcept {
@@ -335,7 +335,7 @@ namespace ace::core {
         void attach_front(async<async_return_t, promise_rule_t> &&new_task);
 
         /**
-         * @details Checks if any Tasks stored in the runner
+         * @brief Inspect all three queues before moving or discarding a quiescent runner.
          * @return @b true if empty, @b false otherwise
          */
         [[nodiscard]] bool empty() const noexcept {
@@ -388,7 +388,7 @@ namespace ace::core {
         /// @brief Retire every runnable node through its insertion-node pool.
         void discard_queued_tasks() noexcept;
 
-        /// @brief Advance every transition, waking only a registered dispatcher or external listener.
+        /// @brief Invalidate a dispatcher idle snapshot when a runner becomes busy or idle.
         ACE_NOINLINE void signal_activity() noexcept {
             if (not _activity_epoch) return;
             _activity_epoch->fetch_add(1, std::memory_order_seq_cst);

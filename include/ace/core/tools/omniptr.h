@@ -38,10 +38,10 @@ namespace ace::core::tools {
     template <typename option_t, typename... option_ts>
     struct omniptr {
 
-        /// @brief Default constructor — null pointer.
+        /// @brief Represent an absent task node or runner without allocating storage.
         omniptr() = default;
 
-        /// @brief Constructs from a raw pointer.
+        /// @brief Preserve an opaque address supplied by type-erased routing code.
         /// @param p Raw pointer to store.
         // ReSharper disable once CppNonExplicitConvertingConstructor
         omniptr(void* p) : _ptr(std::bit_cast<option_t*>(p)) {}
@@ -51,20 +51,20 @@ namespace ace::core::tools {
         requires (not is_contained<T, void, option_t, option_ts...>)
         omniptr(T*) = delete;
 
-        /// @brief Copy constructor — shares the stored pointer.
+        /// @brief Borrow the same address without acquiring ownership of its object.
         /// @param p Source omniptr to copy.
         // ReSharper disable once CppNonExplicitConvertingConstructor
         omniptr(const omniptr& p) { _ptr = p._ptr; }
 
-        /// @brief Move constructor — nulls the source.
+        /// @brief Transfer the borrowed address and leave the source empty.
         /// @param p Source omniptr to move from.
         // ReSharper disable once CppNonExplicitConvertingConstructor
         omniptr(omniptr&& p) noexcept { _ptr = p._ptr; p._ptr = nullptr; }
 
-        /// @brief Copy assignment.
+        /// @brief Rebind this view to the same borrowed address as the source.
         omniptr& operator=(const omniptr& p) = default;
 
-        /// @brief Move assignment — nulls the source.
+        /// @brief Replace the borrowed address and leave the source empty.
         /// @param p Source omniptr to move from.
         /// @return Reference to this omniptr.
         omniptr& operator=(omniptr&& p)  noexcept {
@@ -74,7 +74,7 @@ namespace ace::core::tools {
         }
 
         /**
-         * @brief Constructs from a typed pointer (must be one of the allowed types).
+         * @brief Admit an allowed object address into shared routing machinery.
          * @tparam expected_t Pointer type to store.
          * @param p Typed pointer to store.
          */
@@ -91,7 +91,7 @@ namespace ace::core::tools {
         explicit operator bool () const { return _ptr != nullptr; }
 
         /**
-         * @brief Implicit conversion to a typed pointer (must be one of the allowed types).
+         * @brief Recover an allowed pointer type for the consumer that knows the stored object.
          * @tparam expected_t Pointer type to convert to.
          */
         template <typename expected_t>
@@ -101,7 +101,7 @@ namespace ace::core::tools {
         }
 
         /**
-         * @brief Implicit conversion to a const typed pointer.
+         * @brief Borrow the stored object through a read-only allowed pointer type.
          * @tparam expected_t Pointer type to convert to.
          */
         template <typename expected_t>
@@ -110,16 +110,16 @@ namespace ace::core::tools {
             return std::bit_cast<const expected_t*>(_ptr);
         }
 
-        /// @brief Implicit conversion to @c void*.
+        /// @brief Pass the borrowed address to a type-erased interface.
         // ReSharper disable once CppNonExplicitConversionOperator
         operator void* () const { return std::bit_cast<void*>(_ptr); }
 
-        /// @brief Implicit conversion to @c const void*.
+        /// @brief Expose the borrowed address to a read-only type-erased interface.
         // ReSharper disable once CppNonExplicitConversionOperator
         operator const void* () const { return std::bit_cast<const void*>(_ptr); }
 
         /**
-         * @brief Explicit cast to a typed pointer.
+         * @brief Recover the caller-selected allowed type at a routing boundary.
          * @tparam expected_t Pointer type to cast to.
          * @return The stored pointer cast to @c expected_t*.
          */
@@ -139,7 +139,7 @@ namespace ace::core::tools {
             return std::bit_cast<expected_t*>(_ptr) == rhs;
         }
 
-        /// @brief Default equality comparison between two omniptrs.
+        /// @brief Compare address identity independently of the object's allowed pointer type.
         bool operator== (const omniptr& rhs) const = default;
 
         /**
@@ -151,14 +151,14 @@ namespace ace::core::tools {
         }
 
         /**
-         * @brief Address-of the stored pointer slot.
+         * @brief Let a C-style output parameter write a pointer of the first allowed type.
          * @return Pointer to the internal pointer, typed as @c option_t**.
          */
         auto operator&() { // NOLINT(*-runtime-operator)
             return &_ptr;
         }
 
-        /// @brief Clears the stored pointer.
+        /// @brief Drop this borrowed view without destroying the pointed-to object.
         void reset() {
             _ptr = nullptr;
         }

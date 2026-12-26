@@ -65,7 +65,7 @@ namespace ace::futures {
 // switches aliases on.
 #ifdef ACE_H
 namespace ace {
-    /// @brief Short alias for @c ace::futures::polling.
+    /// @brief Select background polling through the quick-start namespace.
     using polling = futures::polling;
 }
 #endif

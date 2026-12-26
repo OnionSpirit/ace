@@ -65,8 +65,17 @@ namespace ace::futures {
         e_mpmc,     ///< Many producers, many consumers.
     };
 
+namespace detail {
+    /**
+     * @brief Create an observable, already finished promise for an unbounded send.
+     * @details Share one frame type across payloads and topologies. Allocate it
+     * before publication so a failed allocation never commits a message.
+     */
+    inline promise<> delivered() { co_return; }
+}
+
 /**
- * @brief Concurrent MPMC channel with configurable allocation policy.
+ * @brief Exchange messages through a queue matching the producer and consumer topology.
  *
  * @details Supports async @c pull() (returns awaitable) and non-suspending
  * @c push().  Blocking producers should use @c pending_push() which
@@ -139,6 +148,7 @@ class channel {
 
     using data_storage_t = std::decay_t<decltype(define_data_storage())>;
 
+    /// @brief Keep cancellation and wakeup tied to one awaitable without an extra queue allocation.
     struct wait_state {
         core::traits::router_slot<runner_router>* slot {};
         wait_state* prev {};
@@ -152,6 +162,7 @@ class channel {
     wait_state* _heads[2] {};
     wait_state* _tails[2] {};
 
+    /// @brief Detach the exact registration under the waiter gate without scanning unrelated peers.
     void unlink(wait_state& state) noexcept {
         const auto side = state.producer ? 1 : 0;
         if (state.prev) state.prev->next = state.next;
@@ -177,11 +188,13 @@ class channel {
 
     mutable std::atomic_flag _waiter_gate = ATOMIC_FLAG_INIT; ///< Couples waiter registration with notification.
 
+    /// @brief Serialize the readiness recheck with notification to avoid a lost wakeup.
     void lock_waiters() const noexcept {
         while (_waiter_gate.test_and_set(std::memory_order_acquire))
             std::this_thread::yield();
     }
 
+    /// @brief Publish list edits before any selected coroutine can run again.
     void unlock_waiters() const noexcept {
         _waiter_gate.clear(std::memory_order_release);
     }
@@ -218,30 +231,30 @@ class channel {
 
 public:
 
-    data_storage_t _container  {}; ///< Storage of transmitting data
+    data_storage_t _container  {}; ///< Payload queue kept separate from producer and consumer registrations.
 
-    /// @brief Default constructor.
+    /// @brief Start with the selected storage policy and no registered producers or consumers.
     channel() = default;
 
     /**
-     * @brief Channel emptiness check.
+     * @brief Preserve the channel convention that a true result means an empty queue.
      * @return @c true when no data is buffered.
      */
     explicit operator bool() const { return empty(); };
 
     /**
-     * @brief The function pushes data to the channel
+     * @brief Try to publish immediately and wake a reader without suspending the sender.
      * @param data data to push
      * @return False if inner buffer overflowed
      */
     bool push(data_t& data);
 
     /**
-     * @brief The function pushes data to the channel
+     * @brief Try to publish immediately and wake a reader without suspending the sender.
      * @param data data to push
      * @return False if inner buffer overflowed
      */
-    bool push(data_t&& data);
+    ACE_INLINE bool push(data_t&& data);
 
     /**
      * @brief Owns the payload while waiting for capacity.
@@ -263,44 +276,46 @@ public:
     promise<> pending_push(data_t data) requires (data_allocation_v == allocation_type::e_dynamic) {
         // Allocate the completion before committing. A throw inside a coroutine
         // would be handled by unhandled_exception rather than reaching the caller.
-        auto completed = []() -> promise<> { co_return; }();
+        auto completed = detail::delivered();
         if (not push(std::move(data))) throw std::bad_alloc();
         return completed;
     }
 
     /**
-     * @details Checks if channel is empty
+     * @brief Inspect current occupancy without reserving or removing a message.
      * @return @b True if channel is empty, @b False otherwise
      */
     [[nodiscard]] bool empty() const { return _container.empty(); }
 
     /**
-     * @details Represents async operation of gaining data from the channel.
+     * @brief Wait for one message without blocking the runner when the queue is empty.
      * @return Returns instance of future pull object,
      * that can be processed with @b co_await
      */
     ACE_AWAIT_NODISCARD pull_impl pull();
 
     /**
-     * @details @b push method alternative interface
+     * @brief Offer a message when the caller can discard a full-queue result.
      * @param data Data to push
      */
     void operator << (data_t& data) { push(std::forward<data_t&>(data)); }
 
     /**
-     * @details @b push method alternative interface
+     * @brief Offer a message when the caller can discard a full-queue result.
      * @param data Data to push
      */
     void operator << (data_t&& data) { push(std::move(data)); }
 
     /**
-     * @details @b pull method alternative interface
+     * @brief Assign the next received message to caller-owned storage.
+     * @warning The destination must outlive the returned lazy task.
      * @param data Data to pull
      */
     ACE_AWAIT_NODISCARD task operator >> (data_t& data) { data = co_await pull(); }
 
     /**
-     * @details @b pull method alternative interface
+     * @brief Assign the next received message to caller-owned storage.
+     * @warning The destination must outlive the returned lazy task.
      * @param data Data to pull
      */
     ACE_AWAIT_NODISCARD task operator >> (data_t&& data) { data = std::move(co_await pull()); }
@@ -313,12 +328,12 @@ public:
 // header) was included before this file — its ACE_H guard switches aliases on.
 #ifdef ACE_H
 namespace ace {
-    /// @brief Short alias for @c ace::futures::allocation_type.
+    /// @brief Select when the channel acquires payload storage through the umbrella header.
     using allocation_type = futures::allocation_type;
-    /// @brief Short alias for @c ace::futures::access_mode.
+    /// @brief Select producer and consumer concurrency through the umbrella header.
     using access_mode = futures::access_mode;
     /**
-     * @brief Short alias for @c ace::futures::channel.
+     * @brief Configure storage and concurrency explicitly when the common channel aliases do not fit.
      * @tparam data_t               Storable data type.
      * @tparam data_allocation_v    Allocation policy: @c e_dynamic, @c e_static, or @c e_on_init.
      * @tparam access_mode_v        Producer/consumer topology.
@@ -425,7 +440,8 @@ public:
     data_storage_t* _container;   ///< Data queue of the owning channel.
 
     /**
-     * @brief Reports a buffered value or a registration error ready for delivery.
+     * @brief Try to consume a value before parking the reader or reinstalling its router.
+     * @return True when a value or registration error can be delivered.
      */
     ACE_INLINE bool await_ready() override;
 
@@ -639,11 +655,6 @@ ACE_FUTURE_CHANNEL_SPACE pull() {
 
 
 ACE_FUTURE_CHANNEL_MEMBER(bool)
-/**
- * @brief Pops data immediately when available.
- * @return @c true when a value or registration error is ready, @c false when
- * the caller must suspend.
- */
 pull_impl::await_ready() {
     if (_state.allocation_failed) return true;
     if (_done) return true;

@@ -39,7 +39,7 @@ namespace ace::core {
 
         IMPORT_FUTURE_ENV(join_handler)
 
-        /// @brief Default constructor — creates an idle (unbound) handler.
+        /// @brief Represent an unbound wait that completes without registering a task node.
         join_handler() = default;
 
         /// @brief Bind the handler to the target coroutine's control block.
@@ -107,7 +107,7 @@ namespace ace::core {
 
         IMPORT_FUTURE_ENV(ping_handler)
 
-        /// @brief Default constructor — creates an idle (unbound) handler.
+        /// @brief Represent an unbound wait that completes without registering a task node.
         ping_handler() = default;
 
         /// @brief Bind the handler to the target automaton's control block.
@@ -143,7 +143,7 @@ namespace ace::core {
             return std::nullopt;
         }
 
-        /// @brief Defaulted destructor.
+        /// @brief Release the observer reference without canceling the automaton producer.
         ~ping_handler() override = default;
     };
 
@@ -173,7 +173,7 @@ namespace ace::core {
 
         IMPORT_FUTURE_ENV(automaton_join_handler)
 
-        /// @brief Default constructor — creates an idle (unbound) handler.
+        /// @brief Represent an unbound wait that completes without registering a task node.
         automaton_join_handler() = default;
 
         /// @brief Bind the handler to the target automaton's control block.
@@ -233,7 +233,7 @@ namespace ace::core {
             return false;
         }
 
-        /// @brief Defaulted destructor.
+        /// @brief Release the observer reference; join cancellation occurs when the wait resumes.
         ~automaton_join_handler() override = default;
     };
 
@@ -340,7 +340,7 @@ namespace ace::core {
         /// @brief No-op — cancellation is handled by the control block.
         void cancel() override {  }
 
-        /// @brief Defaulted destructor.
+        /// @brief End the borrowed join view without canceling the target coroutine.
         ~join_handler_router() override = default;
     };
 
@@ -366,7 +366,7 @@ namespace ace::core {
         /// @brief Drop the yield waiter registration.
         void cancel() override { _handle.cancel_yield(); }
 
-        /// @brief Defaulted destructor.
+        /// @brief Release the frame reference retained while observing automaton output.
         ~ping_router() override = default;
     };
 
@@ -392,7 +392,7 @@ namespace ace::core {
         /// @brief Drop the yield waiter registration.
         void cancel() override { _handle.cancel_yield(); }
 
-        /// @brief Defaulted destructor.
+        /// @brief Release the frame reference retained while waiting for automaton completion.
         ~join_router() override = default;
     };
 

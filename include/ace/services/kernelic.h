@@ -97,7 +97,7 @@ namespace ace::services {
             : _runner_identity(identity) {}
 
         /**
-         * @brief Activates observer with CQE result
+         * @brief Deliver a completed operation to its result owner.
          * @param res CQE result value
          */
         virtual void on_result(int res) = 0;
@@ -105,7 +105,7 @@ namespace ace::services {
         runner_pool_t* _runner_identity = nullptr;
         int _submission_error = 0; ///< Last submit failure, negative errno; no CQE follows rejection.
         bool _on_cancel = false; ///< Legacy flag recording whether a shared-observer cancellation was accepted.
-        bool _multishot = false; ///< Mark if multishot is enabled
+        bool _multishot = false; ///< Retain the observer while multishot completions can still arrive.
         /// @brief One outstanding single-shot zero-copy send per observer.
         /// Keep the observer and immutable payload alive through the release notification.
         int _notification_result = 0;
@@ -154,10 +154,10 @@ namespace ace::services {
         /// @brief Initializes this thread's ring once and records its result.
         static void initialize() noexcept;
 
-        /// @brief Initialises the ring (declaration; definition below).
+        /// @brief Create the calling thread's ring before accepting I/O.
         kernel_controller();
 
-        /// @brief Tears the ring down (declaration; definition below).
+        /// @brief Release the calling thread's kernel ring resources at service teardown.
         ~kernel_controller();
 
     public:
@@ -221,7 +221,7 @@ namespace ace::services {
         static auto create_observer() noexcept;
 
         /**
-         * @brief Submits IO request to controller.
+         * @brief Retain a request until an SQE is available, then deliver its completion.
          * @param [in] io_uring_foo IO function ptr.
          * @param [in] observer pointer to an external object that waits
          * for the operation result of the requested operation.
@@ -283,18 +283,18 @@ namespace ace::services {
             return io_uring_unregister_files(&_ring);
         }
 
-        /// @brief Submits an @c io_uring_prep_nop operation.
+        /// @brief Request a completion without performing I/O.
         static bool nop(kernel_observer* observer) {
             return submit(io_uring_prep_nop, observer);
         }
 
-        /// @brief Submits an @c io_uring_prep_socket operation.
+        /// @brief Create a socket asynchronously and report its descriptor to the observer.
         static bool socket(kernel_observer* observer, const int domain, const int type,
             const int protocol, const unsigned int flags) {
             return submit(io_uring_prep_socket, observer, domain, type, protocol, flags);
         }
 
-        /// @brief Submits an @c io_uring_prep_cancel operation; marks the observer as canceling.
+        /// @brief Cancel an observer's pending operation and record whether cancellation was accepted.
         static bool cancel(kernel_observer* observer, const int flags) {
             return observer->_on_cancel = submit(io_uring_prep_cancel, observer, observer, flags);
         }
@@ -314,69 +314,69 @@ namespace ace::services {
          */
         static bool cancel_transition(kernel_observer* target, kernel_observer* completion);
 
-        /// @brief Submits an @c io_uring_prep_cancel_fd operation; marks the observer as canceling.
+        /// @brief Cancel operations on a descriptor and record whether cancellation was accepted.
         static bool cancel_fd(kernel_observer* observer, const int fd, const int flags) {
             return observer->_on_cancel = submit(io_uring_prep_cancel_fd, observer, fd, flags);
         }
 
-        /// @brief Submits an @c io_uring_prep_open operation.
+        /// @brief Open a pathname asynchronously and report its descriptor to the observer.
         static bool open(kernel_observer* observer, const char* path, const int flags, const mode_t mode) {
             return submit(io_uring_prep_open, observer, path, flags, mode);
         }
 
-        /// @brief Submits an @c io_uring_prep_close operation.
+        /// @brief Close a descriptor asynchronously and report the close result.
         static bool close(kernel_observer* observer, const int fd) noexcept {
             return submit(io_uring_prep_close, observer, fd);
         }
 
-        /// @brief Submits an @c io_uring_prep_bind operation.
+        /// @brief Assign a local socket address through the kernel submission queue.
         static bool bind(kernel_observer* observer, const int fd, const sockaddr *addr, const socklen_t addrlen) {
             return submit(io_uring_prep_bind, observer, fd, addr, addrlen);
         }
 
-        /// @brief Submits an @c io_uring_prep_connect operation.
+        /// @brief Connect a socket to its peer without blocking the runner.
         static bool connect(kernel_observer* observer, const int fd, const sockaddr *addr, const socklen_t addrlen) {
             return submit(io_uring_prep_connect, observer, fd, addr, addrlen);
         }
 
-        /// @brief Submits an @c io_uring_prep_listen operation.
+        /// @brief Enable queued incoming connections on a bound socket.
         static bool listen(kernel_observer* observer, const int fd, const int backlog) {
             return submit(io_uring_prep_listen, observer, fd, backlog);
         }
 
-        /// @brief Submits an @c io_uring_prep_accept operation.
+        /// @brief Accept a queued connection and report its new descriptor.
         static bool accept(kernel_observer* observer, const int fd, sockaddr *addr, socklen_t *addrlen, const int flags) {
             return submit(io_uring_prep_accept, observer, fd, addr, addrlen, flags);
         }
 
-        /// @brief Submits an @c io_uring_prep_send operation; returns @c false for oversize input.
+        /// @brief Send borrowed socket bytes asynchronously; reject lengths that do not fit one SQE.
         static bool send(kernel_observer* observer, const int fd, const void *buf, const size_t len, const int flags) {
             return is_io_length_supported(len) and submit(io_uring_prep_send, observer, fd, buf, len, flags);
         }
 
-        /// @brief Submits an @c io_uring_prep_send_zc operation; returns @c false for oversize input.
+        /// @brief Send borrowed bytes with zero-copy completion tracking; reject oversized input.
         static bool send_zc(kernel_observer* observer, const int fd, const void *buf, const size_t len,
                             const int flags, const unsigned int zc_flags) {
             return is_io_length_supported(len) and submit(io_uring_prep_send_zc, observer, fd, buf, len, flags, zc_flags);
         }
 
-        /// @brief Submits an @c io_uring_prep_send_zc_fixed operation; returns @c false for oversize input.
+        /// @brief Send a registered buffer with zero-copy completion tracking; reject oversized input.
         static bool send_zc_fixed(kernel_observer* observer, const int fd, const void *buf, const size_t len,
                             const int flags, const unsigned int zc_flags, const unsigned buf_index) {
             return is_io_length_supported(len) and submit(io_uring_prep_send_zc_fixed, observer, fd, buf, len, flags, zc_flags, buf_index);
         }
 
-        /// @brief Submits an @c io_uring_prep_sendto operation; returns @c false for oversize input.
+        /// @brief Send a datagram to the supplied destination; reject oversized input.
         static bool sendto(kernel_observer* observer, const int fd, const void *buf, const size_t len, const int flags,
             const sockaddr *addr, const socklen_t addrlen) {
             return is_io_length_supported(len) and submit(io_uring_prep_sendto, observer, fd, buf, len, flags, addr, addrlen);
         }
 
         /**
-         * @brief Scatter-gather send via io_uring_prep_sendmsg.
+         * @brief Send discontiguous buffers without assembling a contiguous payload.
          * Allows sending data from multiple non-contiguous buffers (iovec)
          * in a single syscall, avoiding extra copy for composite headers.
-         * For zero-copy with pre-registered buffers, use sendmsg_fixed().
+         * The deprecated buffer-index overload targets pre-registered buffers.
          * @param observer CQE completion handler
          * @param fd socket file descriptor
          * @param msg pointer to msghdr with iovec array
@@ -392,36 +392,35 @@ namespace ace::services {
         }
 
         /**
-         * @brief Scatter-gather recv via io_uring_prep_recvmsg.
+         * @brief Receive into discontiguous buffers while retaining message metadata.
          */
-        /// @brief Submits an @c io_uring_prep_recvmsg operation.
         static bool recvmsg(kernel_observer* observer, const int fd, msghdr* msg, const int flags) {
             return submit(io_uring_prep_recvmsg, observer, fd, msg, flags);
         }
 
-        /// @brief Submits an @c io_uring_prep_recv operation; returns @c false for oversize input.
+        /// @brief Receive socket bytes into borrowed storage; reject oversized input.
         static bool recv(kernel_observer* observer, const int fd, void *buf, const size_t len, const int flags) {
             return is_io_length_supported(len) and submit(io_uring_prep_recv, observer, fd, buf, len, flags);
         }
 
-        /// @brief Submits an @c io_uring_prep_read operation; returns @c false for oversize input.
+        /// @brief Read file bytes at the requested offset; reject oversized input.
         static bool read(kernel_observer* observer, const int fd, void *buf, const size_t nbytes, const uint64_t offset) {
             return is_io_length_supported(nbytes) and submit(io_uring_prep_read, observer, fd, buf, nbytes, offset);
         }
 
-        /// @brief Submits an @c io_uring_prep_write operation; returns @c false for oversize input.
+        /// @brief Write file bytes at the requested offset; reject oversized input.
         static bool write(kernel_observer* observer, const int fd, const void *buf, const size_t nbytes, const uint64_t offset) {
             return is_io_length_supported(nbytes) and submit(io_uring_prep_write, observer, fd, buf, nbytes, offset);
         }
 
-        /// @brief Submits an @c io_uring_prep_writev2 operation; returns @c false for an oversize iovec count.
+        /// @brief Write discontiguous file buffers at the requested offset; reject oversized iovec counts.
         static bool writev(kernel_observer* observer, const int fd, const iovec *vec, const size_t len, const uint64_t offset, const int flags) {
             return is_io_length_supported(len) and submit(io_uring_prep_writev2, observer, fd, vec, len, offset, flags);
         }
 
         // ── Arena-backed iovec allocation ─────────────────────────────
 
-        /// @brief Allocates an iovec with a data buffer of the given size.
+        /// @brief Keep an iovec and its payload in one arena allocation for deferred I/O.
         static auto iovec_allocate(size_t size) -> iovec* {
             if (size > std::numeric_limits<size_t>::max() - sizeof(iovec))
                 throw std::bad_alloc();
@@ -431,17 +430,17 @@ namespace ace::services {
             return iov;
         }
 
-        /// @brief Deallocates an iovec allocated with @c iovec_allocate().
+        /// @brief Return the combined iovec and payload allocation to its owning arena.
         static auto iovec_deallocate(iovec* iov) noexcept -> void {
             core::arena::get_instance().deallocate(iov, 0);
         }
 
-        /// @brief Allocates a packed array of @c len iovecs from the arena.
+        /// @brief Reserve contiguous scatter-gather metadata for a deferred I/O request.
         static auto iovec_pool_allocate(size_t len) -> iovec* {
             return core::arena::get_instance().allocate_as<iovec>(len);
         }
 
-        /// @brief Deallocates a packed iovec array allocated with @c iovec_pool_allocate().
+        /// @brief Return scatter-gather metadata after the request stops borrowing it.
         static auto iovec_pool_deallocate(iovec* iov, size_t len) noexcept -> void {
             core::arena::get_instance().deallocate_as(iov, len);
         }

@@ -734,7 +734,7 @@ namespace ace::io::detail {
         }
 
         /**
-         * @brief Returns the write result.
+         * @brief Report the transferred byte count so callers can retry a partial write.
          * @return Number of bytes written, or a negative errno value.
          */
         [[nodiscard]] int await_resume() const { return _res; }
@@ -816,7 +816,7 @@ namespace ace::io::detail {
         }
 
         /**
-         * @brief Returns the close result.
+         * @brief Report whether the descriptor close completed or the kernel rejected it.
          * @return @c 0 on success, or a negative errno value.
          */
         [[nodiscard]] int await_resume() const { return _res; }
@@ -1047,7 +1047,7 @@ namespace ace::io::detail {
         }
 
         /**
-         * @brief Extends mempool if it's needed by required len and returns pointer at the buffer ending
+         * @brief Append writable storage without exposing the chain link in the payload.
          * @param len Required preallocated memory size
          * @return ptr to the preallocated memory at the buffer tail
          */
@@ -1070,7 +1070,7 @@ namespace ace::io::detail {
         }
 
         /**
-         * @brief Extends mempool and returns pointer at the buffer beginning
+         * @brief Reserve a leading chunk for a header without relocating existing payloads.
          * @param len Required preallocated memory size
          * @return ptr to the preallocated memory at the buffer head
          */
@@ -1094,8 +1094,9 @@ namespace ace::io::detail {
 
         /**
          * @brief Formats @p args into memory obtained from @p mem_selector.
-         * @details Keep the sizing and formatting passes together in one body
-         * per selector and argument pack, shared by all call sites.
+         * @details A bounded pass supplies the bytes and their exact count for
+         * short messages. Retry directly in the arena only if the output exceeded
+         * the scratch space. No terminator is appended.
          * @tparam mem_selector Member function selecting append (@c memtail) or prepend (@c memhead) memory.
          * @tparam Args Format argument types.
          * @param fmt Format string.
@@ -1105,12 +1106,16 @@ namespace ace::io::detail {
         template <void* (buffer::*mem_selector)(std::size_t), class... Args>
         requires (sizeof...(Args) > 0)
         ACE_NOINLINE bool emplace(std::format_string<Args...>&& fmt, Args&&... args) {
-            const size_t len = std::formatted_size(std::forward<std::format_string<Args...>>(fmt), std::forward<Args>(args)...);
-            if (auto mem = static_cast<char*>((this->*mem_selector)(len))) {
-                std::format_to_n(mem, len, std::forward<std::format_string<Args...>>(fmt), std::forward<Args>(args)...);
-                return true;
-            }
-            return false;
+            char scratch[128];
+            const auto len = static_cast<std::size_t>(
+                std::format_to_n(scratch, sizeof(scratch), fmt, std::forward<Args>(args)...).size);
+            auto* mem = static_cast<char*>((this->*mem_selector)(len));
+            if (not mem) return false;
+            if (len <= sizeof(scratch))
+                std::memcpy(mem, scratch, len);
+            else
+                std::format_to_n(mem, len, fmt, std::forward<Args>(args)...);
+            return true;
         }
 
         /**
@@ -1508,7 +1513,7 @@ namespace ace::io::detail {
         }
 
         /**
-         * @brief Drops local @c msghdr control metadata. Allows to reassemble without clear
+         * @brief Release the packed iovecs so the buffer can be edited without losing payloads.
          */
         void disassemble() {
             services::kernel_controller::iovec_pool_deallocate(_hdr.msg_iov, _hdr.msg_iovlen);
@@ -1516,7 +1521,7 @@ namespace ace::io::detail {
         }
 
         /**
-         * @brief Clones current buffer data to a brand-new instance of buffer
+         * @brief Give the caller independent payload storage while preserving chunk boundaries.
          * @note Does not modify the source buffer: the clone is built from a
          * read-only walk of the chunk list.
          * @return Buffer instance with data copy
@@ -1534,7 +1539,7 @@ namespace ace::io::detail {
         }
 
         /**
-         * @brief Sets the destination/source address of the message header.
+         * @brief Borrow address storage for the next send or receive operation.
          * @tparam addr_t Address type (e.g. @c sockaddr_in).
          * @param addr Address object to reference.
          */
@@ -1542,19 +1547,19 @@ namespace ace::io::detail {
         void set_msg_name(addr_t& addr) { _hdr.msg_name = &addr; _hdr.msg_namelen = sizeof(addr_t); }
 
         /**
-         * @brief Sets the control buffer of the message header.
+         * @brief Borrow storage for ancillary data carried alongside the payload.
          * @param ptr Control buffer pointer.
          */
         void set_msg_control(void* ptr) { _hdr.msg_control = ptr; }
 
         /**
-         * @brief Sets the control buffer length of the message header.
+         * @brief Bound ancillary data access to the caller-provided control buffer.
          * @param len Control buffer length.
          */
         void set_msg_controllen(size_t len) { _hdr.msg_controllen = len; }
 
         /**
-         * @brief Sets the flags of the message header.
+         * @brief Supply message flags for the next scatter/gather operation.
          * @param flags Message flags.
          */
         void set_msg_flags(int flags) { _hdr.msg_flags = flags; }

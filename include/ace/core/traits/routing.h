@@ -26,7 +26,8 @@
  * | @c runner_router_handle<C> | Move a task into a future's storage and optionally cancel it. |
  * | @c promise_router_handle   | Provide join / cancel access to a promise's control block. |
  *
- * Runner routers are owned by @c router_slot. Control routers live in the promise.
+ * Runner routers are owned by @c router_slot. Built-in control routers are
+ * reconstructed on demand; stateful custom control routers live in the promise.
  */
 #ifndef ACE_ROUTER_H
 #define ACE_ROUTER_H
@@ -48,19 +49,19 @@ namespace ace::core::traits {
      * @c timeout, @c cutex) and owned by the coroutine's @c router_slot.
      * The runner calls @c redirect() after detecting the slot is occupied.
      *
-     * @tparam forwarded_node_t The coroutine async type being forwarded
-     *                           (typically @c ace::task).
+     * @tparam forwarded_node_t Queue-node representation transferred to the future
+     *                           (typically @c ace::omni_node).
      */
     template <typename forwarded_node_t>
     struct runner_router_handle {
 
-        /** @brief Default constructor. */
+        /** @brief Let concrete futures supply forwarding behavior without base-owned state. */
         runner_router_handle() noexcept = default;
 
-        /** @brief Copy constructor. */
+        /** @brief Allow concrete routers to copy their operation state through this stateless base. */
         runner_router_handle(const runner_router_handle&) noexcept = default;
 
-        /** @brief Move constructor. */
+        /** @brief Allow concrete routers to transfer operation state through this stateless base. */
         runner_router_handle(runner_router_handle&&) noexcept = default;
 
         /**
@@ -81,7 +82,7 @@ namespace ace::core::traits {
          */
         virtual void cancel() {};
 
-        /** @brief Default destructor. */
+        /** @brief Permit concrete operation cleanup when a router slot releases its interface. */
         virtual ~runner_router_handle() = default;
     };
 
@@ -98,12 +99,12 @@ namespace ace::core::traits {
      */
     struct promise_router_handle {
 
-        /** @brief Default constructor. */
+        /** @brief Provide a stateless observer interface for rule-specific coroutine control. */
         promise_router_handle() noexcept = default;
 
         /**
          * @brief Register an external waiter that will be notified on finish.
-         * @param waiter  Pointer to the @c ace::task async to notify.
+         * @param waiter Opaque task-queue node to register for completion notification.
          * @return @c true if the waiter was successfully registered.
          */
         virtual bool redirect(void* waiter) noexcept = 0;
@@ -114,14 +115,14 @@ namespace ace::core::traits {
         virtual void cancel() noexcept = 0;
 
         /**
-         * @brief Taking return value from a task
-         * @return @c false if it is not automaton or task doesn't finished
+         * @brief Transfer a completed coroutine result into caller-provided storage.
+         * @return Whether the implementation supplied a result; the caller checks completion.
          */
         virtual bool return_value(void*) noexcept = 0;
 
         /**
-         * @brief Taking a yielded value from automaton coroutine
-         * @details Copies @c _return_value to the storage addressed by the
+         * @brief Consume a pending automaton value so production may resume.
+         * @details Transfers @c _return_value to the storage addressed by the
          * unnamed pointer argument and sets status to @c e_executed.
          * @return @c true if value was captured, @c false otherwise
          */
@@ -148,11 +149,11 @@ namespace ace::core::traits {
         virtual bool cancel_yield() noexcept { return false; }
 
         /**
-         * @brief manual destroy of the stack frame
+         * @brief Destroy the managed coroutine frame after its final reference is released.
          */
         virtual void destroy() noexcept = 0;
 
-        /** @brief Default destructor. */
+        /** @brief Permit cleanup of a custom router through its observer interface. */
         virtual ~promise_router_handle() = default;
     };
 
@@ -180,6 +181,7 @@ namespace ace::core::traits {
 
             /// @brief Make an independent copy or throw if the router is move-only.
             virtual std::unique_ptr<router_owner> clone() const = 0;
+            /// @brief Destroy the concrete router before its allocation returns to the arena.
             virtual ~router_owner() = default;
         };
 
@@ -190,7 +192,7 @@ namespace ace::core::traits {
          */
         template<typename handle_t, typename router_t>
         struct owned_router final : router_owner<handle_t> {
-            router_t value;
+            router_t value; ///< Concrete state kept stable across slot moves and forwarding.
 
             /// @brief Publish the interface only after successful construction.
             template<typename arg_t>
@@ -198,6 +200,7 @@ namespace ace::core::traits {
                 this->router = std::addressof(value);
             }
 
+            /// @brief Copy the concrete router into independent storage or reject a move-only type.
             std::unique_ptr<router_owner<handle_t>> clone() const override {
                 if constexpr (std::is_copy_constructible_v<router_t>)
                     return std::make_unique<owned_router>(value);
@@ -225,6 +228,7 @@ namespace ace::core::traits {
         using owner_t = detail::router_owner<router_handle_t>;
         std::unique_ptr<owner_t> _owner; ///< One arena allocation, empty until installation.
 
+        /// @brief Construct a replacement before releasing the old router, preserving it on failure.
         template<typename arg_t>
         router_slot& install(arg_t&& router) {
             using owned_t = detail::owned_router<router_handle_t, std::remove_cvref_t<arg_t>>;

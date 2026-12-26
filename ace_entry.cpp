@@ -18,7 +18,14 @@
 
 namespace {
 
-ace::task co_main_helper(int argc, char** argv, ace::entry_result& out) {
+/**
+ * @brief Publish the process exit code only after successful entry completion.
+ * @param argc Number of process arguments passed to co_main.
+ * @param argv Process argument storage, valid until the runtime exits.
+ * @param out Exit status kept at its failure default if entry fails or is canceled.
+ * @return Lazy runtime task that owns and awaits the user entry.
+ */
+ace::task run_entry(int argc, char** argv, ace::entry_result& out) {
     auto entry = co_main(argc, argv);
     auto state = entry.observe();
     auto result = co_await entry;
@@ -47,7 +54,7 @@ ACE_WEAK int main(int argc, char** argv)
 {
     ace::entry_result result {EXIT_FAILURE};
     ace::cfg::init();
-    ace::schedule(co_main_helper(argc, argv, result));
+    ace::schedule(run_entry(argc, argv, result));
     ace::run();
     return result.code;
 }

@@ -475,13 +475,20 @@ TEST_F(context_fixture, observe_twice) {
     }
 }
 
-// Verifies that track() returns a trace identifier for a live coroutine.
+// Each live frame retains one trace ID across repeated tracking and moves.
 TEST_F(context_fixture, async_track) {
     auto t = simple_context_test();
-    if (t._coroutine) {
-        auto trace = t.track();
-        EXPECT_TRUE(trace.has_value());
-    }
+    const auto trace = t.track();
+    ASSERT_TRUE(trace.has_value());
+    EXPECT_EQ(t.track(), trace);
+    auto other = simple_context_test();
+    const auto second = other.track();
+    ASSERT_TRUE(second.has_value());
+    // Both frames are still alive, so the allocator cannot recycle either ID.
+    EXPECT_NE(*trace, *second);
+    auto moved = std::move(t);
+    EXPECT_EQ(moved.track(), trace);
+    EXPECT_FALSE(t.track().has_value());
 }
 
 // Verifies that track() reports an error rather than touching an absent frame.
@@ -500,7 +507,15 @@ TEST_F(context_fixture, async_prefetch) {
 }
 
 template <typename value_t>
-struct custom_eager_rule : ace::core::eager_rule<value_t> {};
+struct custom_eager_rule : ace::core::eager_rule<value_t> {
+    // A custom router may require the owning handle at construction.
+    template <typename owner, typename result, template <typename> typename rule>
+    struct promise_router : ace::core::traits::promise_router<owner, result, rule> {
+        using base = ace::core::traits::promise_router<owner, result, rule>;
+        using base::base;
+        promise_router() = delete;
+    };
+};
 
 using custom_eager_async = ace::async<int, custom_eager_rule>;
 
@@ -527,6 +542,10 @@ TEST_F(context_fixture, rule_selects_promise_router) {
     static_assert(compact.operator()<lazy>());
     static_assert(compact.operator()<eager>());
     static_assert(compact.operator()<yielding>());
+    // Check the whole promise too. Padding inside either base escapes the sum above.
+    static_assert(sizeof(ace::task::promise_type) <= 11 * sizeof(void*));
+    static_assert(sizeof(ace::promise<>::promise_type) <= 9 * sizeof(void*));
+    static_assert(not std::default_initializable<custom_eager_async::promise_router>);
     static_assert(std::derived_from<lazy::promise_router, ace::core::traits::promise_router_handle>);
     static_assert(std::same_as<lazy::promise_router,
         lazy::rule_t::promise_router<lazy, int, ace::core::lazy_rule>>);
@@ -550,7 +569,7 @@ TEST_F(context_fixture, rule_selects_promise_router) {
 namespace {
 // Each suspension propagates only roaming from a typed child to its void parent.
 TEST_F(context_fixture, nested_roaming_preserves_parent_flags) {
-    static_assert(sizeof(ace::task::mandatory_locals::_flags) == 1);
+    static_assert(sizeof(ace::task::promise_type::_flags) == 1);
     auto child = []() -> ace::async<int> {
         co_await ace::emergency{true};
         co_await ace::roaming{true};

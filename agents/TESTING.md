@@ -390,7 +390,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 |---|------|--------------|--------|
 | A1 | `automaton_no_cancel_in_dtor` | automaton-корутина: нет control_block, ~async() не вызывает cancel | ✅ |
 | A2 | `observe_twice` | observe() возвращает control_block_handle, повторный observe() — тот же блок | ✅ |
-| A3 | `async_track` | track() возвращает trace ID | ✅ |
+| A3 | `async_track` | Один ID на живой фрейм при повторном track() и после move, разные ID у одновременно живых фреймов | ✅ |
 | A4 | `async_track_dead` | track() возвращает unexpected для мёртвой корутины | ✅ |
 | A5 | `async_prefetch` | prefetch() не падает | ✅ |
 | A6 | `context_fixture.release_waiters` | Два ожидающих join регистрируются до завершения одной задачи. Двойной вызов release_waiters() будит каждого ровно один раз. До исправления promise_router::redirect первый не просыпался, теперь очередь сохраняет обе регистрации. | ✅ |
@@ -1970,3 +1970,34 @@ loopback и проверка LSan в профилях ASan не пропуска
 | GCC 16.2.1, TSan | 673/673 | 3325/3325 |
 | Clang 23.1.7, ASan + UBSan + LSan | 674/674 | 3325/3325 |
 | GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 681/681 | 3325/3325 |
+
+## Компоновка promise и повторный track
+
+Проверка 2026-12-26. В `context_fixture.async_track` два живых фрейма
+получают разные ID. Повторный вызов и вызов после перемещения владельца
+возвращают исходный ID. В `35d8616` обе проверки равенства падали,
+поскольку новое значение затирало предыдущее до возврата в пул.
+
+`context_fixture.rule_selects_promise_router` проверяет пользовательский
+роутер с удалённым конструктором по умолчанию. На x86-64 ограничения
+размера promise для `task` и `promise<>` составляют 88 и 72 байта.
+С заголовками `35d8616` обе проверки не компилируются из-за размеров
+104 и 88 байт. Проверка одного байта флагов в
+`nested_roaming_preserves_parent_flags` обращается к типу promise.
+
+На GCC 16.2.1 без санитайзеров три запуска `--gtest_shuffle` для
+`context_fixture`, `backup_fixture`, `router_slot_fixture` и
+`cutex_extra_fixture` прошли по 106 тестов.
+
+Полные сборки выполнены через `meson setup --wrap-mode=nodownload
+-Dtests=true` с соответствующим `-Dtest_sanitizers` и `meson compile`.
+На хосте с доступом к io_uring и loopback запущены
+`meson test --suite ace --no-rebuild --print-errorlogs --num-processes 6`
+и `ace_tests --gtest_shuffle --gtest_repeat=5` через
+`tests/sanitized_test_runner.py`. Пропусков и диагностик санитайзеров нет.
+
+| Профиль | Meson | Перемешанные GTests |
+|---|---:|---:|
+| GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 681/681 | 3325/3325 |
+| GCC 16.2.1, TSan | 673/673 | 3325/3325 |
+| Clang 23.1.7, ASan + UBSan + LSan | 674/674 | 3325/3325 |

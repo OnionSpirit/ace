@@ -28,7 +28,6 @@
 #include <coroutine>
 #include <limits>
 #include <type_traits>
-#include <optional>
 #include <memory>
 #include <variant>
 #include <utility>
@@ -38,6 +37,7 @@
 #include "ace/core/tools/macro.h"
 #include "ace/core/tools/id_alloc.h"
 #include "ace/core/arena.h"
+#include "ace/core/config.h"
 
 namespace ace::core::detail {
     /// @brief Destroy an ACE frame while preserving forced teardown context.
@@ -51,6 +51,23 @@ namespace ace::core::traits {
 
 namespace ace::core {
 
+    /**
+     * @brief Mandatory state shared by all promise specializations.
+     * @details Each frame owns one set of flags. Nested awaits and cutex
+     * acquisitions borrow its address to update only the roaming policy.
+     * @warning Adjacent bit-fields share a memory location. Serialize writes
+     * with all other accesses, including across runner handoffs.
+     */
+    struct promise_flags {
+        bool emergency : 1 { cfg::g_config._emergency_default }; ///< Fire backups on unhandled exceptions.
+        bool roaming : 1 { false }; ///< The task may migrate between runners.
+        bool polling : 1 { false }; ///< The task belongs in the low-priority service pool.
+        bool insured : 1 { false }; ///< The top backup is a one-shot insure record.
+        bool insured_prev : 1 { false }; ///< Insure was armed at the previous await boundary.
+        bool observer_visit : 1 { false }; ///< A bare reattach operand visits its target without moving observer state.
+        bool channel_parked : 1 { false }; ///< The owner must retire a parked channel registration on dequeue.
+        bool reserved : 1 { false }; ///< Initialize the entire byte so construction need not preserve padding bits.
+    };
 
     /**
      * @brief Base that exposes the control-block pointer and the lifecycle
@@ -530,8 +547,8 @@ namespace ace::core::traits {
          * @brief Destructor.  Releases the tracing ID if one was allocated.
          */
         ~promise_traits() {
-            if (_trace_id) [[unlikely]]
-                tools::async_id_allocator::get_instance().id_free(_trace_id.value());
+            if (_has_trace) [[unlikely]]
+                tools::async_id_allocator::get_instance().id_free(_trace_id);
         };
 
         /**
@@ -659,18 +676,22 @@ namespace ace::core::traits {
         }
 
         /**
-         * @brief Allocates a unique trace ID for this coroutine instance.
-         * @details Useful for debugging and profiling.  The ID is released
-         * automatically in the destructor.
-         * @return The allocated trace ID.
+         * @brief Acquire the trace ID on first use and retain it until destruction.
+         * @return The same ID for every call on this frame, including after an async move.
+         * @warning Calls on the same frame must be serialized.
          */
         std::size_t setup_trace() {
-            _trace_id = tools::async_id_allocator::get_instance().id_alloc();
-            return _trace_id.value();
+            if (not _has_trace) {
+                _trace_id = tools::async_id_allocator::get_instance().id_alloc();
+                _has_trace = true;
+            }
+            return _trace_id;
         }
 
         future_handler_ptr_t        _busy_future  { nullptr };  ///< Pointer to the currently active busy future, or @c nullptr.
-        std::optional<std::size_t>  _trace_id;                  ///< Optional debugging trace ID.
+        std::size_t _trace_id {}; ///< Valid only when tracked. All ID values, including zero, are usable.
+        promise_flags _flags; ///< Per-frame policy, backup and scheduling state.
+        bool _has_trace {}; ///< Shares padding with the flags, but occupies a distinct memory location.
     };
 
     /** @brief Declares a @c promise_traits_t typedef for a derived promise type. */

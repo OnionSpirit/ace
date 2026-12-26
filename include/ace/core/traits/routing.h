@@ -297,7 +297,10 @@ namespace ace::core::traits {
         void forward_from(router_slot& source) noexcept { *this << source; }
 
         /// @brief Destroy the active router and return its chunk to the arena.
-        constexpr void release() noexcept { _owner.reset(); }
+        constexpr void release() noexcept {
+            // A reattached task often arrives with a slot already cleared by its router.
+            if (_owner) _owner.reset();
+        }
 
         /**
          * @brief Detach the router and return its ownership without relocating it.

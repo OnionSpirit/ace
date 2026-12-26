@@ -278,6 +278,10 @@ Move assignment releases the previous coroutine using the normal destruction
 and cancellation rules before taking the source handle. Self-move is a no-op;
 existing observers may keep the replaced frame alive until they release it.
 
+`operation.track()` assigns a trace ID on first use. Repeated calls return the
+same ID, including after moving the operation to another owner. An empty or
+moved-from operation returns an error. Serialize calls on the same coroutine.
+
 ```cpp
 ace::async<int> answer() {
     co_return 42;
@@ -377,6 +381,8 @@ Discarding the return value releases the router at the end of the expression.
 Custom coroutine rules expose the control router as `promise_router`.
 The alias `ace::async<T, Rule>::promise_router` selects the implementation
 of `ace::core::traits::promise_router_handle` for join, cancellation and yield.
+The built-in router lives directly in the promise. A custom router can still
+require a coroutine handle as its constructor argument.
 The promise stores its scheduling and backup flags in `_flags`. Prefer the
 `ace::roaming`, `ace::polling` and `ace::emergency` commands to change policy.
 

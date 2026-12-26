@@ -293,11 +293,11 @@ template <typename returnT, template <typename> typename promise_rule_t>
 requires ace::core::is_rule<promise_rule_t>
 void ace::core::async<returnT, promise_rule_t>::promise_type::register_backup(ace::core::backup_record record) {
     // NOTE: A new registration discards the pending one-shot insure
-    if (promise_locals::_flags.insured) {
+    if (_flags.insured) {
         promise_locals::_backups.pop();
-        promise_locals::_flags.insured = false;
+        _flags.insured = false;
     }
-    promise_locals::_flags.insured_prev = false;
+    _flags.insured_prev = false;
     promise_locals::_backups.push(std::move(record));
 }
 
@@ -306,7 +306,7 @@ template <typename returnT, template <typename> typename promise_rule_t>
 requires ace::core::is_rule<promise_rule_t>
 void ace::core::async<returnT, promise_rule_t>::promise_type::register_insure(ace::core::backup_record record) {
     register_backup(std::move(record));
-    promise_locals::_flags.insured = true;
+    _flags.insured = true;
 }
 
 

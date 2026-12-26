@@ -31,6 +31,8 @@
 #define ACE_ASYNC_H
 
 #include <coroutine>
+#include <memory>
+#include <optional>
 #include <cstdint>
 #include <utility>
 #include <stdexcept>
@@ -156,23 +158,6 @@ namespace ace::core {
     };
 
     /**
-     * @brief Mandatory state shared by all promise specializations.
-     * @details Each frame owns one set of flags. Nested awaits and cutex
-     * acquisitions borrow its address to update only the roaming policy.
-     * @warning Adjacent bit-fields share a memory location. Serialize writes
-     * with all other accesses, including across runner handoffs.
-     */
-    struct promise_flags {
-        bool roaming : 1 { false }; ///< The task may migrate between runners.
-        bool polling : 1 { false }; ///< The task belongs in the low-priority service pool.
-        bool emergency : 1 { cfg::g_config._emergency_default }; ///< Fire backups on unhandled exceptions.
-        bool insured : 1 { false }; ///< The top backup is a one-shot insure record.
-        bool insured_prev : 1 { false }; ///< Insure was armed at the previous await boundary.
-        bool observer_visit : 1 { false }; ///< A bare reattach operand visits its target without moving observer state.
-        bool channel_parked : 1 { false }; ///< The owner must retire a parked channel registration on dequeue.
-    };
-
-    /**
      * @brief Core coroutine async type.
      *
      * @details @c async<returnT, promise_rule_t> represents a single
@@ -221,7 +206,7 @@ namespace ace::core {
         promise_flags*         _outer_flags { nullptr };
         /// @brief Pointer to the outer coroutine's router slot, captured by @c setup_outer().
         runner_router_slot_t*  _outer_router  { nullptr };
-        /// @brief Pointer to the outer coroutine's control block, captured by @c setup_outer().
+        /// @brief A non-null block denotes a complete outer binding, including flags and router.
         control_block*         _outer_block   { nullptr };
 
         /// @brief Helper to get active runner pool ptr or @c nullptr
@@ -287,10 +272,13 @@ namespace ace::core {
         /// @brief Equivalent to @c is_exist().
         explicit operator bool() const { return is_exist(); }
 
-        /// @brief Propagates status parameters to outer coroutine
+        /**
+         * @brief Forward the lifecycle, roaming policy and active router to the awaiting frame.
+         * @details An unbound async has no parent to update. The parent stays suspended
+         * while these fields are updated and retains its other policy flags.
+         */
         void propagate() {
-            if (not _outer_flags or not _outer_block or not _outer_router)
-                return;
+            if (not _outer_block) return;
             // Only roaming propagates. The other flags belong to the outer frame.
             _outer_flags->roaming = _coroutine.promise()._flags.roaming;
             // NOTE: Storing local value of status into outer
@@ -299,13 +287,17 @@ namespace ace::core {
             _outer_router->forward_from(_coroutine.promise()._runner_router);
         }
 
-        /// @brief Setting outer status params refs
+        /**
+         * @brief Bind the awaiting frame once for subsequent suspensions.
+         * @param outer Handle to the parent, which must outlive the nested await.
+         * @details All three references are borrowed together. The control block
+         * marks a complete binding and is checked by @c propagate().
+         */
         void setup_outer(auto& outer) {
-            if (_outer_flags or _outer_block or _outer_router)
-                return;
+            if (_outer_block) return;
             _outer_flags = &outer.promise()._flags;
-            _outer_block = outer.promise()._block;
             _outer_router = &outer.promise()._runner_router;
+            _outer_block = outer.promise()._block;
         }
 
         /**
@@ -392,9 +384,11 @@ namespace ace::core {
         void release_waiters();
 
         /**
-         * @brief Allocate a debug trace ID for this async.
+         * @brief Get or allocate the debug trace ID for this async.
          * @details The trace ID is unique for the lifetime of the async and
          * can be used to correlate log entries across asynchronous boundaries.
+         * Repeated calls return the same ID even after moving the async.
+         * @warning Serialize calls on the same coroutine.
          * @return The allocated trace ID on success, or an error string if the
          *         coroutine handle is null.
          */
@@ -423,19 +417,20 @@ namespace ace::core {
         /// @brief Control router selected by the coroutine rule.
         using promise_router = typename rule_t::template promise_router<async, returnT, promise_rule_t>;
 
+        /// @brief Only the built-in router supports unbound storage without running user code.
+        using self_router_storage = std::conditional_t<
+            std::same_as<promise_router, traits::promise_router<async, returnT, promise_rule_t>>,
+            promise_router, std::optional<promise_router>>;
+
         /**
          * @brief Mandatory promise type fields
          */
         struct mandatory_locals {
             runner_router_slot_t   _runner_router {};        ///< Arena-backed router owner.  Set by the awaited future; read by the runner.
             omni_runner            _runner {nullptr};     ///< Pointer to the owning runner's MPSC task queue.  Set by @c runner::attach().
-            // NOTE: Router to manage promise on suspended state.
-            // NOTE: Context owns only one promise. Extra slot object is unnecessary
-            /// @brief Router installed into the control block for join / cancel.  Optional because the context owns only one promise.
-            std::optional<promise_router> _self_router;
+            self_router_storage    _self_router; ///< Bound to this frame before publishing the control block.
             /// @brief Arena-backed backup callbacks executed in LIFO order on cancel.
             backup_storage _backups {};
-            promise_flags _flags {}; ///< Per-frame policy, backup and scheduling state.
         };
 
         /**
@@ -485,23 +480,22 @@ namespace ace::core {
          * @brief C++20 promise type for @c async<returnT, promise_rule_t>.
          *
          * @details Inherits return-value machinery and @c await_transform
-         * overloads from @c promise_traits<returnT>. A single @c promise_locals
-         * base holds the rule-dependent state. The concrete fields held
-         * by this type (in declaration order, cache-line optimised) are:
+         * overloads, trace ID and packed @c _flags from @c promise_traits.
+         * A single @c promise_locals base holds the following fields:
          *
          *  | Field | Type | Purpose |
          *  |---|---|---|
          *  | @c _runner_router | @c runner_router_slot_t | Owning pointer to the active router. |
          *  | @c _runner | @c omni_runner | Pointer to the owning runner / runner pool. |
-         *  | @c _self_router | @c optional<promise_router> | Router installed into the control block. |
+         *  | @c _self_router | @c self_router_storage | In-place control router, deferred for custom routers. |
          *  | @c _backups | @c backup_storage | Cancellation and exception callbacks. |
-         *  | @c _flags | @c promise_flags | Packed scheduling, backup and suspension state. |
          *  | @c _waiters | @c shared_ptr<runner_pool_t> | Queue of asyncs waiting for this one to finish (lazy / automaton). |
          *  | @c _yield_waiter | @c omni_node | Waiter to wake on the next @c co_yield value (automaton). |
          */
         struct promise_type : traits::promise_traits<promise_type, promise_rule_t, returnT>, promise_locals {
             DECLARE_PROMISE_TRAITS(promise_type, promise_rule_t, returnT)
             IMPORT_PROMISE_TRAITS_ENV
+            using promise_traits_t::_flags;
 
             /// @brief Default constructor.
             promise_type() = default;
@@ -571,10 +565,7 @@ namespace ace::core {
                 if (_block) return;
                 // NOTE: Getting control block address
                 _block = control_block::get_block_from_address(self.address());
-                // NOTE: Initiating promise router
-                promise_locals::_self_router = promise_router(self);
-                // NOTE: Passing reference of the inited router to the control block
-                _block->_control_router = &promise_locals::_self_router.value();
+                _block->_control_router = get_control_router(self);
             }
 
             /**
@@ -588,9 +579,12 @@ namespace ace::core {
              */
             template <typename promise_t>
             traits::promise_router_handle* get_control_router(const std::coroutine_handle<promise_t>& self) {
-                // NOTE: Initiating promise router
-                promise_locals::_self_router = promise_router(self);
-                return &promise_locals::_self_router.value();
+                auto& router = promise_locals::_self_router;
+                router = promise_router(self);
+                if constexpr (std::same_as<self_router_storage, promise_router>)
+                    return std::addressof(router);
+                else
+                    return std::addressof(*router);
             }
 
             // -----------------------------------------------------------------------
@@ -627,11 +621,13 @@ namespace ace::core {
              * the protected one is done.
              */
             void begin_op() {
-                if (promise_locals::_flags.insured_prev and promise_locals::_flags.insured) {
+                // Avoid rewriting the shared flag byte on awaits without an insure record.
+                if (not _flags.insured) return;
+                if (_flags.insured_prev) {
                     promise_locals::_backups.pop();
-                    promise_locals::_flags.insured = false;
+                    _flags.insured = false;
                 }
-                promise_locals::_flags.insured_prev = promise_locals::_flags.insured;
+                _flags.insured_prev = _flags.insured;
             }
 
             /**
@@ -640,9 +636,10 @@ namespace ace::core {
              * armed insure (protecting it) is removed.
              */
             void pass_op() {
-                if (promise_locals::_flags.insured) {
+                if (_flags.insured) {
                     promise_locals::_backups.pop();
-                    promise_locals::_flags.insured = false;
+                    _flags.insured = false;
+                    _flags.insured_prev = false;
                 }
             }
 

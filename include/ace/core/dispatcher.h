@@ -168,13 +168,13 @@ namespace ace::core {
 
         std::vector<runner>        _runners             { };  ///< Per-thread runners (index == thread id).
         std::vector<std::jthread>  _workers             { };  ///< Persistent workers for runners 1..N-1.
+        std::atomic_bool           _execution_enabled   { false }; ///< Admit workers only after successful startup.
 
         ACE_CACHE_LINE(1)
 
-        std::atomic<std::uint64_t> _activity_epoch      { };  ///< Runner active/idle transition sequence.
-        std::atomic_bool           _run_active          { false }; ///< Excludes reentry during run and final shutdown.
-
-        std::atomic_bool _execution_enabled { false }; ///< Workers may execute only after successful startup.
+        /// @brief Keep frequent activity updates from invalidating the worker gate and runner table on handoffs.
+        alignas(ACE_CACHE_LINE_SIZE) std::atomic<std::uint64_t> _activity_epoch {};
+        std::atomic_bool _run_active { false }; ///< Exclude reentry during run and final shutdown.
 
         ACE_CACHE_LINE(2)
 

@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 
 #include "ace/core/traits/routing.h"
 #include "ace/core/tools/macro.h"
@@ -179,6 +180,14 @@ namespace ace::core {
 
         /// @brief Default constructor — idle handle, references nothing.
         control_block_handle() = default;
+
+        /**
+         * @brief Exchange two references without touching either reference count.
+         * @param other Handle taking this reference, possibly idle or this handle itself.
+         */
+        void swap(control_block_handle& other) noexcept {
+            std::swap(_block, other._block);
+        }
 
         /**
          * @brief Copy constructor. Increments the intrusive reference count.

@@ -262,7 +262,7 @@ TEST_F(arena_fixture, concurrent_foreign_returns_drain_every_chunk) {
     EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
 }
 
-// Verifies the max/occupied release-channel drain cadence at utilization N=2.
+// Verifies the release-channel drain cadence at N=2 and above the memory limit.
 TEST_F(arena_fixture, channel_drain_cadence) {
     ace::cfg::g_config._max_allocation_size = 20 * 4096;
     ace::cfg::g_config._runners_amount = 1;
@@ -305,6 +305,20 @@ TEST_F(arena_fixture, channel_drain_cadence) {
     });
     owner.join();
     foreign.join();
+
+    on_fresh_arena([] {
+        auto& arena = ace::core::arena::get_instance();
+        void* first = arena.allocate(256);
+        void* second = arena.allocate(256);
+        const auto drains = arena.stats().drain_count;
+        // Even after the first return, max/occupied truncates to zero. The
+        // effective interval must be one, including on deallocation.
+        ace::cfg::g_config._max_allocation_size = 1;
+        arena.deallocate(first, 256);
+        EXPECT_EQ(drains + 1, arena.stats().drain_count);
+        arena.deallocate(second, 256);
+        EXPECT_EQ(0u, arena.stats().in_use_bytes);
+    });
 }
 
 // Verifies that max=0 drains the foreign-release channel before every allocation.
@@ -536,7 +550,7 @@ TEST_F(arena_fixture, typed_allocation_uses_arena) {
     });
 }
 
-// Verifies that typed allocation detects count multiplication overflow first.
+// Verifies overflow checks for element count, chunk header and alignment padding.
 TEST_F(arena_fixture, typed_allocation_overflow) {
     on_fresh_arena([] {
         auto& arena = ace::core::arena::get_instance();
@@ -544,6 +558,11 @@ TEST_F(arena_fixture, typed_allocation_overflow) {
         EXPECT_THROW(
             static_cast<void>(arena.allocate_as<std::uint64_t>(count)),
             std::bad_array_new_length);
+        constexpr auto max_payload = std::numeric_limits<std::size_t>::max() - ace::core::arena::kHeaderSize;
+        // The second size fits with its header, but is one byte too large to round up.
+        EXPECT_THROW(static_cast<void>(arena.allocate(max_payload + 1)), std::bad_alloc);
+        EXPECT_THROW(static_cast<void>(arena.allocate(max_payload - (ace::core::arena::kAlignment - 2))),
+                     std::bad_alloc);
         // Detection occurs before arena accounting changes.
         EXPECT_EQ(0u, arena.stats().in_use_bytes);
     });
@@ -789,7 +808,7 @@ TEST_F(arena_fixture, alternating_small_chunks_and_frames_retire_together) {
     EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
 }
 
-// Nested frames unwind in reverse order. A second chain should reuse the whole hot stack.
+// The most recently unwound chain must remain reusable even after a different workload.
 TEST_F(arena_fixture, nested_frames_reuse_local_storage) {
     ace::cfg::g_config._max_allocation_size = 0;
     ace::cfg::g_config._breach_memory_limit = false;
@@ -798,7 +817,12 @@ TEST_F(arena_fixture, nested_frames_reuse_local_storage) {
     on_fresh_arena([] {
         auto& arena = ace::core::arena::get_instance();
         constexpr std::size_t payload = 304;
-        std::array<void*, 12> frames {};
+        // Fill the current slot and all 16 predecessors with a different size.
+        // Keeping those predecessors forever would send the new chain back to PMR.
+        std::array<void*, 17> previous {};
+        for (auto& frame : previous) frame = arena.allocate(112);
+        for (auto* frame : previous) arena.deallocate(frame, 112);
+        std::array<void*, 17> frames {};
         for (auto& frame : frames) frame = arena.allocate(payload);
         // Pre-created children can be awaited in a different order from creation.
         // Distinguish LIFO reuse from a PMR pool returning slots in address order.

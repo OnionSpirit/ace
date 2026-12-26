@@ -321,7 +321,11 @@ ace::task consume_directly_attached(ace::core::async_handle<int, ace::core::auto
 ace::task drive_direct_attachment(ace::core::runner& owner, bool front,
                                   std::vector<int>& values) {
     auto sequence = directly_attached_values();
-    ace::core::async_handle<int, ace::core::automaton_rule> handle(sequence.observe());
+    auto handle = [&] {
+        ace::core::async_handle<int, ace::core::automaton_rule> source(sequence.observe());
+        // Destroy the moved-from handle before attachment. It must not cancel the sequence.
+        return decltype(source){std::move(source)};
+    }();
     // attach_front publishes into the active runner's owner-thread queue.
     if (front) owner.attach_front(std::move(sequence));
     else owner.attach(std::move(sequence));

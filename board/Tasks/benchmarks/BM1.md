@@ -95,3 +95,11 @@ Baseline `5949f7f`, итоговая оптимизированная верси
 `bm_cutex_race_capture` -1.79%.
 
 [Условия и диапазоны](../../../agents/BENCHMARKS.md#локальный-backup-и-прямой-проброс-исключений).
+
+## Размер кода async и schedule
+
+Изменение медианы real time к `3b2d36b` по десяти наблюдениям на сборку.
+
+`bm_cutex_race_capture` +1.79%.
+
+[Условия и диапазоны](../../../agents/BENCHMARKS.md#размер-кода-async-и-schedule).

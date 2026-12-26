@@ -114,9 +114,10 @@ TEST_F(control_block_fixture, handle_cancel_no_router) {
     EXPECT_NO_THROW(handle.cancel());
 }
 
-// Verifies that copying a handle tracks an additional reference until destruction.
+// Copying adds a reference. Swapping handles transfers their existing references.
 TEST_F(control_block_fixture, handle_copy) {
     allocated_promise allocation;
+    allocated_promise other;
     EXPECT_EQ(1u, allocation.block->_refcount);
     {
         auto coroutine = allocation.get_handle();
@@ -125,10 +126,24 @@ TEST_F(control_block_fixture, handle_copy) {
         {
             ace::core::control_block_handle second(first);
             EXPECT_EQ(3u, allocation.block->_refcount);
+            ace::core::control_block_handle empty;
+            empty.swap(second);
+            EXPECT_TRUE(second.is_idle());
+            empty.swap(empty);
+            EXPECT_FALSE(empty.is_idle());
+            ace::core::control_block_handle live(other.get_handle());
+            other.block->_status = ace::core::e_finished;
+            empty.swap(live);
+            // Distinct terminal states identify both references after the exchange.
+            EXPECT_TRUE(empty.finished());
+            EXPECT_FALSE(live.done());
+            EXPECT_EQ(3u, allocation.block->_refcount);
+            EXPECT_EQ(2u, other.block->_refcount);
         }
         EXPECT_EQ(2u, allocation.block->_refcount);
     }
     EXPECT_EQ(1u, allocation.block->_refcount);
+    EXPECT_EQ(1u, other.block->_refcount);
 }
 
 // Verifies that a failed lifecycle state is reported as done.

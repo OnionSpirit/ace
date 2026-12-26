@@ -83,3 +83,11 @@ Baseline `5949f7f`, итоговая оптимизированная верси
 `bm_multi_runner_cutex` -5.08%.
 
 [Условия и диапазоны](../../../agents/BENCHMARKS.md#локальный-backup-и-прямой-проброс-исключений).
+
+## Размер кода async и schedule
+
+Изменение медианы real time к `3b2d36b` по десяти наблюдениям на сборку.
+
+`bm_multi_runner_cutex` -0.72%.
+
+[Условия и диапазоны](../../../agents/BENCHMARKS.md#размер-кода-async-и-schedule).

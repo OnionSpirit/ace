@@ -62,3 +62,13 @@ Baseline `5949f7f`, итоговая оптимизированная верси
 Повторная серия — `bm_channel_push_pull` -0.54%.
 
 [Условия и диапазоны](../../../agents/BENCHMARKS.md#локальный-backup-и-прямой-проброс-исключений).
+
+## Размер кода async и schedule
+
+Изменение медианы real time к `3b2d36b` по десяти наблюдениям на сборку.
+
+`bm_channel_push_pull` +1.53%.
+
+Повторная серия — `bm_channel_push_pull` -1.79%.
+
+[Условия и диапазоны](../../../agents/BENCHMARKS.md#размер-кода-async-и-schedule).

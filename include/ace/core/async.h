@@ -235,7 +235,7 @@ namespace ace::core {
          * until the last reference, including any outstanding I/O, is released.
          * Report only failures that never reached a direct awaiting caller.
          */
-        ACE_INLINE ~async() override {
+        ~async() override {
             if (not _coroutine) return;
             auto& promise = _coroutine.promise();
             const auto state = promise.status();

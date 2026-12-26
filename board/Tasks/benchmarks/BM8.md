@@ -123,3 +123,15 @@ Baseline `5949f7f`, итоговая оптимизированная верси
 Повторная серия — `bm_nested_router/0` -5.76%, `bm_nested_router/3` -11.85%, `bm_nested_router/16` -9.55%.
 
 [Условия и диапазоны](../../../agents/BENCHMARKS.md#локальный-backup-и-прямой-проброс-исключений).
+
+## Размер кода async и schedule
+
+Изменение медианы real time к `3b2d36b` по десяти наблюдениям на сборку.
+
+`bm_spawn_join` +2.50%, `bm_nested_router/0` +9.89%, `bm_nested_router/3` -29.40%, `bm_nested_router/16` -35.39%.
+
+Повторная серия — `bm_spawn_join` +3.27%, `bm_nested_router/0` +6.07%, `bm_nested_router/3` -35.09%, `bm_nested_router/16` -39.93%.
+
+Только роутер в отдельном процессе — `bm_nested_router/0` +8.64%, `bm_nested_router/3` +4.27%, `bm_nested_router/16` +3.63%.
+
+[Условия и диапазоны](../../../agents/BENCHMARKS.md#размер-кода-async-и-schedule).

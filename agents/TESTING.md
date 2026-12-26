@@ -372,7 +372,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | CB5 | `get_block_from_address` | Frame address преобразуется в preceding control block | ✅ |
 | CB6 | `control_block_handle_default` | Default handle idle и не terminal | ✅ |
 | CB7 | `handle_cancel_no_router` | Cancel idle handle — безопасный no-op | ✅ |
-| CB8 | `handle_copy` | Копирование handle добавляет reference | ✅ |
+| CB8 | `handle_copy` | Копия добавляет ссылку, обмен сохраняет счётчики обоих блоков | ✅ |
 | CB9 | `handle_done` | Failed lifecycle считается terminal | ✅ |
 | CB10 | `handle_finished` | Только `e_finished` означает успех. Без роутера чтение результата возвращает false | ✅ |
 | CB11 | `handle_is_idle` | Default handle не ссылается на block | ✅ |
@@ -992,7 +992,7 @@ its thread-local protocol.
 | AR4 | `pool_never_returns_to_system` | освобождённые pooled chunks удерживаются до деструктора arena | ✅ |
 | AR5 | `arena_is_thread_local` | у каждого треда свой singleton arena | ✅ |
 | AR6 | `cross_thread_free_returns_to_owner` | foreign pooled-free возвращается владельцу через intrusive stack | ✅ |
-| AR7 | `channel_drain_cadence` | формула `N=max/occupied` управляет drain cadence | ✅ |
+| AR7 | `channel_drain_cadence` | интервал проверки канала при N=2 и после снижения лимита ниже текущей занятости | ✅ |
 | AR8 | `limit_zero_drains_every_alloc` | max=0 дренирует канал перед каждой аллокацией | ✅ |
 | AR9 | `occupied_zero_drains_every_alloc` | occupied=0 не делит на ноль и дренирует канал | ✅ |
 | AR10 | `limit_breach_fallback_malloc` | общий лимит: transient fallback или `bad_alloc` | ✅ |
@@ -1000,7 +1000,7 @@ its thread-local protocol.
 | AR12 | `promise_traits_uses_arena` | coroutine frame учитывается в изолированной thread-local arena независимо от порядка тестов | ✅ |
 | AR13 | `foreign_transient_free_updates_owner_accounting` | foreign transient-free корректирует owner accounting | ✅ |
 | AR14 | `typed_allocation_uses_arena` | typed small/large arrays используют pool/transient пути | ✅ |
-| AR15 | `typed_allocation_overflow` | переполнение `count*sizeof(T)` даёт `bad_array_new_length` | ✅ |
+| AR15 | `typed_allocation_overflow` | переполнение `count*sizeof(T)` даёт `bad_array_new_length`, размера с заголовком или выравниванием — `bad_alloc` | ✅ |
 | AR16 | `arena_allocator_list_storage` | `std::list` nodes выделяются и освобождаются через arena | ✅ |
 | AR17 | `iovec_uses_shared_arena` | kernel iovec API меняет статистику того же singleton | ✅ |
 | AR18 | `cross_thread_iovec_release` | iovec storage безопасно возвращается owner arena с другого треда | ✅ |
@@ -2140,6 +2140,49 @@ automaton и зависание при повторном `run()` из дест�
 ```bash
 ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
   '--gtest_filter=backup_fixture.*:base_fixture.nested_*:compose_extra_fixture.nested_*:context_fixture.*:yield_fixture.*:runner_fixture.*:channel_fixture.*:dispatcher_fixture.shutdown_discards_queued_cleanup_before_runner_destruction'
+```
+
+Процент покрытия заново не измерялся.
+
+## Размер кода async и schedule
+
+В `arena_fixture.nested_frames_reuse_local_storage` сначала заполняются
+общий слот и 16 позиций стека блоками по 112 байт без учёта заголовка.
+Затем проверяется повторное использование цепочки из 17 блоков по 304 байта.
+До изменения порядка вытеснения не совпали 16 адресов из 17. Сохранены
+проверки отказа на границе лимита и освобождения всех ссылок при выходе
+из потока.
+
+В `control_block_fixture.handle_copy` проверены обмен с пустым дескриптором,
+обмен с собой, обмен двух разных блоков и баланс ссылок после разрушения.
+В `spawn_extra_fixture.direct_automaton_attachment_paths` перемещённый
+источник уничтожается до передачи automaton раннеру. Проверяются обе
+очереди и вся последовательность значений.
+
+В `arena_fixture.channel_drain_cadence` дополнительно проверен возврат
+блока после снижения лимита ниже оставшейся занятости. Целочисленное
+отношение лимита к занятости равно нулю, поэтому проверка канала
+должна произойти сразу. В `arena_fixture.typed_allocation_overflow`
+проверены ещё две границы. Первая превышает максимальный размер с учётом
+заголовка на байт, вторая — максимальный размер с учётом выравнивания
+на байт. В обоих случаях ожидаются `std::bad_alloc` и нулевая занятость.
+
+После сборки Ninja во всех трёх профилях выполнено
+`meson test --no-rebuild --suite ace --print-errorlogs -j 6`.
+На хосте доступны io_uring и LeakSanitizer. Пропусков и ошибок нет.
+
+| Профиль | Успешные проверки Meson |
+|---|---:|
+| GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 692/692 |
+| Clang 23.1.7, ASan + UBSan + LSan | 685/685 |
+| GCC 16.2.1, TSan | 684/684 |
+
+В профиле GCC с ASan, UBSan и LSan также прошли пять перемешанных
+запусков по 199 тестов из одиннадцати наборов (995/995).
+
+```bash
+ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
+  '--gtest_filter=arena_fixture.*:control_block_fixture.*:spawn_extra_fixture.*:backup_fixture.*:base_fixture.nested_*:compose_extra_fixture.nested_*:context_fixture.*:yield_fixture.*:runner_fixture.*:channel_fixture.*:dispatcher_fixture.*'
 ```
 
 Процент покрытия заново не измерялся.

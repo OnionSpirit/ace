@@ -27,13 +27,13 @@
 /// One locally returned chunk per small size class (up to 64 bytes total)
 /// and one larger pool chunk retain their references until reuse, replacement
 /// or thread exit. Up to 16 displaced chunks of at most 512 bytes each can
-/// be reused in LIFO order as nested frames. Reuse observes the same limit and drain
-/// cadence as a fresh allocation and never includes transient chunks.
+/// be reused in LIFO order as nested frames. When full, the cache evicts the
+/// oldest predecessor. Reuse observes the same limit and drain cadence as a
+/// fresh allocation and never includes transient chunks.
 /// The owner drains its channel according to the utilization formula:
-///     N = max_allocation_size / occupied_bytes
-/// every N-th allocation/deallocation operation drains the channel; with no
-/// application-wide limit configured (0) the channel is drained on every
-/// allocation operation.
+///     N = max(1, max_allocation_size / occupied_bytes)
+/// Every N-th allocation/deallocation drains the channel. If either the
+/// configured limit or occupancy is zero, every allocation drains it.
 
 #include <atomic>
 #include <bit>
@@ -199,18 +199,28 @@ namespace ace::core {
          * @param size Requested payload size.
          * @return Pointer immediately after the chunk header, aligned to
          *         @c kAlignment; stronger alignment is not guaranteed.
-         * @throws std::bad_alloc on allocation failure or when the arena limit
-         *         is reached and @c breach_memory_limit is disabled.
+         * @throws std::bad_alloc on size overflow, allocation failure or when
+         *         the arena limit is reached and @c breach_memory_limit is disabled.
          */
         [[nodiscard]] void* allocate(std::size_t size) {
             maybe_drain(true);
-            if (size > std::numeric_limits<std::size_t>::max() - kHeaderSize)
+            if (size > std::numeric_limits<std::size_t>::max() - kHeaderSize - (kAlignment - 1)) [[unlikely]]
                 throw std::bad_alloc();
-            const auto with_header = size + kHeaderSize;
-            if (with_header > std::numeric_limits<std::size_t>::max() - (kAlignment - 1))
-                throw std::bad_alloc();
-            const auto total = align_up(with_header, kAlignment);
-            auto* chunk = obtain_chunk(total);
+            const auto total = align_up(size + kHeaderSize, kAlignment);
+            // A lower limit also applies to chunks already held in the local cache.
+            const bool transient = breach_required(total) or (total > kMaxSize);
+            if (not transient) [[likely]] {
+                auto& cached = cache_slot(total);
+                if (cached != nullptr and cached->_size == total) [[likely]] {
+                    auto* chunk = cached;
+                    cached = total > kSmallCacheLimit and _frame_count != 0 ? pop_frame() : nullptr;
+                    // Restart the payload lifetime while keeping the header and its owner reference.
+                    ::new (static_cast<void*>(chunk + 1)) std::byte[total - kHeaderSize];
+                    _occupied += total;
+                    return chunk + 1;
+                }
+            }
+            auto* chunk = obtain_uncached(total, transient);
             _occupied += total;
             return chunk + 1;
         }
@@ -301,9 +311,19 @@ namespace ace::core {
                 auto& cached = cache_slot(size);
                 // Keep recently unwound frames in allocation order for the next
                 // chain. The small router bins remain independent of this stack.
-                if (cached != nullptr and size > kSmallCacheLimit and cached->_size <= kFrameCacheLimit
-                    and _frame_count < kFrameCacheDepth) {
-                    _frames[_frame_count++] = cached;
+                if (cached != nullptr and size > kSmallCacheLimit and cached->_size <= kFrameCacheLimit) {
+                    const auto slot = (_frame_start + _frame_count) % kFrameCacheDepth;
+                    if (_frame_count == kFrameCacheDepth) {
+                        // Evict the oldest entry so a previous workload cannot
+                        // permanently occupy the entire stack with another size.
+                        auto* oldest = _frames[slot];
+                        _small_pool.deallocate(oldest, oldest->_size);
+                        release_reference(*release, true);
+                        _frame_start = (_frame_start + 1) % kFrameCacheDepth;
+                    } else {
+                        ++_frame_count;
+                    }
+                    _frames[slot] = cached;
                 } else if (cached) {
                     _small_pool.deallocate(cached, cached->_size);
                     release_reference(*release, true);
@@ -324,11 +344,17 @@ namespace ace::core {
 
         arena() { _extern_release._owner = this; }
 
+        /// @brief Take the newest predecessor from the non-empty owner-local ring.
+        [[nodiscard]] chunk_header* pop_frame() noexcept {
+            --_frame_count;
+            return _frames[(_frame_start + _frame_count) % kFrameCacheDepth];
+        }
+
         /// @brief Releases the thread owner's lifetime reference at thread exit.
         void retire() noexcept {
             _retired = true;
             while (_frame_count != 0) {
-                auto* frame = _frames[--_frame_count];
+                auto* frame = pop_frame();
                 _small_pool.deallocate(frame, frame->_size);
                 release_reference(_extern_release, true);
             }
@@ -401,11 +427,13 @@ namespace ace::core {
         }
 
         /**
-         * @brief Obtains a raw chunk of @p total bytes (pool or transient malloc)
-         *        and fills its header.
+         * @brief Allocate a fresh chunk and pin its owner on a cache miss.
+         * @param total Aligned size including the chunk header.
+         * @param transient Use malloc instead of the local pool.
+         * @return Initialised header with one new owner reference.
+         * @throws std::bad_alloc if the allocation fails.
          */
-        [[nodiscard]] chunk_header* obtain_chunk(std::size_t total) {
-            const bool transient = breach_required(total) or (total > kMaxSize);
+        [[nodiscard, gnu::noinline]] chunk_header* obtain_uncached(std::size_t total, bool transient) {
             void* mem = nullptr;
             if (transient) {
                 mem = std::malloc(total);
@@ -417,16 +445,6 @@ namespace ace::core {
                     }
                 }(_extern_release);
             } else {
-                auto& cached = cache_slot(total);
-                if (cached != nullptr and cached->_size == total) {
-                    auto* chunk = cached;
-                    cached = total > kSmallCacheLimit and _frame_count != 0
-                        ? _frames[--_frame_count] : nullptr;
-                    // Re-establish implicit-lifetime storage for a new payload
-                    // type, as a fresh memory_resource allocation would.
-                    ::new (static_cast<void*>(chunk + 1)) std::byte[total - kHeaderSize];
-                    return chunk;
-                }
                 mem = _small_pool.allocate(total);
                 if (mem == nullptr) throw std::bad_alloc();
             }
@@ -439,23 +457,27 @@ namespace ace::core {
 
         /**
          * @brief Decides whether the incoming channel must be drained on this operation.
-         * @details Utilization formula: N = max_allocation_size / occupied_bytes;
+         * @details With N = max(1, max_allocation_size / occupied_bytes),
          * every N-th operation (allocation or deallocation) drains the channel.
          * With no application-wide limit (0) or with nothing occupied the channel
          * is drained on every allocation operation.
          */
         void maybe_drain(const bool is_alloc) {
-            const auto max = cfg::g_config._max_allocation_size;
             ++_op_counter;
-            bool drain = false;
-            if (max == 0 or _occupied == 0)
-                drain = is_alloc;
-            else {
-                auto N = max / _occupied;
-                if (N == 0) N = 1;
-                drain = (_op_counter % N) == 0;
+            if (cfg::g_config._max_allocation_size == 0 or _occupied == 0) [[likely]] {
+                if (is_alloc) drain_channel();
+                return;
             }
-            if (drain) drain_channel();
+            drain_limited();
+        }
+
+        /**
+         * @brief Check the drain interval when both limit and occupancy are nonzero.
+         * @details Occupancy above the limit requires a drain on every operation.
+         */
+        [[gnu::noinline]] void drain_limited() {
+            const auto every = cfg::g_config._max_allocation_size / _occupied;
+            if (every == 0 or (_op_counter % every) == 0) drain_channel();
         }
 
         /**
@@ -464,7 +486,7 @@ namespace ace::core {
          * then detaches the single return and pending stacks. Stack order is
          * irrelevant because every chunk returns to the same PMR pool.
          */
-        void drain_channel() {
+        ACE_INLINE void drain_channel() {
             [](auto* owner) {
                 if constexpr (is_debug)
                     owner->note_drain();
@@ -559,6 +581,7 @@ namespace ace::core {
 
         static constexpr std::size_t kFrameCacheLimit = 512;
         static constexpr std::size_t kFrameCacheDepth = 16;
+        std::size_t _frame_start {}; ///< Ring index of the oldest cached predecessor.
         std::size_t _frame_count {}; ///< Number of cached predecessors of entry zero.
         chunk_header* _frames[kFrameCacheDepth] {}; ///< Owner-only stack, at most 8 KiB of pooled storage.
 

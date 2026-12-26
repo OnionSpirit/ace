@@ -78,3 +78,13 @@ Baseline `5949f7f`, итоговая оптимизированная верси
 `bm_spawn_cancel` -14.63%.
 
 [Условия и диапазоны](../../../agents/BENCHMARKS.md#локальный-backup-и-прямой-проброс-исключений).
+
+## Размер кода async и schedule
+
+Изменение медианы real time к `3b2d36b` по десяти наблюдениям на сборку.
+
+`bm_spawn_cancel` -2.67%.
+
+Повторная серия — `bm_spawn_cancel` +0.17%.
+
+[Условия и диапазоны](../../../agents/BENCHMARKS.md#размер-кода-async-и-schedule).

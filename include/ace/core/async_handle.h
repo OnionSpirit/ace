@@ -274,11 +274,8 @@ namespace ace::core {
         async_handle& operator=(const async_handle&) = delete;
 
         /// @brief Move constructor — transfers the wrapped handle.
-        async_handle(async_handle&& other) noexcept
-            : _handle{other._handle} {
-            // NOTE: Release the reference of the source handle.  The plain
-            // pointer steal (std::exchange) leaks the source's reference.
-            other._handle = control_block_handle{};
+        async_handle(async_handle&& other) noexcept {
+            _handle.swap(other._handle);
         }
 
         /// @brief Move assignment — cancels the current automaton (if any) before taking over.

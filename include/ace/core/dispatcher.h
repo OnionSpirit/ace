@@ -439,7 +439,7 @@ namespace ace {
      * @throws std::invalid_argument if the task is empty or complete.
      * @throws std::bad_alloc when task-node publication cannot allocate storage.
      */
-    ACE_INLINE void schedule(task &&new_task, core::runner *rnr) {
+    inline void schedule(task &&new_task, core::runner *rnr) {
         if (not new_task.is_exist()) throw std::invalid_argument("cannot schedule an idle task");
         auto& self = core::dispatcher::get_instance();
         if (not rnr) {

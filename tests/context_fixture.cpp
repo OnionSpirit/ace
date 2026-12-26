@@ -48,8 +48,8 @@ struct context_fixture : base_fixture {
     }
 
     static ace::task guarded_task(std::vector<int>& callbacks) {
-        co_await ace::backup([&callbacks] { callbacks.push_back(1); });
-        co_await ace::insure([&callbacks] { callbacks.push_back(2); });
+        auto first = co_await ace::backup([&callbacks] { callbacks.push_back(1); });
+        auto second = co_await ace::backup([&callbacks] { callbacks.push_back(2); });
         once_suspend blocker;
         co_await blocker;
     }
@@ -430,7 +430,22 @@ TEST_F(context_fixture, async_self_move_assignment_preserves_ownership) {
     }
 }
 
-// Verifies replacement fires pending insure and permanent backups once in LIFO order.
+// A dropped owner becomes terminal even when an observer retains the suspended locals.
+TEST_F(context_fixture, owner_drop_cancels_before_final_release) {
+    int destroyed = 0;
+    auto task = tracked_task(std::make_unique<lifetime_token>(destroyed), true);
+    auto observer = task.observe();
+    task.awake();
+    task = {};
+    EXPECT_TRUE(observer.done());
+    EXPECT_FALSE(observer.finished());
+    // Drop is observable before destruction. Only the final reference releases the frame.
+    EXPECT_EQ(destroyed, 0);
+    observer = {};
+    EXPECT_EQ(destroyed, 1);
+}
+
+// Verifies replacement destroys both live cancellation guards once in LIFO order.
 TEST_F(context_fixture, async_move_assignment_fires_backups_once) {
     std::vector<int> callbacks;
     {
@@ -589,7 +604,6 @@ namespace {
 TEST_F(context_fixture, nested_roaming_preserves_parent_flags) {
     static_assert(sizeof(ace::task::promise_type::_flags) == 1);
     auto child = []() -> ace::async<int> {
-        co_await ace::emergency{true};
         co_await ace::roaming{true};
         co_await ace::suspend{};
         co_await ace::roaming{false};
@@ -598,7 +612,6 @@ TEST_F(context_fixture, nested_roaming_preserves_parent_flags) {
     };
     auto parent = [](ace::async<int> inner, int& result) -> ace::task {
         co_await ace::polling{true};
-        co_await ace::emergency{false};
         result = co_await std::move(inner);
     };
     int result = 0;
@@ -607,10 +620,9 @@ TEST_F(context_fixture, nested_roaming_preserves_parent_flags) {
     for (bool expected : {true, false}) {
         outer.awake();
         ASSERT_TRUE(outer.is_exist());
-        // Polling and emergency deliberately differ between the two frames.
+        // Polling policies deliberately differ between the two frames.
         EXPECT_EQ(expected, flags.roaming);
         EXPECT_TRUE(flags.polling);
-        EXPECT_FALSE(flags.emergency);
     }
     outer.awake();
     EXPECT_EQ(result, 42);
@@ -712,3 +724,45 @@ TEST_F(context_fixture, join_reuses_queue_with_exhausted_arena) {
     EXPECT_EQ(2, resumed);
     EXPECT_TRUE(runner.empty());
 }
+
+namespace {
+
+// A second consumer must own the next router even if the previous consumer is still observed.
+TEST_F(context_fixture, automaton_routes_only_to_current_consumer) {
+    auto producer = [](events& log, bool cancel_first) -> ace::automaton<int> {
+        if (cancel_first) {
+            co_await ace::suspend{};
+        } else {
+            co_yield 1;
+        }
+        co_await traced_wait(log);
+        co_return 2;
+    };
+    auto consume = [](ace::automaton<int>& source, int& value) -> ace::task {
+        value = co_await source;
+    };
+    for (bool cancel_first : {false, true}) {
+        SCOPED_TRACE(cancel_first);
+        events log;
+        auto source = producer(log, cancel_first);
+        int value = 0;
+        auto first = consume(source, value);
+        auto retained = first.observe();
+        first.awake();
+        if (cancel_first) first.observe().cancel();
+        else first.awake();
+        ASSERT_TRUE(retained.done());
+        ASSERT_EQ(cancel_first ? 0 : 1, value);
+        first = {};
+        auto second = consume(source, value);
+        second.awake();
+        // Keep the old frame alive to turn a stale write into observable misrouting.
+        second.release_router();
+        ASSERT_EQ((events{event::released}), log);
+        second.awake();
+        EXPECT_EQ((events{event::released, event::resumed}), log);
+        EXPECT_EQ(2, value);
+    }
+}
+
+} // namespace

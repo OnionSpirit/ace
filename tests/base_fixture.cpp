@@ -1,8 +1,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <sys/uio.h>
@@ -469,6 +471,27 @@ TEST_F(base_fixture, reattach_nullptr_noop) {
 
 // Repeated handoffs of one live node must resume once on each requested runner.
 TEST_F(base_fixture, reattach_cross_runner_migration) {
+    {
+        // Pump the two queues separately so the destination cannot destroy
+        // the frame before we check that the source returned the router.
+        ace::core::runner source, target;
+        auto& arena = ace::core::arena::get_instance();
+        bool resumed = false;
+        auto hop = [&]() -> ace::task {
+            co_await ace::reattach(&target);
+            resumed = true;
+        };
+        source.attach(hop());
+        const auto frame_bytes = arena.stats().in_use_bytes;
+        ASSERT_TRUE(source.run());
+        EXPECT_TRUE(source.empty());
+        EXPECT_FALSE(resumed);
+        EXPECT_EQ(frame_bytes, arena.stats().in_use_bytes);
+        ASSERT_TRUE(target.run());
+        EXPECT_TRUE(resumed);
+        EXPECT_TRUE(target.empty());
+    }
+
     ace::cfg::g_config._runners_amount = 2;
     ace::reload();
 
@@ -544,4 +567,171 @@ TEST_F(base_fixture, dynamic_pending_push_failure_is_observable) {
     EXPECT_TRUE(channel.empty());
     EXPECT_TRUE(channel.push(43));
     EXPECT_EQ((std::vector<int>{43}), fetch(channel));
+}
+
+namespace {
+
+struct nested_failure : std::runtime_error {
+    int code;
+
+    explicit nested_failure(int value)
+        : std::runtime_error("nested coroutine failure"), code(value) {}
+};
+
+template<typename T, template<typename> typename Policy>
+ace::async<T, Policy> failing_nested_operation(bool suspended) {
+    if (suspended) {
+        base_fixture::once_suspend pending;
+        co_await pending;
+    }
+    throw nested_failure{29};
+    if constexpr (std::is_void_v<T>) co_return;
+    else co_return 42;
+}
+
+struct exception_observations {
+    int catches {};
+    int code {};
+    bool returned_from_failed_await {};
+    bool continued_after_catch {};
+};
+
+template<typename T, template<typename> typename Policy>
+ace::async<int> catch_nested_failure(bool suspended, exception_observations& result) {
+    try {
+        co_await failing_nested_operation<T, Policy>(suspended);
+        result.returned_from_failed_await = true;
+    } catch (const nested_failure& error) {
+        ++result.catches;
+        result.code = error.code;
+        EXPECT_STREQ("nested coroutine failure", error.what());
+    }
+    result.continued_after_catch = true;
+    co_return 73;
+}
+
+template<typename T, template<typename> typename Policy>
+void check_nested_exception_delivery() {
+    for (bool suspended : {false, true}) {
+        SCOPED_TRACE(suspended);
+        exception_observations result;
+        auto parent = catch_nested_failure<T, Policy>(suspended, result);
+        auto state = parent.observe();
+        // Explicit polling covers suspension without a kernel service or timing race.
+        for (int step = 0; step < 8; ++step) {
+            if (state.done()) break;
+            parent.awake();
+        }
+        EXPECT_EQ(1, result.catches);
+        EXPECT_EQ(29, result.code);
+        EXPECT_FALSE(result.returned_from_failed_await);
+        EXPECT_TRUE(result.continued_after_catch);
+        EXPECT_TRUE(state.finished());
+        // A caught child failure must leave the parent able to return its own value.
+        if (state.finished()) { EXPECT_EQ(73, parent.await_resume()); }
+    }
+}
+
+ace::async<int> forward_nested_failure(bool suspended) {
+    co_return co_await failing_nested_operation<int, ace::core::lazy_rule>(suspended);
+}
+
+ace::async<int> catch_forwarded_failure(bool suspended, int& caught) {
+    try {
+        co_return co_await forward_nested_failure(suspended);
+    } catch (const nested_failure& error) {
+        caught = error.code;
+    }
+    co_return 91;
+}
+
+ace::async<int> throw_nonstandard_exception() {
+    throw 37;
+    co_return 42;
+}
+
+} // namespace
+
+// A lazy typed child's exception preserves its type and lets its parent finish successfully.
+TEST_F(base_fixture, nested_lazy_typed_exception_reaches_parent) {
+    check_nested_exception_delivery<int, ace::core::lazy_rule>();
+}
+
+// A lazy void child's exception reaches its parent's catch before normal continuation.
+TEST_F(base_fixture, nested_lazy_void_exception_reaches_parent) {
+    check_nested_exception_delivery<void, ace::core::lazy_rule>();
+}
+
+// Eager typed failures are delivered both before the first await and after suspension.
+TEST_F(base_fixture, nested_eager_typed_exception_reaches_parent) {
+    check_nested_exception_delivery<int, ace::core::eager_rule>();
+}
+
+// Eager void failures are delivered both before the first await and after suspension.
+TEST_F(base_fixture, nested_eager_void_exception_reaches_parent) {
+    check_nested_exception_delivery<void, ace::core::eager_rule>();
+}
+
+// Uncaught intermediate failures preserve the exception through multiple awaiting frames.
+TEST_F(base_fixture, nested_exception_crosses_multiple_coroutines) {
+    for (bool suspended : {false, true}) {
+        SCOPED_TRACE(suspended);
+        int caught = 0;
+        auto parent = catch_forwarded_failure(suspended, caught);
+        auto state = parent.observe();
+        for (int step = 0; step < 8; ++step) {
+            if (state.done()) break;
+            parent.awake();
+        }
+        EXPECT_EQ(29, caught);
+        EXPECT_TRUE(state.finished());
+        if (state.finished()) { EXPECT_EQ(91, parent.await_resume()); }
+    }
+}
+
+// Failure transport also preserves thrown objects that do not derive from std::exception.
+TEST_F(base_fixture, nested_exception_preserves_nonstandard_object) {
+    int caught = 0;
+    bool returned = false;
+    auto operation = [&]() -> ace::task {
+        try {
+            (void)co_await throw_nonstandard_exception();
+            returned = true;
+        } catch (int value) {
+            caught = value;
+        }
+    };
+    auto parent = operation();
+    parent.awake();
+    EXPECT_EQ(37, caught);
+    EXPECT_FALSE(returned);
+    EXPECT_TRUE(parent.observe().finished());
+}
+
+// Awaiting a failed child again after consuming its exception must never return T{} as success.
+TEST_F(base_fixture, nested_exception_consumption_prevents_false_result_on_reawait) {
+    int failure_catches = 0;
+    int repeated_catches = 0;
+    int normal_returns = 0;
+    auto operation = [&]() -> ace::task {
+        auto child = failing_nested_operation<int, ace::core::lazy_rule>(false);
+        try {
+            (void)co_await child;
+            ++normal_returns;
+        } catch (const nested_failure&) {
+            ++failure_catches;
+        }
+        try {
+            (void)co_await child;
+            ++normal_returns;
+        } catch (const std::logic_error&) {
+            ++repeated_catches;
+        }
+    };
+    auto parent = operation();
+    parent.awake();
+    EXPECT_EQ(1, failure_catches);
+    EXPECT_EQ(1, repeated_catches);
+    EXPECT_EQ(0, normal_returns);
+    EXPECT_TRUE(parent.observe().finished());
 }

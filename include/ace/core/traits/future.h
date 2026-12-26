@@ -18,8 +18,10 @@
 
 namespace ace::core::traits {
 
+    struct poll_context;
+
     /**
-     * @details Handler for future objects
+     * @brief Type-erased readiness protocol for ACE awaitables.
      */
     struct future_handle {
 
@@ -30,6 +32,15 @@ namespace ace::core::traits {
          * @remark Specified by C++20 standard
          */
         virtual bool await_ready() = 0;
+
+        /**
+         * @brief Recheck a suspended operation on its current owner.
+         * @param parent Borrowed scheduling state, valid only during this call.
+         * @return True when the parent may resume.
+         * @details Ordinary awaitables just retry readiness. Nested coroutine
+         * frames also forward routing state before the scheduler regains control.
+         */
+        virtual bool poll(poll_context& /* parent */) { return await_ready(); }
 
         /**
          * @details Default destructor
@@ -150,7 +161,7 @@ namespace ace::core::meta {
      *  3. Satisfies @c is_awaitable.
      *
      * When @c promise_traits::await_transform() detects this concept, it clears
-     * @c _busy_future so the runner uses the router for forwarding.
+     * @c _pending_poll so the runner uses the router for forwarding.
      *
      * @tparam futureT   Type to check.
      * @tparam promiseT  Promise type of the enclosing coroutine.
@@ -171,7 +182,7 @@ namespace ace::core::meta {
      *  3. Satisfies @c is_awaitable.
      *
      * When @c promise_traits::await_transform() detects this concept, it stores
-     * a pointer in @c _busy_future.  The runner calls @c await_ready() repeatedly
+     * a pointer in @c _pending_poll.  The runner calls @c await_ready() repeatedly
      * before deciding to re-queue the task, avoiding a full router round-trip
      * for fast operations (e.g., channel pull when data is already available).
      *
@@ -206,7 +217,7 @@ namespace ace::core::meta {
      *  3. Provides @c await_ready() returning @c bool and an @c await_resume().
      *
      * When @c promise_traits::await_transform() detects the corresponding
-     * @c _accurate concept (@c is_future_accurate), it clears @c _busy_future
+     * @c _accurate concept (@c is_future_accurate), it clears @c _pending_poll
      * so the runner uses the router for forwarding.
      *
      * @tparam futureT   Type to check.

@@ -26,3 +26,8 @@ prompt: "{{vault}}/{{file}}"
 - **Пункт:** `BK4` — `backup_fire_scheduled_not_inline`.
 - **Критерий:** fire НЕ инлайновый: маркер драйвера (100) до коллбека (1) в канале.
 - **Статус в архивном плане:** ✅.
+
+## Локальный backup
+
+Синхронный callback теперь выполняется в деструкторе. Только асинхронный payload передаётся планировщику, что проверяют backup_task_payload_awaited и backup_coroutine_callback_keeps_closure_alive.
+[Проверки в трёх сборках](../../../agents/TESTING.md#локальный-backup-и-прямой-проброс-исключений).

@@ -15,7 +15,6 @@
 
 #include <ace/core/arena.h>
 #include <ace/io.h>
-#include <ace/futures/backup.h>
 
 struct io_buffer_fixture : ::testing::Test {};
 

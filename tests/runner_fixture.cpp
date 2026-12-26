@@ -306,6 +306,111 @@ TEST_F(runner_fixture, yank_with_router) {
     EXPECT_TRUE(owner.quiescent());
 }
 
+namespace {
+
+struct retained_registration {
+    ace::omni_node node;
+    bool retired {};
+    int canceled {};
+    std::thread::id retired_on;
+};
+
+struct retained_wait : ace::core::traits::future_traits<retained_wait> {
+    IMPORT_FUTURE_ENV(retained_wait)
+    retained_registration& registration;
+
+    explicit retained_wait(retained_registration& state) : registration(state) {}
+
+    struct router final : ace::runner_router {
+        retained_registration& registration;
+        bool active {};
+
+        explicit router(retained_registration& state) : registration(state) {}
+
+        bool redirect(ace::omni_node node) override {
+            ace::core::runner::retain_operation(node);
+            registration.node = node;
+            active = true;
+            return true;
+        }
+
+        void cancel() override {
+            ++registration.canceled;
+            if (registration.node)
+                ace::core::runner::resume_operation(std::exchange(registration.node, {}));
+        }
+
+        ~router() override {
+            if (active) {
+                registration.retired = true;
+                registration.retired_on = std::this_thread::get_id();
+            }
+        }
+    };
+
+    bool await_suspend(auto coroutine) {
+        coroutine.promise()._runner_router = router{registration};
+        return true;
+    }
+
+    void await_resume() {}
+};
+
+ace::task retained_marker(retained_registration& registration, bool& resumed) {
+    co_await retained_wait{registration};
+    resumed = true;
+}
+
+} // namespace
+
+// Foreign publication keeps an arbitrary operation's router alive until owner dequeue.
+TEST_F(runner_fixture, retained_operation_retires_on_owner_after_foreign_publication) {
+    ace::core::runner owner;
+    retained_registration registration;
+    bool resumed {};
+    owner.attach(retained_marker(registration, resumed));
+    ASSERT_TRUE(owner.yank());
+    ASSERT_TRUE(registration.node);
+    EXPECT_FALSE(registration.retired);
+    EXPECT_TRUE(owner.quiescent());
+    std::thread publisher([&] {
+        ace::core::runner::resume_operation(std::exchange(registration.node, {}));
+    });
+    publisher.join();
+    // The operation may still be canceled between notification and owner dequeue.
+    EXPECT_FALSE(registration.retired);
+    EXPECT_FALSE(resumed);
+    ASSERT_TRUE(owner.yank());
+    EXPECT_TRUE(resumed);
+    EXPECT_TRUE(registration.retired);
+    EXPECT_EQ(std::this_thread::get_id(), registration.retired_on);
+    EXPECT_TRUE(owner.quiescent());
+}
+
+// Canceling an already-published retained operation touches its live router once.
+TEST_F(runner_fixture, retained_operation_cancel_after_publication_stays_on_owner) {
+    ace::core::runner owner;
+    retained_registration registration;
+    bool resumed {};
+    auto task = retained_marker(registration, resumed);
+    auto observer = task.observe();
+    owner.attach(std::move(task));
+    ASSERT_TRUE(owner.yank());
+    std::thread publisher([&] {
+        ace::core::runner::resume_operation(std::exchange(registration.node, {}));
+    });
+    publisher.join();
+    observer.cancel();
+    EXPECT_EQ(1, registration.canceled);
+    EXPECT_TRUE(registration.retired);
+    ASSERT_TRUE(owner.yank());
+    EXPECT_FALSE(resumed);
+    EXPECT_TRUE(registration.retired);
+    EXPECT_EQ(std::this_thread::get_id(), registration.retired_on);
+    EXPECT_TRUE(owner.quiescent());
+    EXPECT_FALSE(owner.yank());
+}
+
 // Local front and back reattachments run in priority order ahead of external work.
 TEST_F(runner_fixture, reattach_local_front_and_back) {
     ace::core::runner owner;
@@ -639,7 +744,7 @@ TEST_F(runner_fixture, wake_epoch_survives_wait_registration) {
     ace::core::runner owner;
     // The wait state occupies a former padding slot in the public decomposition.
     [[maybe_unused]] auto& [pad0, pool, service, pad1, insert, waiting, load,
-                            wake, activity, cutex_pins, channels, pull] = owner;
+                            wake, activity, external, retained, pull] = owner;
     std::atomic_int ready {};
     std::atomic_int finished {};
     constexpr int rounds = 2000;

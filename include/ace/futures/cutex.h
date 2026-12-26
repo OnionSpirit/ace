@@ -382,7 +382,7 @@ struct ACE_FUTURE_CAPTURE_FUTURE_SPACE cutex_router : runner_router {
         }
         // The dispatcher may become idle while an external guard owns the lock.
         auto* source = node->_data._coroutine.promise()._runner.as<core::runner>();
-        source->_parked_cutex_waiters.fetch_add(1, std::memory_order_relaxed);
+        source->register_external_operation();
         // No allocation, suspension or throwing work is allowed after reservation.
         // A managed waiter can resume as soon as the producer links its node.
         control->_waiters.push_node(node);
@@ -436,7 +436,7 @@ notify_impl(const bool managed) {
     else
         core::runner::reattach(waiter_node);
 
-    source->_parked_cutex_waiters.fetch_sub(1, std::memory_order_release);
+    source->release_external_operation();
     return true;
 }
 

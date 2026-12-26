@@ -53,20 +53,17 @@ namespace ace::core {
 
     /**
      * @brief Mandatory state shared by all promise specializations.
-     * @details Each frame owns one set of flags. Nested awaits and cutex
-     * acquisitions borrow its address to update only the roaming policy.
+     * @details Each frame owns one set of flags. Nested awaits and routing
+     * operations borrow its address to update only the roaming policy.
      * @warning Adjacent bit-fields share a memory location. Serialize writes
      * with all other accesses, including across runner handoffs.
      */
     struct promise_flags {
-        bool emergency : 1 { cfg::g_config._emergency_default }; ///< Fire backups on unhandled exceptions.
         bool roaming : 1 { false }; ///< The task may migrate between runners.
         bool polling : 1 { false }; ///< The task belongs in the low-priority service pool.
-        bool insured : 1 { false }; ///< The top backup is a one-shot insure record.
-        bool insured_prev : 1 { false }; ///< Insure was armed at the previous await boundary.
-        bool observer_visit : 1 { false }; ///< A bare reattach operand visits its target without moving observer state.
-        bool channel_parked : 1 { false }; ///< The owner must retire a parked channel registration on dequeue.
-        bool reserved : 1 { false }; ///< Initialize the entire byte so construction need not preserve padding bits.
+        bool visit_only : 1 { false }; ///< A remote runner returns the node without executing its continuation.
+        bool retained_operation : 1 { false }; ///< The owner must retire a retained router on dequeue.
+        std::uint8_t reserved : 4 { 0 }; ///< Initialize the entire byte so construction need not preserve padding bits.
     };
 
     /**
@@ -95,7 +92,8 @@ namespace ace::core {
         }
 
     public:
-        control_block*     _block  { nullptr };  ///< Pointer to the intrusive control block (set on coroutine construction).
+        control_block* _block { nullptr }; ///< Intrusive prefix bound on coroutine construction.
+        traits::future_handle* _pending_poll { nullptr }; ///< Borrowed until the next resume or yield.
 
         /**
          * @brief Read the current lifecycle status from the control block.
@@ -158,6 +156,9 @@ namespace ace::core {
          * @return @c std::suspend_always — suspends after yielding.
          */
         auto yield_value(returnT yield_value) {
+            // co_yield bypasses await_transform. An earlier ready awaiter may
+            // already be gone, including after an exception caught in the body.
+            _pending_poll = nullptr;
             status(e_executed_with_value);
             _return_value = yield_value;
             return std::suspend_always{};
@@ -367,8 +368,8 @@ namespace ace::core::traits {
         /**
          * @brief Cancel the managed coroutine.
          * @details Forwards the cancellation to the active runner router (if
-         * any), releases it, marks the promise status @c e_canceled and fires
-         * the registered backup callbacks.
+         * any), releases it, marks the promise status @c e_canceled. Local
+         * objects remain alive until the last frame reference is released.
          */
         void cancel() noexcept override {
             if (not _address) [[unlikely]] return;
@@ -379,9 +380,9 @@ namespace ace::core::traits {
             }
             if constexpr (not std::is_void_v<returnT> and is_spawnable_rule<promise_rule_t>) {
                 if (auto carrier = handle.promise()._carrier) {
-                    // Only channel nodes retain their router until owner dequeue.
+                    // Only retained operations guarantee a live router until owner dequeue.
                     // Other routers may retire concurrently on a foreign runner.
-                    if (carrier.promise()._flags.channel_parked) {
+                    if (carrier.promise()._flags.retained_operation) {
                         auto& slot = carrier.promise()._runner_router;
                         if (slot) {
                             slot->cancel();
@@ -391,7 +392,6 @@ namespace ace::core::traits {
                 }
             }
             handle.promise().status(e_canceled);
-            handle.promise().fire_backups();
         }
 
         /**
@@ -534,7 +534,7 @@ namespace ace::core::traits {
     requires is_rule<promise_rule_t>
     struct promise_traits : promise_rule_t<return_t> {
 
-        typedef future_handle* future_handler_ptr_t; ///< Pointer type for the currently awaited busy future.
+        using promise_rule_t<return_t>::_pending_poll;
 
         typedef promise_rule_t<return_t> rule_t;
 
@@ -560,8 +560,7 @@ namespace ace::core::traits {
          */
         std::suspend_always await_transform(const std::suspend_always& e) {
             status(e_executed);
-            _busy_future = nullptr;
-            static_cast<derived_t*>(this)->begin_op();
+            _pending_poll = nullptr;
             return e;
         }
 
@@ -572,14 +571,13 @@ namespace ace::core::traits {
          */
         std::suspend_never await_transform(const std::suspend_never& e) {
             status(e_executed);
-            _busy_future = nullptr;
-            static_cast<derived_t*>(this)->begin_op();
+            _pending_poll = nullptr;
             return e;
         }
 
         /**
          * @brief @c await_transform for lvalue-ref futures (@c is_future concept).
-         * @details Resets @c _busy_future because a regular future takes over
+         * @details Resets @c _pending_poll because a regular future takes over
          * forwarding control via the router mechanism.
          * @tparam futureT  A type satisfying @c ace::core::meta::is_future_accurate.
          * @param future    The future to await.
@@ -589,8 +587,7 @@ namespace ace::core::traits {
         requires meta::is_future_accurate<std::remove_reference_t<futureT>, derived_t>
         futureT& await_transform(futureT& future) {
             status(e_executed);
-            _busy_future = nullptr;
-            static_cast<derived_t*>(this)->begin_op();
+            _pending_poll = nullptr;
             return future;
         }
 
@@ -604,14 +601,13 @@ namespace ace::core::traits {
         requires meta::is_future_accurate<std::remove_reference_t<futureT>, derived_t>
         futureT&& await_transform(futureT&& future) {
             status(e_executed);
-            _busy_future = nullptr;
-            static_cast<derived_t*>(this)->begin_op();
+            _pending_poll = nullptr;
             return future;
         }
 
         /**
          * @brief @c await_transform for lvalue-ref busy futures (@c is_busy_future).
-         * @details Sets @c _busy_future so the runner can call @c await_ready()
+         * @details Sets @c _pending_poll so the runner can call @c await_ready()
          * repeatedly before re-queuing the task (active polling).
          * @tparam futureT  A type satisfying @c ace::core::meta::is_busy_future_accurate.
          * @param future    The busy future to await.
@@ -621,8 +617,7 @@ namespace ace::core::traits {
         requires meta::is_busy_future_accurate<std::remove_reference_t<futureT>, derived_t>
         futureT& await_transform(futureT& future) {
             status(e_executed);
-            _busy_future = &future;
-            static_cast<derived_t*>(this)->begin_op();
+            _pending_poll = &future;
             return future;
         }
 
@@ -636,8 +631,7 @@ namespace ace::core::traits {
         requires meta::is_busy_future_accurate<std::remove_reference_t<futureT>, derived_t>
         futureT&& await_transform(futureT&& future) {
             status(e_executed);
-            _busy_future = &future;
-            static_cast<derived_t*>(this)->begin_op();
+            _pending_poll = &future;
             return std::forward<futureT>(future);
         }
 
@@ -688,9 +682,8 @@ namespace ace::core::traits {
             return _trace_id;
         }
 
-        future_handler_ptr_t        _busy_future  { nullptr };  ///< Pointer to the currently active busy future, or @c nullptr.
         std::size_t _trace_id {}; ///< Valid only when tracked. All ID values, including zero, are usable.
-        promise_flags _flags; ///< Per-frame policy, backup and scheduling state.
+        promise_flags _flags; ///< Per-frame scheduling and ownership policy.
         bool _has_trace {}; ///< Shares padding with the flags, but occupies a distinct memory location.
     };
 
@@ -699,7 +692,7 @@ namespace ace::core::traits {
 
     /** @brief Imports the @c promise_traits environment: busy future pointer, control block and status. */
 #define IMPORT_PROMISE_TRAITS_ENV               \
-    using promise_traits_t::_busy_future;       \
+    using promise_traits_t::_pending_poll;       \
     using promise_traits_t::_block;             \
     using promise_traits_t::status;
 

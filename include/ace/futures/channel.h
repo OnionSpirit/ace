@@ -212,8 +212,8 @@ class channel {
                 secondary = take_waiter(not producer);
         }
         unlock_waiters();
-        if (primary) core::runner::wake_channel(primary);
-        if (secondary) core::runner::wake_channel(secondary);
+        if (primary) core::runner::resume_operation(primary);
+        if (secondary) core::runner::resume_operation(secondary);
     }
 
 public:
@@ -427,7 +427,7 @@ public:
     /**
      * @brief Reports a buffered value or a registration error ready for delivery.
      */
-    bool await_ready() override;
+    ACE_INLINE bool await_ready() override;
 
     /**
      * @brief Registers the caller in the waiter queue when no data is available.
@@ -479,13 +479,13 @@ struct ACE_FUTURE_CHANNEL_SPACE channel_router : runner_router {
             ready = not owner->_container.empty();
         else
             ready = state->producer ? not owner->_container.full() : not owner->_container.empty();
-        core::runner::park_channel(node);
+        core::runner::retain_operation(node);
         state->notified = ready;
         if (ready) {
             // Keep the router installed through dequeue even if registration
             // lost the race. Cancellation must still detach a borrowed pull.
             owner->unlock_waiters();
-            core::runner::wake_channel(node);
+            core::runner::resume_operation(node);
             return true;
         }
         state->node = node;
@@ -514,7 +514,7 @@ struct ACE_FUTURE_CHANNEL_SPACE channel_router : runner_router {
             owner->unlink(*state);
         }
         owner->unlock_waiters();
-        if (node) core::runner::wake_channel(node);
+        if (node) [[unlikely]] core::runner::resume_operation(node);
         if (forward) owner->notify(producer);
     }
 };
@@ -546,7 +546,7 @@ notify(bool producer) {
     lock_waiters();
     auto node = take_waiter(producer);
     unlock_waiters();
-    if (node) core::runner::wake_channel(node);
+    if (node) [[unlikely]] core::runner::resume_operation(node);
 }
 
 /*

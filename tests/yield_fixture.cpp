@@ -322,3 +322,36 @@ TEST_F(yield_fixture, automaton_join_returns_nullopt_when_pending_yield_was_cons
 }
 
 } // namespace
+
+namespace {
+
+// A yield after a caught failure must replace the completed child's polling registration.
+TEST_F(yield_fixture, yield_after_nested_exception_can_resume) {
+    auto failure = []() -> ace::async<int> {
+        throw 37;
+        co_return 0;
+    };
+    auto producer = [&]() -> ace::automaton<int> {
+        int result = 0;
+        try {
+            result = co_await failure();
+        } catch (int value) {
+            result = value;
+        }
+        co_yield result;
+        co_return 51;
+    };
+    auto source = producer();
+    auto consume = [&]() -> ace::task {
+        const int yielded = co_await source;
+        EXPECT_EQ(37, yielded);
+        // An immediately ready child has already been destroyed before this resume.
+        const int final = co_await source;
+        EXPECT_EQ(51, final);
+    };
+    auto parent = consume();
+    for (int step = 0; step < 4 && parent.is_exist(); ++step) parent.awake();
+    EXPECT_TRUE(parent.observe().finished());
+}
+
+} // namespace

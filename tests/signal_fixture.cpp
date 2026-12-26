@@ -7,7 +7,6 @@
 #include <ace/core/dispatcher.h>
 #include <ace/core/signal.h>
 #include <ace/core/traits/service.h>
-#include <ace/futures/backup.h>
 #include <ace/futures/channel.h>
 
 struct signal_fixture : ::testing::Test {

@@ -119,16 +119,21 @@ TEST_F(channel_fixture, pull_router_allocation_failure_rethrows_and_allows_reuse
     }
 }
 
-// Verifies a failed bounded producer retry terminates its promise without publishing data.
+// A failed producer retry reaches the awaiting catch without publishing its pending value.
 TEST_F(channel_fixture, pending_push_router_allocation_failure_marks_operation_failed) {
     ace::core::runner owner;
     ace::bus<int, 1> source;
     ASSERT_TRUE(source.push(11));
     ace::core::control_block_handle observation;
+    bool caught {};
     auto produce = [&]() -> ace::task {
         auto operation = source.pending_push(22);
         observation = operation.observe();
-        co_await std::move(operation);
+        try {
+            co_await std::move(operation);
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
     };
     owner.attach(produce());
     ASSERT_TRUE(owner.yank());
@@ -144,8 +149,9 @@ TEST_F(channel_fixture, pending_push_router_allocation_failure_marks_operation_f
         EXPECT_TRUE(owner.yank());
     }
     while (owner.yank()) {}
-    // ACE promises expose uncaught coroutine exceptions as failed completion;
-    // a terminated operation must not claim successful delivery.
+    // The failed send preserves its failed status after the outer catch consumes
+    // its exception, and cannot claim successful delivery.
+    EXPECT_TRUE(caught);
     EXPECT_TRUE(observation.done());
     EXPECT_FALSE(observation.finished());
     EXPECT_TRUE(owner.empty());

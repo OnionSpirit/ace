@@ -1,332 +1,301 @@
 /**
  * @file backup.h
- * @brief Cancellation safety net futures: @c backup, @c insure and @c emergency.
+ * @brief Coroutine-local cancellation guards with optional task cleanup.
  *
- * @details A coroutine can register cleanup callbacks that fire when the
- * coroutine is cancelled (or, with @c emergency, when it fails with an
- * unhandled exception) before reaching @c co_return:
+ * @details Keep the result of @c co_await in a local variable. Its destructor
+ * invokes the payload only when its coroutine has status @c e_canceled.
+ * Successful scope exit and exception unwinding leave the payload inactive.
+ * @c detach() disables the guard explicitly.
  *
  * @code{.cpp}
- * ace::task guarded() {
- *     co_await ace::backup([]{ release_resource(); });
- *     co_await ace::insure(other_task());
- *     co_await some_future();
- *     co_return;
+ * ace::task transaction() {
+ *     auto guard = co_await ace::backup([] { rollback(); });
+ *     co_await commit();
+ *     guard.detach();
  * }
  * @endcode
  *
- * ### backup vs insure
- *
- * - @c backup(payload) — permanent record: executes on cancel together with
- *   all other backups, in reverse registration order (LIFO).
- * - @c insure(payload) — one-shot record: protects exactly the next
- *   co_await / co_yield operation.  If the coroutine is cancelled while
- *   suspended at that operation, the record fires; once the operation
- *   completes (the coroutine resumes past it), the record is removed.
- *   Registering a new backup/insure discards the pending insure.
- *
- * ### Execution on fire
- *
- * The first registration reserves a fire task; removing the last record releases
- * that reservation. Cancellation transfers the ready task without allocating
- * another arena frame. The fire task is scheduled on the cancelled
- * coroutine's runner (or via @c ace::schedule() when no runner is assigned).
- * The task pops the records in LIFO order: callables are invoked
- * directly, tasks are co_awaited to completion before the next record.
- *
- * ### emergency flag
- *
- * The @c _flags.emergency promise flag controls whether backups fire on unhandled
- * exceptions (@c e_failed).  Its default comes from
- * @c ace::cfg::g_config._emergency_default (@c true); @c co_await emergency(false)
- * disables firing on exceptions for the calling coroutine.  Cancellation
- * (@c e_canceled) always fires the backups.
- *
- * @note A TU that cancels or destroys coroutines must include this header
- * (via ace/ace.h) because @c promise_type::fire_backups() is defined here.
+ * Synchronous callbacks execute during frame destruction in reverse
+ * construction order. A task or task-returning callback is scheduled separately;
+ * several asynchronous cleanups have no completion ordering guarantee. Such
+ * callbacks must own their resources or borrow objects that outlive the cleanup
+ * task, because the canceled frame can be released before cleanup runs.
  */
 #ifndef ACE_FUTURE_BACKUP_H
 #define ACE_FUTURE_BACKUP_H
 
+#include <concepts>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <functional>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
+
 #include <ace/core/traits/future.h>
 #include <ace/core/dispatcher.h>
 
 namespace ace::futures {
 
-    /**
-     * @brief Awaitable command that registers a permanent backup callback.
-     *
-     * @details Accepts either a synchronous callable or an @c ace::task.
-     * Never suspends — the record is appended to the calling coroutine's
-     * backup list and the coroutine continues.
-     */
-    class ACE_AWAIT_NODISCARD backup : public core::traits::future_traits<backup> {
+    template <typename PayloadT>
+    class backup;
 
-        core::backup_record _record {}; ///< Payload to register (callable or task).
-
-    public:
-
-        IMPORT_FUTURE_ENV(backup)
-
-        /// @brief Default construction is forbidden — a payload is required.
-        backup() = delete;
-        /// @brief Copying a backup command is forbidden.
-        backup(const backup&) = delete;
-        /// @brief Copy assignment is forbidden.
-        backup& operator=(const backup&) = delete;
+    namespace detail {
 
         /**
-         * @brief Construct from a synchronous callable.
-         * @tparam CallableT  Invocable type (function pointer, lambda, functor).
-         * @param callable    Callable invoked when the backups fire.
+         * @brief Invoke a cleanup payload with its supported signature.
+         * @tparam PayloadT Stored callable or @c ace::task.
+         * @param payload Owned payload that can be consumed once.
+         * @return Nothing for a synchronous callback or its cleanup task.
          */
-        template <typename CallableT>
-        requires std::invocable<CallableT>
-            and (not std::same_as<std::decay_t<CallableT>, core::async<>>)
-        explicit backup(CallableT&& callable)
-            : _record { std::variant<std::function<void()>, core::async<>>{
-                  std::in_place_index<0>, std::function<void()>(std::forward<CallableT>(callable)) } } {}
-
-        /**
-         * @brief Construct from a task coroutine.
-         * @details The task is co_awaited to completion when the backups fire.
-         * @param task  Lazy task to run on fire.
-         */
-        explicit backup(core::async<>&& task)
-            : _record { std::variant<std::function<void()>, core::async<>>{
-                  std::in_place_index<1>, std::move(task) } } {}
-
-        /**
-         * @brief C++20 awaitable protocol — register the record, never suspend.
-         * @param coroutine  Handle to the calling coroutine's promise.
-         * @return Always @c false — no suspension.
-         */
-        bool await_suspend(auto coroutine) {
-            coroutine.promise().register_backup(std::move(_record));
-            return false;
+        template <typename PayloadT>
+        decltype(auto) invoke_backup(PayloadT& payload) {
+            if constexpr (std::same_as<PayloadT, ace::task>)
+                return std::move(payload);
+            else if constexpr (std::invocable<PayloadT&, core::promise_lifecycle>)
+                return std::invoke(payload, core::e_canceled);
+            else
+                return std::invoke(payload);
         }
 
-        /// @brief No value produced.
-        void await_resume() {}
-    };
-
-    /**
-     * @brief Awaitable command that registers a one-shot insure callback.
-     *
-     * @details Same payload rules as @c backup, but the record protects
-     * exactly the next co_await / co_yield operation: it is removed as soon
-     * as that operation completes.  Registering another backup/insure while
-     * an insure is pending discards the pending one.
-     */
-    class ACE_AWAIT_NODISCARD insure : public core::traits::future_traits<insure> {
-
-        core::backup_record _record {}; ///< Payload to register (callable or task).
-
-    public:
-
-        IMPORT_FUTURE_ENV(insure)
-
-        /// @brief Default construction is forbidden — a payload is required.
-        insure() = delete;
-        /// @brief Copying an insure command is forbidden.
-        insure(const insure&) = delete;
-        /// @brief Copy assignment is forbidden.
-        insure& operator=(const insure&) = delete;
-
         /**
-         * @brief Construct from a synchronous callable.
-         * @tparam CallableT  Invocable type (function pointer, lambda, functor).
-         * @param callable    Callable invoked if the next operation is not passed.
+         * @brief Keep a coroutine callback's closure alive until its task finishes.
+         * @tparam PayloadT Callable returning @c ace::task.
+         * @param payload Closure owned by this wrapper's coroutine frame.
+         * @return Reserved lazy cleanup task.
          */
-        template <typename CallableT>
-        requires std::invocable<CallableT>
-            and (not std::same_as<std::decay_t<CallableT>, core::async<>>)
-        explicit insure(CallableT&& callable)
-            : _record { std::variant<std::function<void()>, core::async<>>{
-                  std::in_place_index<0>, std::function<void()>(std::forward<CallableT>(callable)) } } {}
-
-        /**
-         * @brief Construct from a task coroutine.
-         * @param task  Lazy task to run if the next operation is not passed.
-         */
-        explicit insure(core::async<>&& task)
-            : _record { std::variant<std::function<void()>, core::async<>>{
-                  std::in_place_index<1>, std::move(task) } } {}
-
-        /**
-         * @brief C++20 awaitable protocol — register the record, never suspend.
-         * @param coroutine  Handle to the calling coroutine's promise.
-         * @return Always @c false — no suspension.
-         */
-        bool await_suspend(auto coroutine) {
-            coroutine.promise().register_insure(std::move(_record));
-            return false;
+        template <typename PayloadT>
+        ace::task invoke_backup_task(PayloadT payload) {
+            co_await invoke_backup(payload);
         }
 
-        /// @brief No value produced.
-        void await_resume() {}
-    };
-
-    /**
-     * @brief Awaitable command that toggles the @c _flags.emergency flag.
-     *
-     * @details Mirrors @c roaming: sets the flag on the calling promise and
-     * never suspends.  When @c _flags.emergency is @c true (default from
-     * @c ace::cfg::g_config._emergency_default) backup callbacks fire on
-     * unhandled exceptions as well as on cancellation.
-     */
-    class ACE_AWAIT_NODISCARD emergency : public core::traits::future_traits<emergency> {
-
-        bool _emergency { true }; ///< Target emergency state.
-
-    public:
-
-        IMPORT_FUTURE_ENV(emergency)
-
-        /// @brief Default: enable emergency handling.
-        emergency() = default;
-
         /**
-         * @brief Construct with an explicit emergency state.
-         * @param value  @c true to fire backups on exceptions, @c false to
-         *               fire them only on cancellation.
+         * @brief Validate that a borrowed guard lives inside its owning frame.
+         * @param block Owner's live control block, borrowed without reference counting.
+         * @param guard_address Address of the object receiving the binding.
+         * @return The same borrowed control block.
+         * @throws std::invalid_argument if the guard was constructed outside the frame.
          */
-        explicit emergency(const bool value) : _emergency{value} {}
-
-        /// @brief Copying an emergency command is forbidden.
-        emergency(const emergency&) = delete;
-        /// @brief Copy assignment is forbidden.
-        emergency& operator=(const emergency&) = delete;
-
-        /**
-         * @brief Apply the flag to the promise — never suspends.
-         * @param coroutine  Handle to the calling coroutine's promise.
-         * @return Always @c false — no suspension.
-         */
-        bool await_suspend(auto coroutine) {
-            coroutine.promise()._flags.emergency = _emergency;
-            return false;
+        inline const core::control_block* bind_backup(
+                const core::control_block* block, std::uintptr_t guard_address) {
+            if (not block)
+                throw std::invalid_argument("backup requires an enclosing coroutine");
+            const auto offset = guard_address - reinterpret_cast<std::uintptr_t>(block);
+            if (offset >= block->_frame_size)
+                throw std::invalid_argument("backup guard must be a coroutine-local object");
+            return block;
         }
 
-        /// @brief No value produced.
-        void await_resume() {}
-    };
-
-    /**
-     * @brief Reserve a task that executes backup records in LIFO order.
-     * @details The first resume publishes frame-local storage and suspends before
-     * running callbacks. The second resume, after cancellation schedules the
-     * task, invokes callables and awaits tasks to completion in LIFO order.
-     * @param state Records held for the lifetime of the execution frame.
-     * @param destination Receives the frame-local context during the first resume;
-     *                    it is never accessed again after that suspension.
-     */
-    inline ace::task fire_backups_task_impl(
-        core::backup_storage::context state,
-        core::backup_storage::context** destination)
-    {
-        if (destination) {
-            *destination = &state;
-            co_await std::suspend_always{};
-        }
-        auto& records = state.records;
-        while (not records.empty()) {
-            auto record = std::move(records.top());
-            records.pop();
-            if (auto* task_ptr = std::get_if<ace::task>(&record._payload)) {
-                // NOTE: Skipping moved-from / already-finished tasks (a task
-                // payload can be registered only once)
-                if (task_ptr->is_exist()) co_await *task_ptr;
-            } else {
-                std::get<std::function<void()>>(record._payload)();
+        /**
+         * @brief Report a synchronous cleanup failure without interrupting other guards.
+         * @details Called inside a catch handler. No exception escapes a destructor.
+         */
+        inline void report_backup_exception() noexcept {
+            try {
+                throw;
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "backup callback failed: %s\n", error.what());
+            } catch (...) {
+                std::fputs("backup callback failed with an unknown exception\n", stderr);
             }
         }
-        co_return;
-    }
+
+        /**
+         * @brief Own a callable inside its coroutine without owning that coroutine.
+         * @tparam PayloadT Decayed callback or task type.
+         * @tparam AsynchronousT Whether invocation produces a cleanup task.
+         */
+        template <typename PayloadT, bool AsynchronousT = std::same_as<
+                std::remove_cvref_t<decltype(invoke_backup(std::declval<PayloadT&>()))>, ace::task>>
+        class [[nodiscard("keep the backup guard in a local variable")]] backup_guard;
+
+        /**
+         * @brief Local cancellation guard for a synchronous callback.
+         * @tparam PayloadT Callable accepting no arguments or the lifecycle status.
+         * @warning Access and destruction must be serialized with the owning coroutine.
+         */
+        template <typename PayloadT>
+        class backup_guard<PayloadT, false> {
+            friend class ace::futures::backup<PayloadT>;
+
+            const core::control_block* _block; ///< Borrowed until this local is destroyed.
+            [[no_unique_address]] PayloadT _payload; ///< Inline callable, including move-only captures.
+
+            /** @brief Bind the inline callback to its enclosing coroutine frame. */
+            backup_guard(const core::control_block* block, PayloadT&& payload)
+                : _block(bind_backup(block, reinterpret_cast<std::uintptr_t>(this))),
+                  _payload(std::move(payload)) {
+                static_assert(std::same_as<decltype(invoke_backup(_payload)), void>,
+                    "backup callbacks must return void or ace::task");
+            }
+
+        public:
+            /// @brief A borrowed guard cannot be copied outside its owning scope.
+            backup_guard(const backup_guard&) = delete;
+            /// @brief A borrowed guard cannot be moved outside its owning scope.
+            backup_guard(backup_guard&&) = delete;
+            /// @brief Assignment cannot replace a live borrowed binding.
+            backup_guard& operator=(const backup_guard&) = delete;
+            /// @brief Assignment cannot transfer a borrowed binding.
+            backup_guard& operator=(backup_guard&&) = delete;
+
+            /**
+             * @brief Invoke the callback if its frame is being destroyed after cancellation.
+             * @details Callback exceptions are reported to stderr and suppressed, allowing
+             * other local guards to finish. No extra storage or observer is allocated.
+             */
+            ~backup_guard() noexcept {
+                if (not _block) return;
+                if (_block->_status != core::e_canceled) return;
+                try {
+                    invoke_backup(_payload);
+                } catch (...) {
+                    report_backup_exception();
+                }
+            }
+
+            /// @brief Disable the callback. Repeated calls are harmless.
+            void detach() noexcept { _block = nullptr; }
+        };
+
+        /**
+         * @brief Local cancellation guard owning a reserved asynchronous cleanup task.
+         * @tparam PayloadT Task or task-returning callback.
+         * @warning Referenced resources must outlive the scheduled cleanup. Access and
+         * destruction must be serialized with the owning coroutine. Scheduling failure
+         * terminates the process because a destructor cannot report lost cleanup.
+         */
+        template <typename PayloadT>
+        class backup_guard<PayloadT, true> {
+            friend class ace::futures::backup<PayloadT>;
+
+            const core::control_block* _block; ///< Borrowed without an observer reference.
+            ace::task _task; ///< Reserved execution frame that owns any callback closure.
+
+            /** @brief Reserve cleanup execution while construction can still throw. */
+            static ace::task prepare(PayloadT&& payload) {
+                if constexpr (std::same_as<PayloadT, ace::task>) {
+                    if (not payload.is_exist())
+                        throw std::invalid_argument("backup requires a nonempty cleanup task");
+                    return std::move(payload);
+                } else {
+                    return invoke_backup_task(std::move(payload));
+                }
+            }
+
+            /** @brief Bind a reserved cleanup task to its enclosing coroutine frame. */
+            backup_guard(const core::control_block* block, PayloadT&& payload)
+                : _block(bind_backup(block, reinterpret_cast<std::uintptr_t>(this))),
+                  _task(prepare(std::move(payload))) {}
+
+        public:
+            /// @brief A borrowed guard cannot be copied outside its owning scope.
+            backup_guard(const backup_guard&) = delete;
+            /// @brief A borrowed guard cannot be moved outside its owning scope.
+            backup_guard(backup_guard&&) = delete;
+            /// @brief Assignment cannot replace a live borrowed binding.
+            backup_guard& operator=(const backup_guard&) = delete;
+            /// @brief Assignment cannot transfer a borrowed binding.
+            backup_guard& operator=(backup_guard&&) = delete;
+
+            /**
+             * @brief Schedule the reserved task if its owner was canceled.
+             * @details Uses automatic scheduling to avoid retaining a runner address
+             * across reload or delayed frame destruction on another thread. Scheduling
+             * allocates no new coroutine frame; task-node publication can still throw.
+             */
+            ~backup_guard() noexcept {
+                if (not _block) return;
+                if (_block->_status != core::e_canceled) return;
+                try {
+                    ace::schedule(std::move(_task));
+                } catch (...) {
+                    std::fputs("failed to schedule backup cleanup\n", stderr);
+                    std::terminate();
+                }
+            }
+
+            /// @brief Disable execution and release the reserved task immediately.
+            void detach() noexcept {
+                _block = nullptr;
+                _task = {};
+            }
+        };
+
+    } // namespace detail
 
     /**
-     * @brief Execute the supplied backup stack in LIFO order.
-     * @param records Records moved into the execution task.
-     * @return Lazy task that awaits task payloads and invokes callable payloads.
+     * @brief Bind a cancellation guard to the coroutine awaiting this command.
+     * @tparam PayloadT Decayed callable or @c ace::task type, deduced at construction.
+     * @details Awaiting never suspends. Keep the returned immovable guard in a local
+     * variable until cleanup is no longer needed, then call @c detach() or leave its
+     * scope. A callback can accept no arguments or a @c core::promise_lifecycle,
+     * and returns either @c void or @c ace::task. The status overload takes priority.
+     * @warning This is cancellation cleanup. Exceptions escaping the coroutine body
+     * are handled by ordinary @c try / @c catch around the corresponding @c co_await.
      */
-    inline ace::task fire_backups_task(core::backup_stack records) {
-        return fire_backups_task_impl({std::move(records), {}}, nullptr);
-    }
+    template <typename PayloadT>
+    class ACE_AWAIT_NODISCARD backup : public core::traits::future_traits<backup<PayloadT>> {
+        PayloadT _payload; ///< Owned until moved into the returned local guard.
+        const core::control_block* _block {}; ///< Borrowed during the non-suspending await.
 
-} // end namespace ace::futures
+    public:
+        IMPORT_FUTURE_ENV(backup)
 
-// NOTE: The short aliases ace::backup / ace::insure / ace::emergency are only
-// exposed when ace/ace.h (quick-start header) was included before this file —
-// its ACE_H guard switches aliases on.
+        /**
+         * @brief Own a callback or lazy cleanup task until its local guard is bound.
+         * @tparam ValueT Payload constructor argument type.
+         * @param payload Callback or task forwarded into inline storage.
+         * @throws Any exception from construction of the stored payload.
+         */
+        template <typename ValueT>
+        requires std::constructible_from<PayloadT, ValueT>
+        explicit backup(ValueT&& payload) : _payload(std::forward<ValueT>(payload)) {}
+
+        /// @brief Await commands own their payload uniquely.
+        backup(const backup&) = delete;
+        /// @brief Await commands are consumed directly through co_await.
+        backup(backup&&) = delete;
+        /// @brief Await command assignment is forbidden.
+        backup& operator=(const backup&) = delete;
+        /// @brief Await command move assignment is forbidden.
+        backup& operator=(backup&&) = delete;
+
+        /**
+         * @brief Borrow the awaiting coroutine's lifecycle without retaining its frame.
+         * @param coroutine Enclosing ACE coroutine whose locals own the returned guard.
+         * @return Always @c false, so execution continues immediately.
+         */
+        bool await_suspend(auto coroutine) noexcept {
+            _block = coroutine.promise()._block;
+            return false;
+        }
+
+        /**
+         * @brief Construct an immovable local guard using guaranteed copy elision.
+         * @return Guard whose lifetime is bounded by the enclosing coroutine scope.
+         * @throws std::bad_alloc when an asynchronous callback's execution frame
+         * cannot be reserved. Payload moves may also throw.
+         * @throws std::invalid_argument for a nonlocal guard or empty task payload.
+         */
+        [[nodiscard("keep the backup guard in a local variable")]]
+        detail::backup_guard<PayloadT> await_resume() {
+            return detail::backup_guard<PayloadT>(_block, std::move(_payload));
+        }
+    };
+
+    /// @brief Store a decayed payload type without type-erased callback allocation.
+    template <typename PayloadT>
+    backup(PayloadT&&) -> backup<std::decay_t<PayloadT>>;
+
+} // namespace ace::futures
+
 #ifdef ACE_H
 namespace ace {
-    /// @brief Short alias for @c ace::futures::backup.
-    using backup = futures::backup;
-    /// @brief Short alias for @c ace::futures::insure.
-    using insure = futures::insure;
-    /// @brief Short alias for @c ace::futures::emergency.
-    using emergency = futures::emergency;
+    /// @brief Short name exposed when the quick-start header is included first.
+    using futures::backup;
 }
 #endif
-
-
-//==============================- DEFINITIONS -==================================
-
-inline void ace::core::backup_storage::push(backup_record record) {
-    if (_context) {
-        _context->records.push(std::move(record));
-        return;
-    }
-    backup_storage prepared;
-    auto fire = futures::fire_backups_task_impl({}, &prepared._context);
-    fire.awake();
-    // The local owner rolls back both the frame and any record if node allocation
-    // fails. Only a fully registered stack is published to the calling promise.
-    prepared._context->fire = std::exchange(fire._coroutine, {});
-    prepared._context->records.push(std::move(record));
-    *this = std::move(prepared);
-}
-
-
-template <typename returnT, template <typename> typename promise_rule_t>
-requires ace::core::is_rule<promise_rule_t>
-void ace::core::async<returnT, promise_rule_t>::promise_type::register_backup(ace::core::backup_record record) {
-    // NOTE: A new registration discards the pending one-shot insure
-    if (_flags.insured) {
-        promise_locals::_backups.pop();
-        _flags.insured = false;
-    }
-    _flags.insured_prev = false;
-    promise_locals::_backups.push(std::move(record));
-}
-
-
-template <typename returnT, template <typename> typename promise_rule_t>
-requires ace::core::is_rule<promise_rule_t>
-void ace::core::async<returnT, promise_rule_t>::promise_type::register_insure(ace::core::backup_record record) {
-    register_backup(std::move(record));
-    _flags.insured = true;
-}
-
-
-template <typename returnT, template <typename> typename promise_rule_t>
-requires ace::core::is_rule<promise_rule_t>
-void ace::core::async<returnT, promise_rule_t>::promise_type::fire_backups() {
-    using namespace ace;
-    if (promise_locals::_backups.empty()) [[unlikely]] return;
-    try {
-        task fire(task::coroutine_t::from_address(promise_locals::_backups.release().address()));
-        // NOTE: Attaching the fire task to the coroutine's own runner (the
-        // pool pointer reinterpreted as the runner — pool is the first member)
-        if (auto* rnr = promise_locals::_runner.template as<core::runner>())
-            rnr->attach(std::move(fire));
-        else
-            schedule(std::move(fire));
-    } catch (const std::bad_alloc&) {
-        // NOTE: Never silently drop the registered tasks — report loudly
-        throw std::runtime_error("failed to init backup context. out of memory.");
-    }
-}
 
 #endif // ACE_FUTURE_BACKUP_H

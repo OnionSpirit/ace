@@ -38,8 +38,6 @@
 #include "ace/core/async.h"
 
 
-namespace ace::futures { class reattach; }
-
 namespace ace::core {
 
     namespace detail {
@@ -121,8 +119,8 @@ namespace ace::core {
         std::atomic<std::size_t>         _runnable_load  {};                             ///< Runnable and currently executing nodes.
         std::atomic<std::uint64_t>       _wake_epoch     {};                             ///< Changes whenever work is published to this runner.
         std::atomic<std::uint64_t>*      _activity_epoch {};                             ///< Dispatcher transition notification; null for standalone runners.
-        std::atomic<std::size_t> _parked_cutex_waiters {}; ///< Pins held until local or remote wakeup publishes a node.
-        std::size_t _parked_channels {}; ///< Owner-only count, also inspected by idle reload().
+        std::atomic<std::size_t> _external_registrations {}; ///< External operations holding this runner until publication.
+        std::size_t _retained_operations {}; ///< Owner-only registrations awaiting router retirement on dequeue.
         pull_source                      _pull_source    { pull_source::e_local_pool };  ///< Pool selected for the next fetch.
 
         static thread_local omni_runner current_runner_ptr; ///< Runner active on the current thread (set inside @c run()).
@@ -142,7 +140,7 @@ namespace ace::core {
          * @param t Source runner to move from.
          * @warning Synchronize moves with all producers. Neither runner may be
          * executing or have tasks parked in external routers or services.
-         * Moving a runner with tracked channel/cutex waiters terminates.
+         * Moving a runner with outstanding operation registrations terminates.
          */
         runner(runner &&t) noexcept;
 
@@ -151,7 +149,7 @@ namespace ace::core {
          * @param t Source runner to move from.
          * @warning Synchronize moves with all producers. Neither runner may be
          * executing or have tasks parked in external routers or services.
-         * Moving a runner with tracked channel/cutex waiters terminates.
+         * Moving a runner with outstanding operation registrations terminates.
          * @return Reference to this runner.
          */
         runner &operator=(runner &&t) noexcept;
@@ -164,21 +162,48 @@ namespace ace::core {
         static omni_runner get() { return current_runner_ptr; }
 
         /**
-         * @brief Pin the runner for a channel registration until the owner dequeues it.
+         * @brief Retain an operation's router until its node returns to the owner.
          * @param node Currently executing task. Only its running thread may register it.
+         * @details The operation takes exclusive ownership of the node and must
+         * publish it exactly once through @c resume_operation(). The installed
+         * router remains available for cancellation until the owner dequeues
+         * the node. External publishers must never inspect or retire the router.
+         * The node must keep its original runner until retirement.
          */
-        static void park_channel(omni_node node) noexcept {
-            ++node->_data._coroutine.promise()._runner.as<runner>()->_parked_channels;
-            node->_data._coroutine.promise()._flags.channel_parked = true;
+        static void retain_operation(omni_node node) noexcept {
+            ++node->_data._coroutine.promise()._runner.as<runner>()->_retained_operations;
+            node->_data._coroutine.promise()._flags.retained_operation = true;
         }
 
         /**
-         * @brief Publish a parked node without touching its owner-thread router.
-         * @param node Unique registration removed from the channel under its gate.
-         * @details Cancellation may still call the installed router until dequeue.
+         * @brief Return a retained operation to its owner without retiring its router.
+         * @param node Unique node obtained by completing or canceling the operation.
+         * @details May run on a foreign thread. The caller must synchronize
+         * extraction of the node with concurrent completion and cancellation.
+         * Consumes the node by value; the caller must clear any stored copy.
+         * @throws std::runtime_error if the node or destination queue is invalid.
+         * @throws std::logic_error if the node has no owning runner.
          */
-        static void wake_channel(omni_node node) {
+        static void resume_operation(omni_node node) {
             reattach_impl(node, current_runner_ptr, true);
+        }
+
+        /**
+         * @brief Pin this runner while an external operation owns a suspended node.
+         * @details Call before publishing the registration externally. Its owner
+         * must call @c release_external_operation() after returning the node.
+         */
+        void register_external_operation() noexcept {
+            _external_registrations.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        /**
+         * @brief Release an external registration after publishing its node.
+         * @details May run on a foreign thread. Its release synchronizes with
+         * the idle dispatcher's acquire check before moving or destroying runners.
+         */
+        void release_external_operation() noexcept {
+            _external_registrations.fetch_sub(1, std::memory_order_release);
         }
 
         /**
@@ -325,12 +350,8 @@ namespace ace::core {
          */
         omni_node fetch_task_node();
 
-    private:
-
-        friend class ace::futures::reattach;
-
         /**
-         * @brief Send a bare reattach observer through this runner's queue.
+         * @brief Send an observer node through this runner without moving its owner.
          * @param node Observer owned by the originating runner.
          * @details The destination acknowledges the visit without executing the
          * observer. Its control block can still be cancelled on the origin.
@@ -340,6 +361,29 @@ namespace ace::core {
             node->_data.release_router();
             if (not push_insert_node(node)) std::terminate();
         }
+
+        /**
+         * @brief Transfer a node with a self-contained migration router.
+         * @param node Executing node. Neither caller nor sender may use it after publication.
+         * @param target Destination runner that must outlive the transferred node.
+         * @details Detach the router before publication and release its arena
+         * allocation on the source thread before dropping the source runnable
+         * reference. The destination can resume or destroy the frame immediately.
+         * @warning Only for migration routers whose destruction is independent
+         * of the task, its frame and its awaiters. Retained operations and
+         * user routers with observable retirement must use the regular paths.
+         * @throws std::runtime_error if destination publication fails.
+         */
+        static ACE_INLINE void migrate(omni_node& node, runner* target) {
+            node->_data._coroutine.promise()._runner = target;
+            auto retiring = node->_data._coroutine.promise()._runner_router.reset();
+            target->acquire_runnable();
+            target->publish_counted(node, current_runner_ptr);
+        }
+
+    private:
+
+        friend class dispatcher; // Drain queues before the runner vector starts destruction.
 
         /// @brief Retire every runnable node through its insertion-node pool.
         void discard_queued_tasks() noexcept;
@@ -436,7 +480,7 @@ namespace ace::core {
             }
 
             /**
-             * @brief Propagates roaming, status and router from the inner task.
+             * @brief Forward the inner task's router and roaming policy to its carrier.
              * @param coroutine Carrier's promise accessor.
              * @return Always @c true — the carrier always suspends.
              */
@@ -505,7 +549,7 @@ namespace ace::core {
         public:
 
             /**
-             * @brief Propagates roaming, status and router from the automaton.
+             * @brief Forward the automaton's router and roaming policy to its carrier.
              * @param coroutine Carrier's promise accessor.
              * @return Always @c true — the carrier always suspends.
              */
@@ -525,7 +569,7 @@ namespace ace::core {
          * @brief Returns task node into source @c runner
          * @param node Task node to be reattached into @c runner
          * @param local_runner_ptr Runner that requests reattach operation
-         * @param keep_router Preserve a new task’s router or defer channel retirement until dequeue.
+         * @param keep_router Preserve a new task's router or retire a retained operation on owner dequeue.
          */
         static void reattach_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router = false);
 
@@ -554,9 +598,9 @@ namespace ace::core {
     inline runner& runner::operator=(runner &&t) noexcept {
         if (this == &t) return *this;
         // A registered waiter retains the runner's address outside these queues.
-        if (_parked_channels != 0 or t._parked_channels != 0 or
-            _parked_cutex_waiters.load(std::memory_order_acquire) != 0 or
-            t._parked_cutex_waiters.load(std::memory_order_acquire) != 0)
+        if (_retained_operations != 0 or t._retained_operations != 0 or
+            _external_registrations.load(std::memory_order_acquire) != 0 or
+            t._external_registrations.load(std::memory_order_acquire) != 0)
             std::terminate();
         discard_queued_tasks();
         this->_pool = std::move(t._pool);
@@ -740,11 +784,14 @@ namespace ace::core {
         new_task._coroutine.promise()._runner = this;
         if (insert_node_ptr new_node = capture_insert_node()) {
             try {
-                if constexpr (std::is_void_v<async_return_t>)
-                    new_node->_data = std::move(new_task);
-                else
+                if constexpr (std::is_void_v<async_return_t>) {
+                    // The pool reconstructs a fresh empty task on release. Transfer
+                    // its only owning field without retiring an empty destination.
+                    std::swap(new_node->_data._coroutine, new_task._coroutine);
+                } else {
                     new_node->_data = carrier(std::move(new_task));
-                new_node->_data._coroutine.promise()._runner = this;
+                    new_node->_data._coroutine.promise()._runner = this;
+                }
                 // The task was validated on entry and its destination is known.
                 // A manually started task may already own a router.
                 acquire_runnable();
@@ -766,11 +813,14 @@ namespace ace::core {
         new_task._coroutine.promise()._runner = this;
         if (insert_node_ptr new_node = capture_insert_node()) {
             try {
-                if constexpr (std::is_void_v<async_return_t>)
-                    new_node->_data = std::move(new_task);
-                else
+                if constexpr (std::is_void_v<async_return_t>) {
+                    // The pool reconstructs a fresh empty task on release. Transfer
+                    // its only owning field without retiring an empty destination.
+                    std::swap(new_node->_data._coroutine, new_task._coroutine);
+                } else {
                     new_node->_data = carrier(std::move(new_task));
-                new_node->_data._coroutine.promise()._runner = this;
+                    new_node->_data._coroutine.promise()._runner = this;
+                }
                 // Initial publication is not a wakeup. A manually started task may already be waiting.
                 omni_node node(new_node);
                 reattach_front_impl(node, current_runner_ptr, true);
@@ -799,16 +849,16 @@ namespace ace::core {
             head->_data.prefetch();
 
         auto& promise = task_unit->_data._coroutine.promise();
-        if (promise._flags.observer_visit and promise._runner.as<runner>() != this) [[unlikely]] {
+        if (promise._flags.visit_only and promise._runner.as<runner>() != this) [[unlikely]] {
             // Cancellation may be running on the origin. Do not inspect status
             // or release its router here. Only the queue node changes hands.
             reattach_impl(task_unit, current_runner_ptr, true);
             release_runnable();
             return true;
         }
-        if (promise._flags.channel_parked) {
-            promise._flags.channel_parked = false;
-            --_parked_channels;
+        if (promise._flags.retained_operation) {
+            promise._flags.retained_operation = false;
+            --_retained_operations;
             task_unit->_data.release_router();
         }
         // NOTE: Proceeding async

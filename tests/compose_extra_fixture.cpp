@@ -1,5 +1,6 @@
 #include <concepts>
 #include <optional>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -683,6 +684,102 @@ TEST_F(compose_extra_fixture, pipe_cancellation_releases_suspended_responder) {
     drain();
     EXPECT_EQ(destroyed, 1);
     EXPECT_FALSE(completed);
+}
+
+ace::async<int> failing_composed_child(ace::bus<int>& gate, bool suspended) {
+    if (suspended) (void)co_await gate.pull();
+    throw std::runtime_error("composed child failure");
+    co_return 42;
+}
+
+// Exceptions from coroutine bodies reach composition callers and detach parked siblings.
+TEST_F(compose_extra_fixture, nested_coroutine_failure_reaches_composition_caller) {
+    for (bool suspended : {false, true}) {
+        for (int mode = 0; mode < 4; ++mode) {
+            SCOPED_TRACE(suspended);
+            SCOPED_TRACE(mode);
+            ace::bus<int> gate, first, second;
+            int caught = 0;
+            bool normal_return = false;
+            bool continued = false;
+            auto operation = [&]() -> ace::task {
+                try {
+                    if (mode == 0)
+                        (void)co_await (failing_composed_child(gate, suspended) and first.pull());
+                    if (mode == 1)
+                        (void)co_await (failing_composed_child(gate, suspended) or first.pull());
+                    if (mode == 2)
+                        (void)co_await (failing_composed_child(gate, suspended) and first.pull() and second.pull());
+                    if (mode == 3)
+                        (void)co_await (failing_composed_child(gate, suspended) or first.pull() or second.pull());
+                    normal_return = true;
+                } catch (const std::runtime_error& error) {
+                    EXPECT_STREQ("composed child failure", error.what());
+                    ++caught;
+                }
+                continued = true;
+            };
+            auto parent = operation();
+            auto state = parent.observe();
+            runner.attach(std::move(parent));
+            drain();
+            if (suspended) {
+                EXPECT_EQ(0, caught);
+                gate << 9;
+                drain();
+            }
+            EXPECT_EQ(1, caught);
+            EXPECT_FALSE(normal_return);
+            EXPECT_TRUE(continued);
+            EXPECT_TRUE(state.finished());
+            // Cancel a stranded caller before destroying its channels if this regression fails.
+            if (not state.done()) state.cancel();
+            drain();
+            first << 17;
+            second << 23;
+            drain();
+            EXPECT_FALSE(first.empty());
+            EXPECT_FALSE(second.empty());
+            EXPECT_EQ(1, caught);
+        }
+    }
+}
+
+// A coroutine failure in a pipe reaches its caller without invoking the downstream callable.
+TEST_F(compose_extra_fixture, nested_coroutine_failure_skips_pipe_callable) {
+    for (bool suspended : {false, true}) {
+        SCOPED_TRACE(suspended);
+        ace::bus<int> gate;
+        int caught = 0;
+        int calls = 0;
+        bool continued = false;
+        auto operation = [&]() -> ace::task {
+            try {
+                (void)co_await (failing_composed_child(gate, suspended) >> [&](int value) {
+                    ++calls;
+                    return value + 1;
+                });
+            } catch (const std::runtime_error& error) {
+                EXPECT_STREQ("composed child failure", error.what());
+                ++caught;
+            }
+            continued = true;
+        };
+        auto parent = operation();
+        auto state = parent.observe();
+        runner.attach(std::move(parent));
+        drain();
+        if (suspended) {
+            gate << 9;
+            drain();
+        }
+        EXPECT_EQ(1, caught);
+        EXPECT_EQ(0, calls);
+        EXPECT_TRUE(continued);
+        EXPECT_TRUE(state.finished());
+        if (not state.done()) state.cancel();
+        drain();
+    }
 }
 
 } // namespace

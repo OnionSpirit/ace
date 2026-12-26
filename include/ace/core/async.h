@@ -38,10 +38,8 @@
 #include <stdexcept>
 #include <cstring>
 #include <expected>
-#include <iostream>
-#include <functional>
-#include <list>
-#include <stack>
+#include <cstdio>
+#include <exception>
 #include <variant>
 
 #include <nukes/dynamic/regular_queue.h>
@@ -62,6 +60,17 @@ namespace ace::core {
     struct runner;
 
     namespace detail {
+        /**
+         * @brief Consume the failure on the direct await path.
+         * @param slot Exception captured by the child promise.
+         * @throws The captured exception or std::logic_error on a second attempt.
+         */
+        [[noreturn, gnu::cold, gnu::noinline]] inline void rethrow_failure(std::exception_ptr& slot) {
+            if (auto failure = std::exchange(slot, {}))
+                std::rethrow_exception(failure);
+            throw std::logic_error("async failure already consumed");
+        }
+
         /// @brief Active while forced teardown prevents suspended code from releasing guards.
         inline thread_local const control_block* unwinding_suspended_frame = nullptr;
 
@@ -94,68 +103,6 @@ namespace ace::core {
             unwinding_suspended_frame = previous;
         }
     }
-
-    /// @brief Forward declaration — full definition at the bottom of this header.
-    struct backup_record;
-
-    /// @brief Arena-backed storage for backup stack nodes.
-    using backup_list = std::list<backup_record, arena_allocator<backup_record>>;
-    /// @brief LIFO records owned by a reserved backup execution frame.
-    using backup_stack = std::stack<backup_record, backup_list>;
-
-    /**
-     * @brief Lazy owner of backup records and their reserved execution frame.
-     * @details Empty promises allocate no backup storage. The first push reserves
-     * the fire task before publishing a record, so cancellation does not allocate
-     * another coroutine frame. Removing the last record releases that reservation.
-     * The allocating push operation is defined in @c <ace/futures/backup.h>.
-     */
-    class backup_storage {
-    public:
-        /// @brief Frame-local records and the reserved task handle.
-        struct context;
-
-    private:
-        context* _context { nullptr }; ///< Records live inside their reserved frame.
-
-    public:
-        /// @brief Create empty storage without allocating.
-        backup_storage() noexcept = default;
-        /// @brief Discard registered records and release any reserved frame.
-        ~backup_storage();
-        /// @brief Transfer the reserved frame, leaving the source empty.
-        backup_storage(backup_storage&& other) noexcept
-            : _context(std::exchange(other._context, nullptr)) {}
-        /// @brief Discard current records and adopt the source reservation.
-        backup_storage& operator=(backup_storage&& other) noexcept;
-        /// @brief Storage ownership cannot be copied.
-        backup_storage(const backup_storage&) = delete;
-        /// @brief Storage ownership cannot be copied.
-        backup_storage& operator=(const backup_storage&) = delete;
-
-        /// @brief Whether any backup record is registered.
-        [[nodiscard]] bool empty() const noexcept { return _context == nullptr; }
-        /// @brief Number of registered records.
-        [[nodiscard]] std::size_t size() const noexcept;
-        /// @brief Access the most recently registered record; requires nonempty storage.
-        backup_record& top() noexcept;
-        /// @brief Remove the newest record, releasing an empty reserved frame.
-        void pop() noexcept;
-        /**
-         * @brief Append a record, reserving execution storage on the first push.
-         * @param record Payload transferred into this stack.
-         * @throws std::bad_alloc if the reservation or record node cannot be allocated.
-         */
-        void push(backup_record record);
-        /// @brief Discard all records and release their reserved frame.
-        void clear() noexcept;
-        /**
-         * @brief Transfer the reserved frame and all records to an owning task.
-         * @return Type-erased coroutine handle; the caller must adopt ownership.
-         * @warning Requires nonempty storage. This stack is empty after the call.
-         */
-        std::coroutine_handle<> release() noexcept;
-    };
 
     /**
      * @brief Core coroutine async type.
@@ -202,13 +149,6 @@ namespace ace::core {
 
         coroutine_t _coroutine; ///< Underlying coroutine handle.  Null after move.
 
-        /// @brief Borrowed outer flags, valid while the parent awaits this coroutine.
-        promise_flags*         _outer_flags { nullptr };
-        /// @brief Pointer to the outer coroutine's router slot, captured by @c setup_outer().
-        runner_router_slot_t*  _outer_router  { nullptr };
-        /// @brief A non-null block denotes a complete outer binding, including flags and router.
-        control_block*         _outer_block   { nullptr };
-
         /// @brief Helper to get active runner pool ptr or @c nullptr
         /// if @c async<...> is constructed out of runner context
         static runner_pool_t* get_current_pool() noexcept;
@@ -227,11 +167,9 @@ namespace ace::core {
 
         /**
          * @brief Release the previous coroutine and take ownership of the source.
-         * @details Releases waiters, cancels the active router, fires pending
-         * backups and releases the owner reference exactly as destruction does.
+         * @details Cancels an incomplete frame, wakes waiters and releases the owner reference exactly as destruction does.
          * Observers can keep the previous frame alive until their final release.
-         * Self-move is a no-op. Outer await bindings belong to this awaitable
-         * object and are retained, just as they are during ordinary assignment.
+         * Self-move is a no-op.
          * @param ctx Source async; emptied unless it is @c *this.
          * @return Reference to @c *this.
          */
@@ -273,66 +211,68 @@ namespace ace::core {
         explicit operator bool() const { return is_exist(); }
 
         /**
-         * @brief Forward the lifecycle, roaming policy and active router to the awaiting frame.
-         * @details An unbound async has no parent to update. The parent stays suspended
-         * while these fields are updated and retains its other policy flags.
+         * @brief Forward scheduling state without retaining any parent pointers.
+         * @param flags Parent scheduling policy. Only roaming propagates.
+         * @param router Parent slot receiving the unique router owner.
+         * @details Completion belongs to this coroutine alone. The parent may
+         * catch a failure in await_resume() and successfully continue.
          */
-        void propagate() {
-            if (not _outer_block) return;
-            // Only roaming propagates. The other flags belong to the outer frame.
-            _outer_flags->roaming = _coroutine.promise()._flags.roaming;
-            // NOTE: Storing local value of status into outer
-            _outer_block->_status = _coroutine.promise().status();
-            // NOTE: Transfer only the arena owner. The router may still borrow the inner awaiter.
-            _outer_router->forward_from(_coroutine.promise()._runner_router);
+        void propagate(promise_flags& flags, runner_router_slot_t& router) noexcept {
+            flags.roaming = _coroutine.promise()._flags.roaming;
+            router.forward_from(_coroutine.promise()._runner_router);
         }
 
         /**
-         * @brief Bind the awaiting frame once for subsequent suspensions.
-         * @param outer Handle to the parent, which must outlive the nested await.
-         * @details All three references are borrowed together. The control block
-         * marks a complete binding and is checked by @c propagate().
+         * @brief Resume a nested awaitable and forward its active router.
+         * @param parent Only the caller performing this poll may receive the router.
+         * @return True if the caller may resume and extract the result.
          */
-        void setup_outer(auto& outer) {
-            if (_outer_block) return;
-            _outer_flags = &outer.promise()._flags;
-            _outer_router = &outer.promise()._runner_router;
-            _outer_block = outer.promise()._block;
-        }
+        bool poll(traits::poll_context& parent) override;
 
         /**
-         * @brief Wake waiters and release the owning reference.
-         * @details Pending cleanup is scheduled before dropping ownership.
-         * An outstanding observer can keep the frame and suspended locals
-         * alive until its own reference is released.
+         * @brief Cancel incomplete work before releasing the owning reference.
+         * @details Observers see cancellation immediately. Suspended locals live
+         * until the last reference, including any outstanding I/O, is released.
+         * Report only failures that never reached a direct awaiting caller.
          */
-        ~async() override {
-            if (_coroutine) {
-                release_waiters();
-                // NOTE: Canceling task if it is destructed incomplete
-                if (_coroutine.promise()._runner_router) {
-                    _coroutine.promise()._runner_router->cancel();
-                    _coroutine.promise()._runner_router.release();
-                }
-                // NOTE: Firing backup callbacks for coroutines that did not reach
-                // co_return.  Unhandled exceptions fire only when _flags.emergency is set.
-                const promise_lifecycle final_status = _coroutine.promise().status();
-                if (final_status not_eq e_finished and (final_status not_eq e_failed or _coroutine.promise()._flags.emergency))
-                    _coroutine.promise().fire_backups();
-                // NOTE: Destroying stack only if it is become untracked
-                if (control_block::untrack(_coroutine.promise()._block))
-                    detail::destroy_frame(_coroutine);
+        ACE_INLINE ~async() override {
+            if (not _coroutine) return;
+            auto& promise = _coroutine.promise();
+            const auto state = promise.status();
+            if (state != e_finished) [[unlikely]]
+                retire_unfinished(state);
+            if constexpr (is_spawnable_rule<promise_rule_t>) {
+                if (promise._waiters) [[unlikely]]
+                    release_waiters();
             }
-        };
+            if (promise._runner_router) [[unlikely]] {
+                promise._runner_router->cancel();
+                promise._runner_router.release();
+            }
+            if (control_block::untrack(promise._block))
+                detail::destroy_frame(_coroutine);
+        }
 
+    private:
+        /**
+         * @brief Separate cancellation and unconsumed diagnostics from normal completion.
+         * @param state Lifecycle immediately before the owner gives up its frame.
+         */
+        [[gnu::noinline]] void retire_unfinished(promise_lifecycle state) noexcept {
+            auto& promise = _coroutine.promise();
+            if (state != e_failed) promise.status(e_canceled);
+            else if (promise._exception) std::fputs("Unhandled exception.\n", stderr);
+        }
+
+    public:
         /**
          * @brief Release the currently-held future and clear the busy-future pointer.
-         * @details Called by the runner before resuming a async that was
+         * @details Called by the runner before resuming an async that was
          * previously forwarded by a router.
          */
         void release_future() {
             _coroutine.promise()._runner_router.release();
-            _coroutine.promise()._busy_future = nullptr;
+            _coroutine.promise()._pending_poll = nullptr;
         }
 
         /**
@@ -350,13 +290,7 @@ namespace ace::core {
          * and no router is currently installed in the @c _runner_router slot.
          * @return @c true if the runner may resume this async.
          */
-        bool is_resumable() {
-            if (not _coroutine) return false;
-            // An eager operation may still hold its initial router when first
-            // awaited. Route it before retrying the operation, never after commit.
-            if (_coroutine.promise()._runner_router) return false;
-            return not _coroutine.promise()._busy_future or _coroutine.promise()._busy_future->await_ready();
-        }
+        bool is_resumable();
 
         /**
          * @brief Create a @c control_block_handle that allows external
@@ -433,8 +367,7 @@ namespace ace::core {
             runner_router_slot_t   _runner_router {};        ///< Arena-backed router owner.  Set by the awaited future; read by the runner.
             omni_runner            _runner {nullptr};     ///< Pointer to the owning runner's MPSC task queue.  Set by @c runner::attach().
             [[no_unique_address]] self_router_storage _self_router; ///< Per-frame state for custom routers only.
-            /// @brief Arena-backed backup callbacks executed in LIFO order on cancel.
-            backup_storage _backups {};
+            std::exception_ptr _exception {}; ///< Failure awaiting consumption by a direct caller.
         };
 
         /**
@@ -492,7 +425,7 @@ namespace ace::core {
          *  | @c _runner_router | @c runner_router_slot_t | Owning pointer to the active router. |
          *  | @c _runner | @c omni_runner | Pointer to the owning runner / runner pool. |
          *  | @c _self_router | @c self_router_storage | Custom router, empty for built-in rules. |
-         *  | @c _backups | @c backup_storage | Cancellation and exception callbacks. |
+         *  | @c _exception | @c std::exception_ptr | Original failure, consumed by direct await. |
          *  | @c _waiters | @c shared_ptr<runner_pool_t> | Queue of asyncs waiting for this one to finish (lazy / automaton). |
          *  | @c _yield_waiter | @c omni_node | Waiter to wake on the next @c co_yield value (automaton). |
          */
@@ -528,23 +461,14 @@ namespace ace::core {
             }
 
             /**
-             * @brief Called by the coroutine machinery when an exception
-             *        escapes the coroutine body.
-             * @details Sets status to @c e_failed and prints the error.
+             * @brief Capture the failure after unwinding the coroutine body.
+             * @details The runtime performs final suspension. A direct await
+             * rethrows inside the caller, outside the scheduler's noexcept poll.
              */
-            void unhandled_exception() {
+            void unhandled_exception() noexcept {
+                promise_locals::_exception = std::current_exception();
                 status(e_failed);
-                interrupt("Unhandled exception.");
             }
-
-            /**
-             * @brief Print an error message and call @c final_suspend().
-             * @param str  Error message.
-             */
-            void interrupt(const std::string_view &&str) const {
-                std::cerr << str << std::endl;
-                final_suspend();
-            };
 
             /**
              * @brief C++20 protocol — construct the return object.
@@ -598,72 +522,6 @@ namespace ace::core {
                 .redirect = [](control_block* block, void* node) noexcept { return router_for(block).redirect(node); },
             };
 
-        public:
-            // -----------------------------------------------------------------------
-            // Backup / insure callbacks (fire-and-forget safety net on cancel)
-            // -----------------------------------------------------------------------
-
-            /**
-             * @brief Register a permanent backup callback.
-             * @details A pending one-shot insure (flag @c _flags.insured) is discarded
-             * first, then the new record is appended.  The record is executed on
-             * cancel together with all other backups, in reverse registration order.
-             * @param record  Backup payload (callable or task).
-             * @note Defined in <ace/futures/backup.h> — the record type is only
-             * complete there.
-             */
-            void register_backup(backup_record record);
-
-            /**
-             * @brief Register a one-shot insure callback.
-             * @details Same as @c register_backup, but arms the @c _flags.insured flag:
-             * the record protects exactly the next co_await / co_yield operation
-             * and is removed once that operation completes.
-             * @param record  Backup payload (callable or task).
-             * @note Defined in <ace/futures/backup.h>.
-             */
-            void register_insure(backup_record record);
-
-            /**
-             * @brief Called at the start of every co_await operation.
-             * @details Removes an armed insure when the operation it protected
-             * completed synchronously (without suspending): the snapshot
-             * @c _flags.insured_prev tells that the flag was already set when the
-             * previous operation started, so the current one is a fresh op and
-             * the protected one is done.
-             */
-            void begin_op() {
-                // Avoid rewriting the shared flag byte on awaits without an insure record.
-                if (not _flags.insured) return;
-                if (_flags.insured_prev) {
-                    promise_locals::_backups.pop();
-                    _flags.insured = false;
-                }
-                _flags.insured_prev = _flags.insured;
-            }
-
-            /**
-             * @brief Called when the coroutine resumes past a suspension point.
-             * @details The suspended operation was passed successfully, so an
-             * armed insure (protecting it) is removed.
-             */
-            void pass_op() {
-                if (_flags.insured) {
-                    promise_locals::_backups.pop();
-                    _flags.insured = false;
-                    _flags.insured_prev = false;
-                }
-            }
-
-            /**
-             * @brief Fire all registered backup callbacks in reverse order.
-             * @details Moves the records into a fire task scheduled on the owning
-             * runner (or the dispatcher when no runner is assigned).  Defined in
-             * <ace/futures/backup.h> — a TU that cancels or destroys coroutines
-             * must include it (via ace/ace.h).
-             */
-            void fire_backups();
-
         };
 
         // -----------------------------------------------------------------------
@@ -679,7 +537,15 @@ namespace ace::core {
          * @return @c true if the outer coroutine should not suspend.
          * @throws std::invalid_argument if the async has no coroutine frame.
          */
-        bool await_ready() override {
+        bool await_ready() override { return drive(); }
+
+    private:
+        /**
+         * @brief Advance a ready coroutine from either entry to the await protocol.
+         * @return True when the result can be consumed without another suspension.
+         * @throws std::invalid_argument if the coroutine has no frame.
+         */
+        ACE_INLINE bool drive() {
             if (not _coroutine) throw std::invalid_argument("cannot await an empty async");
             if (_coroutine.done()) return true;
             if (_coroutine.promise().status() == e_canceled) return true;
@@ -690,26 +556,21 @@ namespace ace::core {
             }
             if (is_resumable()) {
                 release_future();
-                _coroutine.promise().pass_op();
                 // Only the outer node is routed. Refresh its nested task before
                 // user code can query the runner or spawn work on it.
                 if (auto* active = get_current_pool()) _coroutine.promise()._runner = active;
                 _coroutine.resume();
-                propagate();
                 return _coroutine.done();
             }
-            // A reattached busy future may have lost the race for its slot.
-            // Forward a newly installed router even when no code resumed.
-            if (_coroutine.promise()._runner_router) propagate();
             return false;
         }
 
+    public:
         /**
          * @brief C++20 awaitable protocol — suspend the outer coroutine.
          * @details Copies the runner pool pointer from the outer promise (in
-         * case it was null), captures outer status references via
-         * @c setup_outer(), and propagates the inner promise's status back to
-         * the outer coroutine.
+         * case it was null), borrows its scheduling state and
+         * forwards the active router without changing the parent lifecycle.
          * @tparam promiseT  Promise type of the outer coroutine.
          * @param outer      Handle to the outer (calling) coroutine.
          * @return Always @c true — the outer coroutine suspends and is resumed
@@ -719,20 +580,24 @@ namespace ace::core {
         bool await_suspend(std::coroutine_handle<promiseT> outer) {
             // NOTE: Secure if _runner is null
             _coroutine.promise()._runner = outer.promise()._runner;
-            setup_outer(outer);
-            propagate();
+            propagate(outer.promise()._flags, outer.promise()._runner_router);
             return true;
         }
 
         /**
-         * @brief C++20 awaitable protocol — extract the return value.
-         * @return The value stored in @c promise_type::_return_value, or
-         *         nothing for @c void coroutines.
+         * @brief Consume the result of a direct await.
+         * @return The stored result, or nothing for a void coroutine.
+         * @throws The original exception if the coroutine failed.
+         * @throws std::logic_error if a failure has already been consumed.
+         * @warning Only one caller may consume the result. Observer joins use
+         * the terminal status independently and never take this exception.
          */
         returnT await_resume() {
-            if constexpr (requires(promise_type promise_t) { promise_t._return_value; })
-                return std::forward<returnT>(_coroutine.promise()._return_value);
-            else return;
+            auto& promise = _coroutine.promise();
+            if (promise.status() == e_failed) [[unlikely]]
+                detail::rethrow_failure(promise._exception);
+            if constexpr (requires { promise._return_value; })
+                return std::forward<returnT>(promise._return_value);
         }
 
         // -----------------------------------------------------------------------
@@ -764,7 +629,6 @@ namespace ace::core {
             // NOTE: Releasing future and resume async
             if (is_ready) {
                 release_future();
-                _coroutine.promise().pass_op();
                 _coroutine.resume();
             }
             // NOTE: For user provided touch result ptr
@@ -777,65 +641,39 @@ namespace ace::core {
 
     };
 
-    /**
-     * @brief One entry in the coroutine's backup callback list.
-     * @details The payload is either a synchronous callable or a lazy
-     * @c ace::task.  Tasks are co_awaited to completion when fired; callables
-     * are invoked directly.  Records execute in reverse registration order.
-     */
-    struct backup_record {
-        /// @brief Payload: index 0 — callable, index 1 — task.
-        std::variant<std::function<void()>, async<>> _payload {};
+    /// @brief Non-owning scheduling state passed only for one readiness check.
+    struct traits::poll_context {
+        promise_flags& flags; ///< Scheduling policy of the current caller.
+        async<>::runner_router_slot_t& router; ///< Slot accepting the next active router.
     };
 
-    /**
-     * @brief Backup records held directly in their preallocated execution frame.
-     * @details The storage owns @c fire until firing transfers the handle to a task.
-     * The raw handle has no destructor, so the frame never owns itself.
-     */
-    struct backup_storage::context {
-        backup_stack records; ///< Records owned directly by the execution frame.
-        std::coroutine_handle<> fire {}; ///< Non-owning self handle, adopted on fire.
-    };
-
-    inline backup_storage::~backup_storage() { clear(); }
-
-    inline backup_storage& backup_storage::operator=(backup_storage&& other) noexcept {
-        if (this == &other) return *this;
-        clear();
-        _context = std::exchange(other._context, nullptr);
-        return *this;
+    template<typename returnT, template<typename> typename rule>
+    requires is_rule<rule>
+    ACE_INLINE bool async<returnT, rule>::is_resumable() {
+        if (not _coroutine) return false;
+        auto& promise = _coroutine.promise();
+        // An eager operation may still own its initial router. Route it before retrying.
+        if (promise._runner_router) return false;
+        if (not promise._pending_poll) return true;
+        traits::poll_context context {promise._flags, promise._runner_router};
+        return promise._pending_poll->poll(context);
     }
 
-    inline std::size_t backup_storage::size() const noexcept {
-        return _context ? _context->records.size() : 0;
-    }
-
-    inline backup_record& backup_storage::top() noexcept {
-        return _context->records.top();
-    }
-
-    inline void backup_storage::pop() noexcept {
-        _context->records.pop();
-        if (_context->records.empty()) clear();
-    }
-
-    inline void backup_storage::clear() noexcept {
-        if (not _context) return;
-        const auto frame = release();
-        // A reserved executor is suspended before processing any record. It has
-        // no router, observers or waiters requiring the normal async teardown.
-        auto* block = control_block::get_block_from_address(frame.address());
-        if (control_block::untrack(block)) detail::destroy_frame(frame);
-    }
-
-    inline std::coroutine_handle<> backup_storage::release() noexcept {
-        return std::exchange(_context, nullptr)->fire;
+    template<typename returnT, template<typename> typename rule>
+    requires is_rule<rule>
+    bool async<returnT, rule>::poll(traits::poll_context& parent) {
+        const bool ready = drive();
+        // A reattached operation may install a new router even without resuming.
+        propagate(parent.flags, parent.router);
+        return ready;
     }
 
 }
 
 namespace ace {
+
+    /// @brief Public lifecycle state of an ACE coroutine.
+    using core::promise_lifecycle;
 
     /**
      * @brief Generic coroutine type — lazy by default (suspends at creation).
@@ -856,7 +694,7 @@ namespace ace {
     using promise = core::async<returnT, core::eager_rule>;
 
     /**
-     * @brief Lazy generator type — eager start with @c co_yield support.
+     * @brief Lazy coroutine with @c co_yield support.
      * @tparam returnT  Value type produced by @c co_yield / @c co_return.
      */
     // NOTE: Type alias for lazy generators

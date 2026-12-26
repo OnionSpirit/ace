@@ -384,29 +384,78 @@ of `ace::core::traits::promise_router_handle` for join, cancellation and yield.
 Built-in routers are reconstructed on demand from the frame address.
 Each custom router is constructed once from its coroutine handle and retains
 its state across observations, even after the owning async goes away.
-The promise stores its scheduling and backup flags in `_flags`. Prefer the
-`ace::roaming`, `ace::polling` and `ace::emergency` commands to change policy.
+The promise stores its scheduling policy in `_flags`. Use `ace::roaming` and
+`ace::polling` to change it. A nested await borrows the current caller's
+routing state during suspension and polling. It never keeps the previous
+caller's address or copies the child's terminal status into its parent.
 
 Rebuild all translation units and the entry library together after this layout
-change. The redundant `promise_type::_locals` member was removed. Extensions
-that used `handle.promise()._locals._runner` should use
+change. Extensions that used `handle.promise()._locals._runner` should use
 `handle.promise()._runner` or access the inherited `promise_locals` base.
-The first `backup` or `insure` reserves a cleanup task so cancellation does
-not need to allocate its frame from an exhausted arena.
+
+### Exceptions and direct awaits
+
+A direct `co_await` of an `ace::async<T>` or `ace::promise<T>` rethrows
+the original exception in the caller, including failures before suspension.
+Handle it with ordinary C++ exception handling.
+
+```cpp
+ace::async<int> read_value() {
+    throw std::runtime_error("unavailable");
+    co_return 42;
+}
+
+ace::task consume() {
+    try {
+        int value = co_await read_value();
+        (void)value;
+    } catch (const std::runtime_error& error) {
+        std::cerr << error.what() << '\n';
+    }
+}
+```
+
+Include `<iostream>` and `<stdexcept>` for this example. The first direct
+await consumes the exception. Awaiting the same failed object again throws
+`std::logic_error`. An unconsumed failure is reported when the owner is
+released. A spawned task's `join()` keeps its existing status contract.
+It returns `false` or an empty optional on failure.
 
 ### Cleanup and frame lifetime
 
-`co_await ace::backup(payload)` registers a callback or task until the
-coroutine finishes. Registrations survive the scope that created them.
-Cancellation schedules cleanup even if another observer keeps the suspended
-frame alive. Dropping an incomplete owner also schedules cleanup. Records run
-in reverse order, and each task finishes before the next record starts.
-Keep captured resources alive through cleanup.
+Keep the result of `co_await ace::backup(payload)` in a local variable.
+A discarded result immediately leaves scope and protects no later operation.
 
-Use `ace::insure` to protect one await or yield. A local scope guard has
-different timing. An exception unwinds local variables before the coroutine
-marks the operation as failed. Use `ace::emergency(false)` to disable backup
-delivery on unhandled exceptions for that coroutine.
+```cpp
+ace::task update(bool& rolled_back) {
+    auto guard = co_await ace::backup([&rolled_back](ace::promise_lifecycle status) {
+        rolled_back = status == ace::promise_lifecycle::e_canceled;
+    });
+    co_await ace::suspend{};
+    guard.detach();
+}
+```
+
+The guard is immovable and borrows its frame without adding a reference.
+Canceling or dropping an incomplete task makes it terminal. Cleanup runs
+when the last reference releases the frame, possibly on another thread.
+Outstanding I/O or observers can delay that release. Keep borrowed data alive
+until cleanup completes. Successful scope exit, exception unwinding and
+`detach()` suppress the callback. Use a scope or `detach()` to protect one
+operation. The previous `insure`, `emergency` and `emergency_default` APIs
+have been removed.
+
+Synchronous callbacks execute in reverse construction order. They may take
+no argument or the cancellation status. A throwing callback is reported to
+stderr and the remaining guards still run. A lazy `ace::task` or a callable
+returning one is scheduled independently. A coroutine callable's closure is
+kept alive through completion. Binding reserves the wrapper frame. The
+callback creates its own coroutine frame when the wrapper runs. Failure
+to publish a task during destruction terminates the process.
+There is no ordering guarantee between asynchronous completions. Drive
+`ace::run()` after the final release to execute scheduled cleanup. Dispatcher
+shutdown discards leftover work without running new coroutine bodies.
+Calling `ace::run()` during shutdown throws `std::logic_error`.
 
 ```mermaid
 sequenceDiagram

@@ -2,6 +2,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -604,4 +606,37 @@ TEST_F(dispatcher_fixture, nested_migration_after_idle) {
         EXPECT_EQ(17, completed);
         EXPECT_TRUE(ace::empty());
     }
+}
+
+// Shutdown may publish cleanup to a different queue while discarding a suspended owner.
+TEST_F(dispatcher_fixture, shutdown_discards_queued_cleanup_before_runner_destruction) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT({
+        ace::cfg::g_config._runners_amount = 2;
+        if (not ace::reload()) std::_Exit(1);
+        std::vector<ace::core::runner*> owners(2);
+        ace::schedule(report_runner(owners, 0));
+        ace::schedule(report_runner(owners, 1));
+        ace::run();
+        if (owners[0] == owners[1]) std::_Exit(2);
+        auto guarded = []() -> ace::task {
+            auto mark = co_await ace::backup([] {
+                try {
+                    // The discarded node is still counted. Reentry here would
+                    // wait for its own destruction and restart stopped workers.
+                    ace::run();
+                } catch (const std::logic_error&) {
+                    std::fputs("owner released\n", stderr);
+                }
+            });
+            auto cleanup = co_await ace::backup(simple_dispatched());
+            co_await ace::suspend{};
+        };
+        auto task = guarded();
+        task.awake();
+        // Queue the suspended frame on the last runner, leaving the first idle.
+        // Normal exit invokes the dispatcher destructor without another run().
+        ace::schedule(std::move(task), std::max(owners[0], owners[1]));
+        std::exit(0);
+    }, ::testing::ExitedWithCode(0), "owner released");
 }

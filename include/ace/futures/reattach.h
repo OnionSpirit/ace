@@ -48,6 +48,9 @@ namespace ace::futures {
 
         IMPORT_FUTURE_ENV(reattach)
 
+        /// @brief A bare composition operand visits the target and completes on its owner.
+        using visit_only_operand = reattach;
+
         /// @brief Default construction is forbidden — a target runner is required.
         reattach() = delete;
         /// @brief Copying a reattach command is forbidden.
@@ -122,23 +125,18 @@ struct ACE_FUTURE_REATTACH_SPACE reattach_router : runner_router {
      * @param node Task node being migrated.
      * @return True after the destination takes ownership.
      * @throws std::runtime_error If the target rejects a regular migration.
-     * @warning Retiring the slot destroys this router before publication.
+     * @warning The migration path detaches this router before publication
+     * and destroys it on the source thread. Its destructor must never access
+     * the frame, which can already have been destroyed by the destination.
      */
     bool redirect(omni_node node) override {
-        if (node->_data._coroutine.promise()._flags.observer_visit) {
+        if (node->_data._coroutine.promise()._flags.visit_only) {
             // No user continuation runs on the target for a bare composition
             // operand. Keep cancellation and completion on the parent runner.
             target_runner->visit(node);
             return true;
         }
-        // The executing runner has already validated this node. Unlike a
-        // declined custom redirect, this router knows its destination and
-        // cannot install a replacement during destruction.
-        auto* target = target_runner;
-        node->_data._coroutine.promise()._runner = target;
-        node->_data.release_router();
-        target->acquire_runnable();
-        target->publish_counted(node, core::runner::get());
+        core::runner::migrate(node, target_runner);
         return true;
     }
 

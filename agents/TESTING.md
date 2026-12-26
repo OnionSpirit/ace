@@ -3,8 +3,8 @@
 Цель: 95-100% покрытия кодовой базы + проверка всех механик и их взаимодействий.
 
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
-> 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения router_slot. Текущая
-> default-конфигурация регистрирует 675 проверок ACE, в том числе 666 GTests, две
+> 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения
+> router_slot и перехода backup на локальный guard. Текущая default-конфигурация регистрирует 685 проверок ACE, в том числе 676 GTests, две
 > Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router alignment и kernel storage. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
@@ -384,6 +384,29 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 
 ### 3.4 core/async.h
 
+Прямой `co_await` передаёт исходное исключение в `catch` родителя через
+`await_resume()`. В `base_fixture` четыре теста
+`nested_{lazy,eager}_{typed,void}_exception_reaches_parent` проверяют ошибку
+до и после приостановки, сохранение типа и данных исключения, продолжение
+родителя после `catch` и его успешный результат. Дополнительные
+`nested_exception_crosses_multiple_coroutines`,
+`nested_exception_preserves_nonstandard_object` и
+`nested_exception_consumption_prevents_false_result_on_reawait` покрывают
+несколько уровней ожидания, `throw int` и запрет ложного успешного результата
+при повторном ожидании потреблённой ошибки. Контракт observer `join()`
+остаётся статусным и проверяется существующими spawn-тестами.
+
+`context_fixture.owner_drop_cancels_before_final_release` проверяет видимый
+наблюдателю terminal status при уничтожении незавершённого владельца и
+отложенное разрушение локальных объектов до освобождения последней ссылки.
+`automaton_routes_only_to_current_consumer` меняет родителя automaton после
+завершения либо отмены первого ожидания. Тест удерживает старый frame, чтобы
+ошибочная передача router прежнему родителю обнаруживалась без обращения к
+уже освобождённой памяти. `yield_fixture.yield_after_nested_exception_can_resume`
+проверяет возобновление после `co_yield`, которому предшествует пойманное
+исключение дочерней задачи. Завершившийся awaiter не должен оставаться
+источником последующих readiness checks.
+
 #### Расширение `context_fixture`
 
 | # | Тест | Что проверяет | Статус |
@@ -412,6 +435,14 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 ---
 
 ### 3.5 core/runner.h
+
+Общий протокол `retain_operation()` / `resume_operation()` проверяют два
+теста с произвольным router, без channel в реализации тестируемой операции.
+`retained_operation_retires_on_owner_after_foreign_publication` сохраняет
+router до dequeue владельцем после публикации из другого потока.
+`retained_operation_cancel_after_publication_stays_on_owner` проверяет отмену
+в промежутке между публикацией и dequeue, однократное освобождение router
+на владельце и отсутствие пользовательского продолжения после отмены.
 
 #### `runner_fixture`
 
@@ -446,6 +477,14 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 ---
 
 ### 3.6 core/dispatcher.h
+
+`dispatcher_fixture.shutdown_discards_queued_cleanup_before_runner_destruction`
+проверяет нормальное завершение процесса с незапущенной задачей на последнем
+runner. При разрушении её frame локальный backup планирует cleanup task.
+Dispatcher должен обработать освобождение всех очередей до разрушения
+отдельных runners, чтобы публикация cleanup не обращалась к уже уничтоженной
+очереди. Сценарий выполняется в дочернем процессе и включает обычные static
+и thread-local destructors.
 
 #### `dispatcher_fixture`
 
@@ -493,6 +532,13 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 ---
 
 ### 3.8 core/compose.h
+
+`compose_extra_fixture.nested_coroutine_failure_reaches_composition_caller`
+проверяет ошибки из тела дочерней корутины для бинарных и вариативных
+`and`/`or`, как до, так и после приостановки. Родитель ловит исходную ошибку,
+а ожидающие siblings снимают свои регистрации. Проверка
+`nested_coroutine_failure_skips_pipe_callable` требует, чтобы pipe не
+вызывал следующий функтор после ошибки входной корутины.
 
 #### `compose_extra_fixture` (расширение compose-тестов)
 
@@ -876,46 +922,47 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 
 ---
 
-### 3.21 futures/backup.h — backup / insure / emergency (добавлен)
+### 3.21 futures/backup.h — локальный guard отмены
 
-#### `backup_fixture` (добавлен)
+#### `backup_fixture`
 
-Механика страховки: `co_await backup(callable|task)` регистрирует коллбек,
-выполняемый при отмене корутины (не дошла до `co_return`) в обратном порядке
-(LIFO); `co_await insure(...)` — одноразовая страховка на следующую
-co_await/co_yield операцию (снимается при её успешном прохождении, сбрасывается
-новой регистрацией); `co_await emergency(bool)` — флаг срабатывания на
-необработанных исключениях (дефолт из `ace::cfg::g_config._emergency_default`).
+`auto guard = co_await ace::backup(payload)` создаёт неподвижный локальный
+объект. Он заимствует control block своей корутины без observer reference.
+Деструктор вызывает payload только при `e_canceled`. Отмена и уничтожение
+незавершённого владельца устанавливают этот статус, а внешний наблюдатель
+может отложить вызов до фактического разрушения frame. Обычный выход из scope,
+успешный `co_return` и раскрутка исключения callback не запускают.
+`guard.detach()` отключает срабатывание явно.
 
-| # | Тест | Что проверяет | Статус |
-|---|------|--------------|--------|
-| BK1 | `backup_cancel_fires_lifo` | 3 backup + cancel → выполнение в обратном порядке [3,2,1] | ✅ |
-| BK2 | `backup_normal_completion_no_fire` | `co_return` → коллбеки не выполнены | ✅ |
-| BK3 | `backup_destroy_incomplete_fires`, `observer_separates_backup_from_frame_destruction` | Уничтожение незавершённого владельца планирует backup даже при удержании фрейма наблюдателем | ✅ |
-| BK4 | `backup_fire_scheduled_not_inline` | fire НЕ инлайновый: маркер драйвера (100) до коллбека (1) в канале | ✅ |
-| BK5 | `backup_task_payload_awaited` | task-коллбек co_await-ится до завершения (с его таймером), LIFO-смесь callable/task | ✅ |
-| BK6 | `insure_fires_when_cancelled_during_protected_await` | отмена на защищаемой co_await → страховка сработала | ✅ |
-| BK7 | `insure_dropped_after_passing_protected_await` | защищаемая co_await пройдена → страховка снята | ✅ |
-| BK8 | `insure_dropped_when_next_op_ready` | следующая операция готова синхронно (roaming) → страховка снята (механизм `_flags.insured_prev`) | ✅ |
-| BK9 | `insure_replaced_by_backup` | регистрация backup вытесняет insure → при отмене только backup | ✅ |
-| BK10 | `insure_replaced_by_insure` | регистрация insure вытесняет insure → при отмене только новый | ✅ |
-| BK11 | `insure_automaton_yield_fires` | automaton: отмена на co_yield → страховка сработала | ✅ |
-| BK12 | `insure_automaton_yield_dropped` | automaton: co_yield пройден (resume) → страховка снята | ✅ |
-| BK13 | `insure_loop_bounded` | цикл 9x{insure+co_await} → при отмене срабатывает только последняя страховка (bounded-память) | ✅ |
-| BK14 | `emergency_default_exception_fires` | исключение, дефолт true → коллбеки сработали (путь ~async) | ✅ |
-| BK15 | `emergency_true_exception_fires` | явный emergency(true) + исключение → сработали | ✅ |
-| BK16 | `emergency_false_exception_no_fire` | emergency(false) + исключение → не сработали | ✅ |
-| BK17 | `emergency_config_default` | `g_config._emergency_default = false` → новые корутины не срабатывают на исключениях | ✅ |
-| BK18 | `backup_in_automaton_cancel` | automaton: backup + cancel на co_yield → сработал | ✅ |
-| BK19 | `backup_cancel_via_spawn_handle` | spawn + `async_handle::cancel` → backup сработал, join=false | ✅ |
-| BK20 | `backup_stack_many_records_fires_lifo` | 64 arena-backed list nodes → callbacks выполняются строго в обратном порядке | ✅ |
+Payload хранится по конкретному типу и может владеть move-only захватами.
+Поддерживаются синхронные функторы и `ace::task`, включая функтор с аргументом
+`ace::promise_lifecycle`. Задача очистки планируется отдельно. Для
+coroutine callback резервируется wrapper frame, который сохраняет closure до
+окончания очистки. Синхронные callbacks срабатывают в порядке, обратном
+созданию guards. Несколько асинхронных cleanup tasks завершаются независимо.
+Исключение синхронного callback диагностируется, после чего остальные guards
+продолжают разрушаться. `insure`, `emergency`, регистрационный стек и их флаги
+удалены из текущего API. Архивные критерии BK1–BK20 сохраняются в карточках
+`board/Tasks/testing/` и описывают предыдущую реализацию.
 
-> **B13 решён:** prefix metadata больше не записывается в coroutine frame.
-> Coroutine lambdas разрешены при условии, что capturing closure живёт до
-> completion/cancellation возвращённой корутины. Backup regressions сохраняют
-> named helpers, поскольку их explicit parameters делают lifetime тестов
-> однозначным; отдельные lambda regressions находятся в
-> `promise_traits_fixture`.
+| Тест | Проверяемое поведение |
+|------|----------------------|
+| `backup_cancel_fires_lifo` | Отмена eager task сохраняет locals до разрушения frame, затем вызывает два синхронных callback в порядке [2,1]. |
+| `backup_destroy_incomplete_fires` | Потеря владельца незавершённой задачи устанавливает cancellation и вызывает локальную очистку. |
+| `backup_normal_completion_no_fire`, `backup_scope_exit_no_fire`, `backup_discarded_result_no_fire` | Успех, обычный выход из scope и немедленное уничтожение отброшенного результата не вызывают callback. |
+| `backup_rejects_nonlocal_storage` | Неподвижный guard отклоняет размещение на обычном стеке вне своего фрейма. |
+| `backup_detach_suppresses_callback` | `detach()` отключает выбранный callback, сохраняя остальные. |
+| `backup_receives_canceled_status` | Функтор получает точный статус `e_canceled`. |
+| `backup_move_only_callback` | Локальное хранение поддерживает move-only capture без type erasure. |
+| `observer_separates_backup_from_frame_destruction` | Внешний observer задерживает очистку до последнего освобождения frame. |
+| `backup_final_release_on_foreign_thread` | Финальное освобождение observer из другого потока вызывает очистку ровно один раз. |
+| `synchronous_backup_has_no_extra_arena_allocation` | Синхронные guards не выделяют память в arena сверх frame родителя. |
+| `backup_task_payload_awaited`, `backup_detach_suppresses_task` | Задача очистки может приостановиться после планирования, а `detach()` уничтожает резерв без исполнения. |
+| `backup_coroutine_callback_keeps_closure_alive`, `backup_coroutine_callback_receives_status` | Coroutine callback сохраняет move-only closure через suspension и получает cancellation status. |
+| `backup_throwing_callback_preserves_remaining_guards` | Исключение одного callback не препятствует разрушению остальных guards. |
+| `backup_exception_does_not_fire` | Раскрутка исключения не активирует cancellation-only guard. |
+| `backup_in_automaton_cancel`, `backup_cancel_via_spawn_handle` | Отмена на `co_yield` и через spawned handle вызывает очистку при разрушении, `join()` сообщает неуспех. |
+| `exhausted_arena_destruction_preserves_sync_backup`, `exhausted_arena_destruction_preserves_async_backup` | Исчерпание arena после создания guard не требует нового frame для синхронной очистки или зарезервированной cleanup task. |
 
 ---
 
@@ -924,8 +971,9 @@ co_await/co_yield операцию (снимается при её успешн�
 `ace::core::arena` — единая thread-local арена для coroutine frames, I/O/iovec и
 framework containers. Чанки ≤ 4096 обслуживаются `std::pmr::unsynchronized_pool_resource`,
 большие — transient-malloc. `allocate_as<T>(count)` поддерживает оба пути и проверяет
-переполнение. `arena_allocator<T>` подключает arena к стандартным контейнерам; backup
-использует `std::stack` поверх `std::list<backup_record, arena_allocator<backup_record>>`.
+переполнение. `arena_allocator<T>` подключает arena к стандартным контейнерам.
+Синхронный локальный backup хранит callback в frame родителя без отдельного
+выделения в arena. Coroutine callback резервирует собственную cleanup task.
 Заголовок чанка хранит владельца, поэтому pooled foreign-free возвращается через
 intrusive atomic MPSC stack без node allocation, а transient foreign-free
 освобождается сразу с отложенной коррекцией accounting.
@@ -1013,7 +1061,7 @@ its thread-local protocol.
 | X27 | `or_ping_automaton_loop_no_value_loss` | 2 automaton → or-гонка ping в цикле (8 итераций) → проверка что cancel_yield не разрушает автоматон и не теряет co_yield значения | ✅ (добавлен) |
 | X29 | `kernelic_overflow_buffer_stress` | 6000 висящих read (>4096 ring) → overflow-буфер kernel_entity без ghost SQE → все завершаются | ✅ (покрывает B8/B9/B76; host repeats 10/10) |
 | X30 | `reattach_nullptr_noop` | reattach(nullptr) → await_ready=true, задача не суспендится | ✅ (добавлен) |
-| X31 | `base_fixture.reattach_cross_runner_migration` | 32 пары переходов между двумя раннерами с проверкой каждой цели | ✅ (добавлен) |
+| X31 | `base_fixture.reattach_cross_runner_migration` | Возврат памяти роутера на исходном раннере и 32 пары переходов между двумя раннерами с проверкой каждой цели | ✅ (добавлен) |
 | X32 | `cancel_spawned_with_channel` (переоткрыт) | spawn → channel.pull → cancel — БЫЛ DISABLED (hang, B7); после фикса channel_router::cancel проходит стабильно | ✅ (переоткрыт) |
 | X33 | `do_timer_on_runner_test` / `do_expire_on_runner_test` (переработаны) | Каждый таймер не раньше своего deadline (F6); relative test дополнительно проверяет exact-once ID и reported duration без hard upper bound (B84) | ✅ (переработаны) |
 
@@ -1053,19 +1101,19 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | Fixture source | Fixture | GTests |
 |----------------|---------|-------:|
 | `tests/arena_fixture.cpp` | `arena_fixture` | 30 |
-| `tests/backup_fixture.cpp` | `backup_fixture` | 27 |
-| `tests/base_fixture.cpp` | `base_fixture` | 19 |
+| `tests/backup_fixture.cpp` | `backup_fixture` | 22 |
+| `tests/base_fixture.cpp` | `base_fixture` | 26 |
 | `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 29 |
 | `tests/channel_fixture.cpp` | `channel_fixture` | 5 |
 | `tests/clock_initialization_fixture.cpp` | `clock_initialization_fixture` | 2 |
-| `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 27 |
+| `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 29 |
 | `tests/console_fixture.cpp` | `console_fixture` | 9 |
-| `tests/context_fixture.cpp` | `context_fixture` | 36 |
+| `tests/context_fixture.cpp` | `context_fixture` | 38 |
 | `tests/control_block_fixture.cpp` | `control_block_fixture` | 14 |
 | `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 15 |
 | `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 23 |
 | `tests/cutex_fixture.cpp` | `cutex_fixture` | 5 |
-| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 25 |
+| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 26 |
 | `tests/fs_fixture.cpp` | `fs_fixture` | 20 |
 | `tests/future_traits_fixture.cpp` | `future_traits_fixture` | 8 |
 | `tests/get_runner_fixture.cpp` | `get_runner_fixture` | 1 |
@@ -1081,26 +1129,26 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 20 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 21 |
-| `tests/runner_fixture.cpp` | `runner_fixture` | 29 |
+| `tests/runner_fixture.cpp` | `runner_fixture` | 31 |
 | `tests/service_fixture.cpp` | `service_fixture` | 10 |
 | `tests/signal_fixture.cpp` | `signal_fixture` | 7 |
 | `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 14 |
 | `tests/spawn_extra_fixture.cpp` | `spawn_extra_fixture` | 13 |
 | `tests/spawn_fixture.cpp` | `spawn_fixture` | 15 |
 | `tests/timer_fixture.cpp` | `timer_fixture` | 30 |
-| `tests/yield_fixture.cpp` | `yield_fixture` | 10 |
+| `tests/yield_fixture.cpp` | `yield_fixture` | 11 |
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **666** |
+| **Итого: 40 файлов** | | **676** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **675 ACE** tests:
-666 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **685 ACE** tests:
+676 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 674 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
+capability и содержит 684 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -2054,3 +2102,44 @@ control_block, dispatcher, runner, base, spawn_extra) прошли три
 | GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 682/682 | 3330/3330 |
 | GCC 16.2.1, TSan | 674/674 | 3330/3330 |
 | Clang 23.1.7, ASan + UBSan + LSan | 675/675 | 3330/3330 |
+
+## Локальный backup и прямой проброс исключений
+
+На `ae46ad8` не прошли все девять новых проверок передачи исключений
+из `base_fixture` и `compose_extra_fixture`. В итоговой сборке они проходят.
+Проверены lazy и eager, void и типизированный результат, исключения до
+и после приостановки, повторное ожидание и несколько уровней вложенности.
+После `catch` родитель может вернуть результат либо продолжить с `co_yield`.
+
+Отдельные проверки воспроизводили передачу роутера предыдущему потребителю
+automaton и зависание при повторном `run()` из деструктора во время остановки.
+Теперь роутер получает текущий потребитель, а повторный запуск отклоняется
+через `std::logic_error`. Синхронные guards проверены при последнем
+освобождении из другого потока и при исчерпанной арене. В проверке отложенной
+задачи лимит восстанавливается после разрушения владельца до вызова `run()`.
+
+В `base_fixture.reattach_cross_runner_migration` исходный раннер сначала
+выполняется отдельно от целевого. До начала продолжения проверяется, что
+память роутера уже вернулась в арену, хотя фрейм задачи ещё жив. Затем
+32 пары переходов между работающими раннерами проверяют фактическое
+возобновление на нужной стороне.
+
+После `meson setup --reconfigure` для GCC и Clang и сборки Ninja во всех
+трёх профилях выполнено `meson test --no-rebuild --suite ace --print-errorlogs -j 6`.
+На хосте доступны io_uring и LeakSanitizer. Пропусков и ошибок нет.
+
+| Профиль | Успешные проверки Meson |
+|---|---:|
+| GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 692/692 |
+| Clang 23.1.7, ASan + UBSan + LSan | 685/685 |
+| GCC 16.2.1, TSan | 684/684 |
+
+Дополнительно в GCC с ASan, UBSan и LSan выполнено пять перемешанных
+прогонов по 117 тестов из восьми наборов (585/585).
+
+```bash
+ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
+  '--gtest_filter=backup_fixture.*:base_fixture.nested_*:compose_extra_fixture.nested_*:context_fixture.*:yield_fixture.*:runner_fixture.*:channel_fixture.*:dispatcher_fixture.shutdown_discards_queued_cleanup_before_runner_destruction'
+```
+
+Процент покрытия заново не измерялся.

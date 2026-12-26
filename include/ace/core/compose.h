@@ -54,6 +54,15 @@ namespace ace::core {
 
     namespace detail {
         /**
+         * @brief A bare operand can acknowledge a runner visit without migrating its observer.
+         * @tparam Operand Awaitable declaring itself as a visit-only operand.
+         * @details Derived awaitables must explicitly opt in as their own type.
+         */
+        template<typename Operand>
+        concept visit_only_operand = std::same_as<
+            std::remove_cvref_t<Operand>, typename std::remove_cvref_t<Operand>::visit_only_operand>;
+
+        /**
          * @brief Restore observer affinity before touching shared composition state.
          * @details An operand can explicitly migrate even when balancing is off.
          * On a different runner, yield the existing node to its home queue without
@@ -891,10 +900,10 @@ await_suspend(auto external_coro) {
         _r_future_observer = async_handle {_r_observer.observe()};
         // NOTE: Posting observers
         _l_observer._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
-        _l_observer._coroutine.promise()._flags.observer_visit = std::same_as<l_future_t, futures::reattach>;
+        _l_observer._coroutine.promise()._flags.visit_only = ace::core::detail::visit_only_operand<l_future_t>;
         runner_ptr->attach_front(std::forward<task>(_l_observer));
         _r_observer._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
-        _r_observer._coroutine.promise()._flags.observer_visit = std::same_as<r_future_t, futures::reattach>;
+        _r_observer._coroutine.promise()._flags.visit_only = ace::core::detail::visit_only_operand<r_future_t>;
         runner_ptr->attach_front(std::forward<task>(_r_observer));
         // NOTE: Setting router for external waiter
         external_coro.promise()._runner_router = or_await_router {this};
@@ -971,10 +980,10 @@ await_suspend(auto external_coro) {
         _r_future_observer = async_handle {_r_observer.observe()};
         // NOTE: Posting observers
         _l_observer._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
-        _l_observer._coroutine.promise()._flags.observer_visit = std::same_as<l_future_t, futures::reattach>;
+        _l_observer._coroutine.promise()._flags.visit_only = ace::core::detail::visit_only_operand<l_future_t>;
         runner_ptr->attach_front(std::forward<task>(_l_observer));
         _r_observer._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
-        _r_observer._coroutine.promise()._flags.observer_visit = std::same_as<r_future_t, futures::reattach>;
+        _r_observer._coroutine.promise()._flags.visit_only = ace::core::detail::visit_only_operand<r_future_t>;
         runner_ptr->attach_front(std::forward<task>(_r_observer));
         // NOTE: Setting router for external waiter
         external_coro.promise()._runner_router = and_await_router {this};
@@ -1050,7 +1059,7 @@ await_suspend(auto external_coro) {
                 // NOTE: Posting observer
                 observer_inst._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
                 using operand = std::remove_cvref_t<decltype(std::get<index>(_futures))>;
-                observer_inst._coroutine.promise()._flags.observer_visit = std::same_as<operand, futures::reattach>;
+                observer_inst._coroutine.promise()._flags.visit_only = ace::core::detail::visit_only_operand<operand>;
                 runner_ptr->attach_front(std::forward<task>(observer_inst));
             }());
         }(std::make_index_sequence<sizeof...(future_ts)>{});
@@ -1127,7 +1136,7 @@ await_suspend(auto external_coro) {
                 // NOTE: Posting observer
                 observer_inst._coroutine.promise()._flags.roaming = external_coro.promise()._flags.roaming = false;
                 using operand = std::remove_cvref_t<decltype(std::get<index>(_futures))>;
-                observer_inst._coroutine.promise()._flags.observer_visit = std::same_as<operand, futures::reattach>;
+                observer_inst._coroutine.promise()._flags.visit_only = ace::core::detail::visit_only_operand<operand>;
                 runner_ptr->attach_front(std::forward<task>(observer_inst));
             }());
         }(std::make_index_sequence<sizeof...(future_ts)>{});

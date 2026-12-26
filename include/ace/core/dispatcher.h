@@ -53,7 +53,7 @@ namespace ace {
     inline void schedule(task &&new_task, core::runner* = nullptr);
 
     /// @brief Execute until the published runnable load reaches quiescence.
-    /// @throws std::logic_error when another @c run() is already active.
+    /// @throws std::logic_error during dispatcher teardown or a concurrent @c run().
     /// @throws std::system_error when persistent worker construction fails.
     inline void run();
 
@@ -110,7 +110,20 @@ namespace ace::core {
             bind_runners();
         }
 
-        ~dispatcher() { stop_workers(); }
+        /// @brief Retire all queued owners while every destination queue is still live.
+        ~dispatcher() {
+            // Destructors may schedule work but must not restart the worker pool.
+            _run_active.store(true, std::memory_order_release);
+            stop_workers();
+            // Releasing a frame can wake waiters or publish cleanup on a runner
+            // already visited. Never run user continuations during static teardown.
+            bool pending;
+            do {
+                for (auto& owner : _runners) owner.discard_queued_tasks();
+                pending = std::any_of(_runners.begin(), _runners.end(),
+                    [](const runner& owner) { return not owner.empty(); });
+            } while (pending);
+        }
 
         /**
          * @brief Per-thread status record.  Cache-line aligned to prevent
@@ -121,6 +134,20 @@ namespace ace::core {
             std::size_t   _cursor {};                            ///< Round-robin tie-breaking anchor.
             std::size_t   _runners {};                           ///< Runner count used to initialize the cursor.
         };
+
+        /**
+         * @brief Seed the per-thread selector only on startup or a runner count change.
+         * @param state Selector local to the submitting thread.
+         * @param runners Configured runner count, at least two for automatic sampling.
+         */
+        [[gnu::cold, gnu::noinline]] static void init_selector(selector_state& state, std::size_t runners) noexcept {
+            state._runners = runners;
+            state._random ^= static_cast<std::uint64_t>(
+                std::hash<std::thread::id> {}(std::this_thread::get_id()));
+            if (state._random == 0)
+                state._random = 0x9e3779b97f4a7c15ULL;
+            state._cursor = static_cast<std::size_t>(state._random % runners);
+        }
 
         static thread_local selector_state _selector_state; ///< Contention-free automatic-selection state.
 
@@ -133,7 +160,7 @@ namespace ace::core {
 
         std::atomic<std::uint64_t> _activity_epoch      { };  ///< Runner active/idle transition sequence.
         std::atomic_uint _activity_waiters {}; ///< Main thread registered for a blocking epoch wait.
-        std::atomic_bool           _run_active          { false }; ///< Whether a caller currently drives @c run().
+        std::atomic_bool           _run_active          { false }; ///< Excludes reentry during run and final shutdown.
 
         std::atomic_bool _execution_enabled { false }; ///< Workers may execute only after successful startup.
 
@@ -327,17 +354,11 @@ inline void ace::core::dispatcher::worker_tf(
     }
 }
 
-inline std::size_t ace::core::dispatcher::select_runner() noexcept {
+ACE_INLINE std::size_t ace::core::dispatcher::select_runner() noexcept {
     const std::size_t runners = _runners.size();
     selector_state& state = _selector_state;
-    if (state._runners != runners) {
-        state._runners = runners;
-        state._random ^= static_cast<std::uint64_t>(
-            std::hash<std::thread::id> {}(std::this_thread::get_id()));
-        if (state._random == 0)
-            state._random = 0x9e3779b97f4a7c15ULL;
-        state._cursor = static_cast<std::size_t>(state._random % runners);
-    }
+    if (state._runners != runners) [[unlikely]]
+        init_selector(state, runners);
 
     const std::size_t first = state._cursor;
     if (++state._cursor == runners)
@@ -380,8 +401,8 @@ namespace ace {
 
     /**
      * @brief Reload the balancer configuration.
-     * @details Changing runner count requires idle queues and no parked channel
-     * or cutex waiters. Serialize configuration changes with external scheduling.
+     * @details Changing runner count requires idle queues and no retained
+     * or external operations. Serialize configuration changes with external scheduling.
      * @return @c true on success, @c false if the requested configuration cannot be applied.
      */
     inline bool reload() noexcept {
@@ -394,11 +415,11 @@ namespace ace {
                 return true;
             if (self._run_active.load(std::memory_order_acquire)) return false;
 
-            // Check pins before runnable work. A waking cutex waiter publishes
+            // Check pins before runnable work. A waking external operation publishes
             // its node before dropping the pin on the original runner.
             for (const auto& runner : self._runners) {
-                if (runner._parked_channels != 0) return false;
-                if (runner._parked_cutex_waiters.load(std::memory_order_acquire) != 0) return false;
+                if (runner._retained_operations != 0) return false;
+                if (runner._external_registrations.load(std::memory_order_acquire) != 0) return false;
             }
             if (not empty()) return false;
             std::vector<core::runner> new_runners(candidate);
@@ -417,9 +438,8 @@ namespace ace {
      * target bypasses balancing and disables roaming.
      * @throws std::invalid_argument if the task is empty or complete.
      * @throws std::bad_alloc when task-node publication cannot allocate storage.
-     * @throws std::invalid_argument if the task is empty or complete.
      */
-    inline void schedule(task &&new_task, core::runner *rnr) {
+    ACE_INLINE void schedule(task &&new_task, core::runner *rnr) {
         if (not new_task.is_exist()) throw std::invalid_argument("cannot schedule an idle task");
         auto& self = core::dispatcher::get_instance();
         if (not rnr) {
@@ -441,6 +461,7 @@ namespace ace {
      * activity-epoch-stable snapshot. Workers start executing only after all
      * threads have been constructed. A startup exception leaves scheduled tasks
      * untouched, so the caller can retry run().
+     * @throws std::logic_error if already running or shutting down.
      * @throws std::system_error on worker construction failure.
      * @throws std::bad_alloc on worker storage allocation failure.
      */

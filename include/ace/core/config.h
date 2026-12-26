@@ -52,10 +52,6 @@ namespace ace::cfg {
     /// @brief Number of runner threads (including the main thread).
     struct runners_amount {};
 
-    /// @brief Default value of the coroutine @c _flags.emergency flag (whether backup
-    ///        callbacks fire on unhandled exceptions).
-    struct emergency_default {};
-
     /// @brief Application-wide memory limit for the framework arena
     ///        (0 = no limit).  Per-arena limit = value / runners_amount.
     struct max_allocation_size {};
@@ -79,12 +75,6 @@ namespace ace::cfg {
         template <>
         struct default_of<runners_amount> {
             static constexpr std::size_t value = 1;
-        };
-
-        /// @brief Default @c _flags.emergency flag — @c true (backups fire on exceptions too).
-        template <>
-        struct default_of<emergency_default> {
-            static constexpr bool value = true;
         };
 
         /// @brief Default application-wide arena limit — 0 (no limit).
@@ -135,9 +125,6 @@ namespace ace::cfg {
     struct config {
         /// @brief Number of runner threads. Default 1.
         std::size_t _runners_amount = detail::default_of<runners_amount>::value;
-
-        /// @brief Default value of the coroutine @c _flags.emergency flag. Default @c true.
-        bool _emergency_default = detail::default_of<emergency_default>::value;
 
         /// @brief Application-wide memory limit shared by all arena clients.
         ///        Default 0 — no limit.  Per-arena limit = value / runners_amount.

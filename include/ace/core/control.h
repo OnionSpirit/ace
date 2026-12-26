@@ -58,8 +58,8 @@ namespace ace::core {
      * @details Allocated immediately before the coroutine frame by
      * @c promise_traits::operator new. Stores the reference count, immutable
      * block-and-frame allocation size, and an
-     * optional pointer to a @c control_router_handle that enables external
-     * join / cancel operations.
+     * optional pointer to the operations shared by a concrete promise type.
+     * Each operation receives the prefix so it can resolve the owning frame.
      *
      * Reference-counting methods accept the block address. The
      * @c get_block_from_address helper accepts the coroutine frame address
@@ -72,7 +72,29 @@ namespace ace::core {
             promise_lifecycle _status     : 8  { e_inited };         ///< Current lifecycle state of the coroutine (see @c promise_lifecycle).
             uint32_t          _frame_size : 32 { 0 };                ///< Immutable contiguous block-and-frame allocation size.
         };
-        traits::promise_router_handle* _control_router { nullptr };    ///< Optional router for external join/cancel; set by @c setup_control_block().
+
+        /**
+         * @brief Type-erased observer operations, shared by all frames of one promise type.
+         * @details The first argument is the live prefix of the observed coroutine.
+         * The caller owns a reference except during final destruction. The remaining
+         * arguments and results follow @c traits::promise_router_handle.
+         */
+        struct router_ops {
+            void (*destroy)(control_block*) noexcept;
+            void (*cancel)(control_block*) noexcept;
+            bool (*return_value)(control_block*, void*) noexcept;
+            bool (*yield_value)(control_block*, void*) noexcept;
+            bool (*has_yield)(control_block*) noexcept;
+            bool (*set_yield_waiter)(control_block*, void*) noexcept;
+            bool (*cancel_yield)(control_block*) noexcept;
+            bool (*redirect)(control_block*, void*) noexcept;
+        };
+        const router_ops* _operations { nullptr }; ///< Static dispatch table installed when binding the promise.
+
+        /// @brief Recover the compiler frame following this allocation prefix.
+        [[nodiscard]] void* frame_address() noexcept {
+            return reinterpret_cast<std::byte*>(this) + sizeof(control_block);
+        }
 
         /// @brief Default constructor.
         control_block() = default;
@@ -132,8 +154,8 @@ namespace ace::core {
      * from outside the scheduler — for example from @c ace::futures::async_handle
      * or user code that calls @c async::observe().
      *
-     * Copies increment the weak reference count; destruction decrements it.
-     * When the count reaches zero the control block is freed.
+     * Copies share the intrusive count with the owning async. The final
+     * release destroys the coroutine frame and its control block.
      *
      * @warning <b>Not thread-safe.</b>  Do not share a single handle across threads
      * without external synchronization.
@@ -144,12 +166,12 @@ namespace ace::core {
 
         /**
          * @brief Releases the held reference.
-         * @details Decrements the weak refcount and destroys the coroutine
-         * frame (via the control router) when the block becomes untracked.
+         * @details The last reference dispatches frame destruction through
+         * the promise operations. The block is invalid after that call.
          */
         void release() {
             if (control_block::untrack(_block))
-                _block->_control_router->destroy();
+                _block->_operations->destroy(_block);
             _block = nullptr;
         }
 
@@ -159,7 +181,7 @@ namespace ace::core {
         control_block_handle() = default;
 
         /**
-         * @brief Copy constructor.  Increments the weak reference count.
+         * @brief Copy constructor. Increments the intrusive reference count.
          * @param h  Handle to copy.
          */
         control_block_handle(const control_block_handle& h) {
@@ -197,18 +219,18 @@ namespace ace::core {
             control_block::track(_block);
         }
 
-        /// @brief Destructor.  Decrements the weak reference count; may delete the block.
+        /// @brief Drop this reference and destroy the frame if it was the last.
         ~control_block_handle() { release(); }
 
         /**
          * @brief Request cancellation of the associated coroutine.
-         * @details Calls @c control_router->cancel(), then releases this handle.
+         * @details Dispatches cancellation through the promise's table, then releases this handle.
          * No-op if the handle is idle or the coroutine has already finished.
          */
         void cancel() {
-            if (is_idle() or not _block->_control_router or done()) [[unlikely]]
+            if (is_idle() or not _block->_operations or done()) [[unlikely]]
                 return;
-            _block->_control_router->cancel();
+            _block->_operations->cancel(_block);
             release();
         }
 
@@ -241,11 +263,11 @@ namespace ace::core {
         /**
          * @brief Taking return value from a task
          * @param mem_ptr  Pointer to store the return value.
-         * @return @c false if associated coroutine not finished, @c true if value captured
+         * @return True if the coroutine finished and its router supplied a result.
          */
         [[nodiscard]] bool return_value(void* mem_ptr) const {
-            if (not finished()) [[unlikely]] return false;
-            return _block->_control_router->return_value(mem_ptr);
+            if (not finished() or not _block->_operations) [[unlikely]] return false;
+            return _block->_operations->return_value(_block, mem_ptr);
         }
 
         /**
@@ -255,8 +277,8 @@ namespace ace::core {
          * @return @c true if value was captured, @c false if not yielded.
          */
         [[nodiscard]] bool yield_value(void* mem_ptr) const {
-            if (not _block or not _block->_control_router) [[unlikely]] return false;
-            return _block->_control_router->yield_value(mem_ptr);
+            if (not _block or not _block->_operations) [[unlikely]] return false;
+            return _block->_operations->yield_value(_block, mem_ptr);
         }
 
         /**
@@ -265,8 +287,8 @@ namespace ace::core {
          * @return @c true if a yielded value is available.
          */
         [[nodiscard]] bool has_yield() const {
-            if (not _block or not _block->_control_router) [[unlikely]] return false;
-            return _block->_control_router->has_yield();
+            if (not _block or not _block->_operations) [[unlikely]] return false;
+            return _block->_operations->has_yield(_block);
         }
 
         /**
@@ -275,8 +297,8 @@ namespace ace::core {
          * @return @c true if the waiter was accepted by the router.
          */
         bool set_yield_waiter(void* node_ptr) const {
-            if (not _block or not _block->_control_router) [[unlikely]] return false;
-            return _block->_control_router->set_yield_waiter(node_ptr);
+            if (not _block or not _block->_operations) [[unlikely]] return false;
+            return _block->_operations->set_yield_waiter(_block, node_ptr);
         }
 
         /**
@@ -287,8 +309,8 @@ namespace ace::core {
          * @return @c true if accepted by the router, @c false if unbound.
          */
         bool cancel_yield() const {
-            if (not _block or not _block->_control_router) [[unlikely]] return false;
-            return _block->_control_router->cancel_yield();
+            if (not _block or not _block->_operations) [[unlikely]] return false;
+            return _block->_operations->cancel_yield(_block);
         }
 
         /**
@@ -298,9 +320,9 @@ namespace ace::core {
          */
         bool forward(void* waiter) const {
             if (not _block) [[unlikely]] return false;
-            if (done() or not _block->_control_router or waiter == nullptr) [[unlikely]]
+            if (done() or not _block->_operations or waiter == nullptr) [[unlikely]]
                 return false;
-            return _block->_control_router->redirect(waiter);
+            return _block->_operations->redirect(_block, waiter);
         }
     };
 

@@ -139,15 +139,19 @@ ace::task gather_runner(ace::bus<ace::core::runner*>& result) {
     result << co_await ace::get_runner{};
 }
 
+constexpr int migration_rounds = 32;
+
 ace::task migrate_between_runners(
     ace::bus<int>& result,
     ace::core::runner* first,
     ace::core::runner* second)
 {
-    co_await ace::reattach(first);
-    result << ((co_await ace::get_runner{}) == first ? 1 : 0);
-    co_await ace::reattach(second);
-    result << ((co_await ace::get_runner{}) == second ? 1 : 0);
+    for (int i = 0; i < migration_rounds; ++i) {
+        co_await ace::reattach(first);
+        result << ((co_await ace::get_runner{}) == first ? 1 : 0);
+        co_await ace::reattach(second);
+        result << ((co_await ace::get_runner{}) == second ? 1 : 0);
+    }
 }
 
 ace::task udp_server(int port, ace::bus<int>& result) {
@@ -463,7 +467,7 @@ TEST_F(base_fixture, reattach_nullptr_noop) {
     EXPECT_EQ(1, values[0]);
 }
 
-// Verifies explicit migration between two distinct runners.
+// Repeated handoffs of one live node must resume once on each requested runner.
 TEST_F(base_fixture, reattach_cross_runner_migration) {
     ace::cfg::g_config._runners_amount = 2;
     ace::reload();
@@ -481,10 +485,9 @@ TEST_F(base_fixture, reattach_cross_runner_migration) {
     ace::run();
     EXPECT_TRUE(ace::empty());
     const auto values = fetch(result);
-    ASSERT_EQ(2u, values.size());
+    ASSERT_EQ(2u * migration_rounds, values.size());
     // Each marker is emitted only after get_runner observes the requested target.
-    EXPECT_EQ(1, values[0]);
-    EXPECT_EQ(1, values[1]);
+    for (auto value : values) EXPECT_EQ(1, value);
 
     ace::cfg::g_config._runners_amount = 1;
     ace::reload();

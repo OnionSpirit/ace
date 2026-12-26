@@ -346,7 +346,14 @@ inline std::size_t ace::core::dispatcher::select_runner() noexcept {
     state._random ^= state._random << 13;
     state._random ^= state._random >> 7;
     state._random ^= state._random << 17;
+    // Map a 64-bit sample into [0, runners - 1) without a variable division.
+    // Adding one keeps the peer distinct from the rotating first choice.
+#if defined(__SIZEOF_INT128__)
+    const auto product = static_cast<__uint128_t>(state._random) * (runners - 1);
+    const std::size_t offset = 1 + static_cast<std::size_t>(product >> 64);
+#else
     const std::size_t offset = 1 + static_cast<std::size_t>(state._random % (runners - 1));
+#endif
     std::size_t second = first + offset;
     if (second >= runners)
         second -= runners;

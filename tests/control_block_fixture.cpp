@@ -142,7 +142,7 @@ TEST_F(control_block_fixture, handle_done) {
     EXPECT_TRUE(handle.done());
 }
 
-// Verifies that only successful completion is reported as finished.
+// Completion is observable even when a minimal promise has no result router.
 TEST_F(control_block_fixture, handle_finished) {
     allocated_promise allocation;
     auto coroutine = allocation.get_handle();
@@ -151,6 +151,10 @@ TEST_F(control_block_fixture, handle_finished) {
 
     allocation.block->_status = ace::core::e_finished;
     EXPECT_TRUE(handle.finished());
+    int value = 17;
+    // An unbound block cannot supply a value and must leave the destination alone.
+    EXPECT_FALSE(handle.return_value(&value));
+    EXPECT_EQ(value, 17);
 }
 
 // Verifies the idle predicate for a handle with no referenced block.

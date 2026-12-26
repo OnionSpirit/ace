@@ -453,6 +453,52 @@ TEST_F(backup_fixture, backup_destroy_incomplete_fires) {
     EXPECT_EQ(7, order[0]);
 }
 
+// Backup delivery follows the owner or cancellation, independently of local destruction.
+TEST_F(backup_fixture, observer_separates_backup_from_frame_destruction) {
+    enum class exit_path { exception, cancel, drop };
+    struct events {
+        int calls {};
+        bool destroyed {};
+        bool terminal_at_unwind {};
+    };
+    auto operation = [](events& log, ace::core::control_block_handle& held, exit_path path) -> ace::task {
+        struct local_guard {
+            events& log;
+            ace::core::control_block_handle* during_throw;
+            ~local_guard() {
+                log.destroyed = true;
+                if (during_throw) log.terminal_at_unwind = during_throw->done();
+            }
+        } guard {log, path == exit_path::exception ? &held : nullptr};
+        co_await ace::backup([&log] { ++log.calls; });
+        if (path == exit_path::exception) throw std::runtime_error("intentional failure");
+        co_await ace::suspend {};
+    };
+    for (auto path : {exit_path::exception, exit_path::cancel, exit_path::drop}) {
+        SCOPED_TRACE(static_cast<int>(path));
+        events log;
+        ace::core::control_block_handle held;
+        {
+            auto owner = operation(log, held, path);
+            held = owner.observe();
+            owner.awake();
+            if (path == exit_path::cancel) owner.observe().cancel();
+        }
+        // The exception handler sets the terminal status after the local unwinds.
+        // Dropping an incomplete owner alone does not set the canceled status.
+        EXPECT_FALSE(log.terminal_at_unwind);
+        EXPECT_EQ(held.done(), path != exit_path::drop);
+        EXPECT_EQ(log.calls, 0);
+        ace::run();
+        EXPECT_EQ(log.calls, 1);
+        // On cancel or owner release the observer still owns the suspended locals.
+        EXPECT_EQ(log.destroyed, path == exit_path::exception);
+        held = {};
+        EXPECT_TRUE(log.destroyed);
+        EXPECT_EQ(log.calls, 1);
+    }
+}
+
 // Verifies that backup callbacks are scheduled rather than invoked inline by cancel.
 TEST_F(backup_fixture, backup_fire_scheduled_not_inline) {
     ace::schedule(scheduled_fire_driver(channel));

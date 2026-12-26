@@ -301,12 +301,10 @@ namespace ace::core {
         }
 
         /**
-         * @brief Destructor. Wakes all registered waiters
-         * @details Decrements the strong reference count of the control
-         * block (if any) before suspending.
-         * The coroutine frame is not always
-         * destroyed here; the runner or owning @c async destructor does
-         * that.
+         * @brief Wake waiters and release the owning reference.
+         * @details Pending cleanup is scheduled before dropping ownership.
+         * An outstanding observer can keep the frame and suspended locals
+         * alive until its own reference is released.
          */
         ~async() override {
             if (_coroutine) {
@@ -363,10 +361,10 @@ namespace ace::core {
         /**
          * @brief Create a @c control_block_handle that allows external
          *        join / cancel operations on this coroutine.
-         * @details Lazily initializes the control block and the internal
-         * @c promise_router.  Safe to call multiple times; subsequent calls
+         * @details Ensures that the control block is bound to the promise.
+         * Safe to call multiple times. Subsequent calls
          * return handles that share the same underlying block.
-         * @return A new @c control_block_handle with an incremented weak ref-count.
+         * @return A new @c control_block_handle holding a reference to the frame.
          * @throws std::invalid_argument if the async has no coroutine frame.
          */
         control_block_handle observe() {
@@ -417,10 +415,16 @@ namespace ace::core {
         /// @brief Control router selected by the coroutine rule.
         using promise_router = typename rule_t::template promise_router<async, returnT, promise_rule_t>;
 
-        /// @brief Only the built-in router supports unbound storage without running user code.
-        using self_router_storage = std::conditional_t<
-            std::same_as<promise_router, traits::promise_router<async, returnT, promise_rule_t>>,
-            promise_router, std::optional<promise_router>>;
+        /// @brief Only the built-in router can be reconstructed from a frame address alone.
+        static constexpr bool builtin_router = std::same_as<
+            promise_router, traits::promise_router<async, returnT, promise_rule_t>>;
+
+        /// @brief Empty storage for the built-in router, distinct from the void carrier.
+        struct empty_router_storage {};
+
+        /// @brief Custom routers may be stateful and require a handle at construction.
+        using self_router_storage = std::conditional_t<builtin_router,
+            empty_router_storage, std::optional<promise_router>>;
 
         /**
          * @brief Mandatory promise type fields
@@ -428,7 +432,7 @@ namespace ace::core {
         struct mandatory_locals {
             runner_router_slot_t   _runner_router {};        ///< Arena-backed router owner.  Set by the awaited future; read by the runner.
             omni_runner            _runner {nullptr};     ///< Pointer to the owning runner's MPSC task queue.  Set by @c runner::attach().
-            self_router_storage    _self_router; ///< Bound to this frame before publishing the control block.
+            [[no_unique_address]] self_router_storage _self_router; ///< Per-frame state for custom routers only.
             /// @brief Arena-backed backup callbacks executed in LIFO order on cancel.
             backup_storage _backups {};
         };
@@ -487,7 +491,7 @@ namespace ace::core {
          *  |---|---|---|
          *  | @c _runner_router | @c runner_router_slot_t | Owning pointer to the active router. |
          *  | @c _runner | @c omni_runner | Pointer to the owning runner / runner pool. |
-         *  | @c _self_router | @c self_router_storage | In-place control router, deferred for custom routers. |
+         *  | @c _self_router | @c self_router_storage | Custom router, empty for built-in rules. |
          *  | @c _backups | @c backup_storage | Cancellation and exception callbacks. |
          *  | @c _waiters | @c shared_ptr<runner_pool_t> | Queue of asyncs waiting for this one to finish (lazy / automaton). |
          *  | @c _yield_waiter | @c omni_node | Waiter to wake on the next @c co_yield value (automaton). |
@@ -550,12 +554,10 @@ namespace ace::core {
             auto get_return_object() noexcept { return async{coroutine_t::from_promise(*this)}; }
 
             /**
-             * @brief Lazily initialise the control block for external observation.
+             * @brief Bind the frame prefix when constructing its owning async.
              *
-             * @details Retrieves the @c control_block prefix allocated before
-             * this promise, constructs a @c promise_router, and links them so
-             * that @c control_block_handle::cancel() / @c redirect() work.
-             * No-op if the block is already initialised.
+             * @details Bind a custom router once, then publish the operations for
+             * this promise type. Repeated observations retain the same state.
              *
              * @tparam promise_t  Promise type of the coroutine handle.
              * @param self  Handle to the owning coroutine.
@@ -563,30 +565,40 @@ namespace ace::core {
             template <typename promise_t>
             void setup_control_block(const std::coroutine_handle<promise_t>& self) {
                 if (_block) return;
-                // NOTE: Getting control block address
                 _block = control_block::get_block_from_address(self.address());
-                _block->_control_router = get_control_router(self);
+                if constexpr (not builtin_router)
+                    promise_locals::_self_router = promise_router(self);
+                _block->_operations = &operations;
             }
 
+        private:
             /**
-             * @brief Construct a @c promise_router and return a pointer to it.
-             * @details Used when a control router is needed without attaching
-             * it to the control block immediately.
-             * @tparam promise_t  Promise type of the coroutine handle.
-             * @param self  Handle to the owning coroutine.
-             * @return Pointer to the newly created router (lifetime tied to
-             *         @c _self_router).
+             * @brief Resolve a control operation against the frame that owns the prefix.
+             * @param block Live control block bound by this promise specialization.
+             * @return A temporary built-in router or a reference to the frame's custom router.
+             * @warning The destroy operation invalidates the block and the custom router.
              */
-            template <typename promise_t>
-            traits::promise_router_handle* get_control_router(const std::coroutine_handle<promise_t>& self) {
-                auto& router = promise_locals::_self_router;
-                router = promise_router(self);
-                if constexpr (std::same_as<self_router_storage, promise_router>)
-                    return std::addressof(router);
+            static decltype(auto) router_for(control_block* block) noexcept {
+                auto self = coroutine_t::from_address(block->frame_address());
+                if constexpr (builtin_router)
+                    return promise_router(self);
                 else
-                    return std::addressof(*router);
+                    return static_cast<traits::promise_router_handle&>(*self.promise()._self_router);
             }
 
+            /// @brief Immutable operations shared by all instances of this promise type.
+            inline static constexpr control_block::router_ops operations {
+                .destroy = [](control_block* block) noexcept { router_for(block).destroy(); },
+                .cancel = [](control_block* block) noexcept { router_for(block).cancel(); },
+                .return_value = [](control_block* block, void* out) noexcept { return router_for(block).return_value(out); },
+                .yield_value = [](control_block* block, void* out) noexcept { return router_for(block).yield_value(out); },
+                .has_yield = [](control_block* block) noexcept { return router_for(block).has_yield(); },
+                .set_yield_waiter = [](control_block* block, void* node) noexcept { return router_for(block).set_yield_waiter(node); },
+                .cancel_yield = [](control_block* block) noexcept { return router_for(block).cancel_yield(); },
+                .redirect = [](control_block* block, void* node) noexcept { return router_for(block).redirect(node); },
+            };
+
+        public:
             // -----------------------------------------------------------------------
             // Backup / insure callbacks (fire-and-forget safety net on cancel)
             // -----------------------------------------------------------------------

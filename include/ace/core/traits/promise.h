@@ -332,9 +332,9 @@ namespace ace::core {
 namespace ace::core::traits {
 
     /**
-     * @brief Rule-provided router installed into the control block to implement external
-     *        join / cancel / yield operations on this async.
-     * @details Resolves the owning coroutine from a stored frame address.
+     * @brief Rule-provided router for external join, cancel and yield operations.
+     * @details Resolves the owning coroutine from a stored frame address. The
+     * built-in router is constructed on demand by the control block operations.
      * Waiter-related operations are compiled in only for spawnable rules
      * (@c lazy_rule / @c automaton_rule) via
      * @c if constexpr (is_spawnable_rule<promise_rule_t>).

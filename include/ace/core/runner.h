@@ -288,9 +288,11 @@ namespace ace::core {
         /**
          * @brief Attach a spawnable task or automaton to the runner.
          * @details Valued coroutines use a carrier that forwards their suspension.
+         * Initial publication preserves a router installed before attachment.
          * @param new_task Task to be pushed into the runner
          * @throws std::invalid_argument if the task is empty or complete.
          * @throws std::bad_alloc if task storage cannot be allocated.
+         * @throws std::runtime_error if insertion into the destination queue fails.
          */
         template <typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
@@ -352,6 +354,22 @@ namespace ace::core {
 
         /// @brief Publishes one newly runnable node before queue insertion.
         void acquire_runnable() noexcept;
+
+        /**
+         * @brief Publish a runnable node already counted by this runner.
+         * @param node Node owned by the caller until successful publication.
+         * @param local Runner executing the handoff, or null outside a runner.
+         * @throws std::runtime_error If insertion fails, after rolling back the count.
+         * @warning The receiver may destroy the node immediately after publication.
+         */
+        void publish_counted(omni_node node, omni_runner local) {
+            if (local.as<runner>() == this) {
+                _pool.push_node(node);
+            } else if (not push_insert_node(node)) {
+                release_runnable();
+                throw std::runtime_error { "failed to publish a reattached task" };
+            }
+        }
 
         /// @brief Removes one node after it leaves the runnable state.
         void release_runnable() noexcept;
@@ -635,14 +653,10 @@ namespace ace::core {
                 "'reattach' operation can't be applied to 'ace::core::async<...>'s "
                 "which are not running at the 'ace::core::runner'"
             };
-        target_runner_ptr.as<runner>()->acquire_runnable();
+        auto* target = target_runner_ptr.as<runner>();
+        target->acquire_runnable();
         if (not keep_router) node->_data.release_router();
-        if (local_runner_ptr == target_runner_ptr) {
-            local_runner_ptr->_pool.push_node(node);
-        } else if (not target_runner_ptr->push_insert_node(node)) {
-            target_runner_ptr.as<runner>()->release_runnable();
-            throw std::runtime_error { "failed to publish a reattached task" };
-        }
+        target->publish_counted(node, local_runner_ptr);
     }
 
 
@@ -731,9 +745,10 @@ namespace ace::core {
                 else
                     new_node->_data = carrier(std::move(new_task));
                 new_node->_data._coroutine.promise()._runner = this;
-                // Initial publication is not a wakeup. A manually started task may already be waiting.
-                omni_node node(new_node);
-                reattach_impl(node, current_runner_ptr, true);
+                // The task was validated on entry and its destination is known.
+                // A manually started task may already own a router.
+                acquire_runnable();
+                publish_counted(omni_node(new_node), current_runner_ptr);
             } catch (...) {
                 release_insert_node(new_node);
                 throw;

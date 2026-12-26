@@ -153,25 +153,29 @@ TEST_F(dispatcher_fixture, multiple_schedule_run) {
 
 // Verifies that automatic selection distributes equal initial load without index bias.
 TEST_F(dispatcher_fixture, balanced_selection_uses_every_runner) {
-    ace::cfg::g_config._runners_amount = 4;
-    ASSERT_TRUE(ace::reload());
-    std::vector<ace::core::runner*> runners(400);
-    for (std::size_t task = 0; task < runners.size(); ++task)
-        ace::schedule(report_runner(runners, task));
+    // Reload between power-of-two and odd sizes, including the single possible peer.
+    for (std::size_t count : {2u, 3u, 4u, 7u}) {
+        SCOPED_TRACE(count);
+        ace::cfg::g_config._runners_amount = count;
+        ASSERT_TRUE(ace::reload());
+        std::vector<ace::core::runner*> runners(100 * count);
+        for (std::size_t task = 0; task < runners.size(); ++task)
+            ace::schedule(report_runner(runners, task));
 
-    ace::run();
+        ace::run();
 
-    std::multiset<ace::core::runner*> counts(runners.begin(), runners.end());
-    std::set<ace::core::runner*> distinct(runners.begin(), runners.end());
-    ASSERT_EQ(4u, distinct.size());
-    std::size_t minimum = runners.size();
-    std::size_t maximum = 0;
-    for (auto* runner : distinct) {
-        minimum = std::min(minimum, counts.count(runner));
-        maximum = std::max(maximum, counts.count(runner));
+        std::multiset<ace::core::runner*> counts(runners.begin(), runners.end());
+        std::set<ace::core::runner*> distinct(runners.begin(), runners.end());
+        ASSERT_EQ(count, distinct.size());
+        std::size_t minimum = runners.size();
+        std::size_t maximum = 0;
+        for (auto* runner : distinct) {
+            minimum = std::min(minimum, counts.count(runner));
+            maximum = std::max(maximum, counts.count(runner));
+        }
+        // Equal queued work should remain tightly balanced despite approximate sampling.
+        EXPECT_LE(maximum - minimum, 1u);
     }
-    // Equal queued work should remain tightly balanced despite approximate sampling.
-    EXPECT_LE(maximum - minimum, 1u);
 }
 
 // Verifies that the 64-runner tie path cannot systematically exclude high indices.

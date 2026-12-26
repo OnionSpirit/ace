@@ -4,8 +4,8 @@
  *
  * @details @c ace::futures::reattach is @c co_await-ed to transfer the calling
  * coroutine from its current runner to a specified target runner.  The transfer
- * occurs via a @c reattach_router: the runner forwards the task, and the
- * router calls @c target_runner->attach().
+ * uses a @c reattach_router to publish the existing node directly to the
+ * destination queue while the source still accounts for the running task.
  *
  * Usage:
  * @code{.cpp}
@@ -120,6 +120,9 @@ struct ACE_FUTURE_REATTACH_SPACE reattach_router : runner_router {
     /**
      * @brief Re-points the task's runner and returns it to the target queue.
      * @param node Task node being migrated.
+     * @return True after the destination takes ownership.
+     * @throws std::runtime_error If the target rejects a regular migration.
+     * @warning Retiring the slot destroys this router before publication.
      */
     bool redirect(omni_node node) override {
         if (node->_data._coroutine.promise()._flags.observer_visit) {
@@ -128,8 +131,15 @@ struct ACE_FUTURE_REATTACH_SPACE reattach_router : runner_router {
             target_runner->visit(node);
             return true;
         }
-        node->_data._coroutine.promise()._runner = target_runner;
-        return false;
+        // The executing runner has already validated this node. Unlike a
+        // declined custom redirect, this router knows its destination and
+        // cannot install a replacement during destruction.
+        auto* target = target_runner;
+        node->_data._coroutine.promise()._runner = target;
+        node->_data.release_router();
+        target->acquire_runnable();
+        target->publish_counted(node, core::runner::get());
+        return true;
     }
 
     ~reattach_router() override = default;

@@ -381,8 +381,9 @@ Discarding the return value releases the router at the end of the expression.
 Custom coroutine rules expose the control router as `promise_router`.
 The alias `ace::async<T, Rule>::promise_router` selects the implementation
 of `ace::core::traits::promise_router_handle` for join, cancellation and yield.
-The built-in router lives directly in the promise. A custom router can still
-require a coroutine handle as its constructor argument.
+Built-in routers are reconstructed on demand from the frame address.
+Each custom router is constructed once from its coroutine handle and retains
+its state across observations, even after the owning async goes away.
 The promise stores its scheduling and backup flags in `_flags`. Prefer the
 `ace::roaming`, `ace::polling` and `ace::emergency` commands to change policy.
 
@@ -392,6 +393,20 @@ that used `handle.promise()._locals._runner` should use
 `handle.promise()._runner` or access the inherited `promise_locals` base.
 The first `backup` or `insure` reserves a cleanup task so cancellation does
 not need to allocate its frame from an exhausted arena.
+
+### Cleanup and frame lifetime
+
+`co_await ace::backup(payload)` registers a callback or task until the
+coroutine finishes. Registrations survive the scope that created them.
+Cancellation schedules cleanup even if another observer keeps the suspended
+frame alive. Dropping an incomplete owner also schedules cleanup. Records run
+in reverse order, and each task finishes before the next record starts.
+Keep captured resources alive through cleanup.
+
+Use `ace::insure` to protect one await or yield. A local scope guard has
+different timing. An exception unwinds local variables before the coroutine
+marks the operation as failed. Use `ace::emergency(false)` to disable backup
+delivery on unhandled exceptions for that coroutine.
 
 ```mermaid
 sequenceDiagram

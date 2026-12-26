@@ -514,6 +514,14 @@ struct custom_eager_rule : ace::core::eager_rule<value_t> {
         using base = ace::core::traits::promise_router<owner, result, rule>;
         using base::base;
         promise_router() = delete;
+
+    private:
+        bool read {};
+        // A stateful rule can expose a single-use result through the public virtual interface.
+        bool return_value(void* destination) noexcept override {
+            if (std::exchange(read, true)) return false;
+            return base::return_value(destination);
+        }
     };
 };
 
@@ -543,8 +551,8 @@ TEST_F(context_fixture, rule_selects_promise_router) {
     static_assert(compact.operator()<eager>());
     static_assert(compact.operator()<yielding>());
     // Check the whole promise too. Padding inside either base escapes the sum above.
-    static_assert(sizeof(ace::task::promise_type) <= 11 * sizeof(void*));
-    static_assert(sizeof(ace::promise<>::promise_type) <= 9 * sizeof(void*));
+    static_assert(sizeof(ace::task::promise_type) <= 9 * sizeof(void*));
+    static_assert(sizeof(ace::promise<>::promise_type) <= 7 * sizeof(void*));
     static_assert(not std::default_initializable<custom_eager_async::promise_router>);
     static_assert(std::derived_from<lazy::promise_router, ace::core::traits::promise_router_handle>);
     static_assert(std::same_as<lazy::promise_router,
@@ -562,6 +570,16 @@ TEST_F(context_fixture, rule_selects_promise_router) {
     // A real custom-rule coroutine exercises router construction with an incomplete owning type.
     EXPECT_EQ(result, 42);
     EXPECT_TRUE(ace::empty());
+
+    // Both observers outlive the owner and must dispatch to the same custom router.
+    auto first = custom_rule_value().observe();
+    auto second = first;
+    result = 0;
+    ASSERT_TRUE(first.return_value(&result));
+    EXPECT_EQ(result, 42);
+    EXPECT_FALSE(second.return_value(&result));
+    auto independent = custom_rule_value().observe();
+    EXPECT_TRUE(independent.return_value(&result));
 }
 
 } // namespace

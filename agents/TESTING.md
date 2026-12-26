@@ -4,7 +4,7 @@
 
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения router_slot. Текущая
-> default-конфигурация регистрирует 674 проверки ACE, в том числе 665 GTests, две
+> default-конфигурация регистрирует 675 проверок ACE, в том числе 666 GTests, две
 > Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router alignment и kernel storage. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
@@ -374,7 +374,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | CB7 | `handle_cancel_no_router` | Cancel idle handle — безопасный no-op | ✅ |
 | CB8 | `handle_copy` | Копирование handle добавляет reference | ✅ |
 | CB9 | `handle_done` | Failed lifecycle считается terminal | ✅ |
-| CB10 | `handle_finished` | Только `e_finished` считается successful completion | ✅ |
+| CB10 | `handle_finished` | Только `e_finished` означает успех. Без роутера чтение результата возвращает false | ✅ |
 | CB11 | `handle_is_idle` | Default handle не ссылается на block | ✅ |
 | CB12 | `handle_forward_null` | `forward(nullptr)` отклоняется | ✅ |
 | CB13 | `handle_forward_done` | Forward без установленного router отклоняется | ✅ |
@@ -434,14 +434,14 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | RN15 | `run_returns_false_when_idle` | run() когда нет задач → false | ✅ |
 | RN16 | `runner_fixture.run_processes_128` | Из 129 готовых задач первый run исполняет 128, второй завершает оставшуюся, третий возвращает false. Проверен порядок всех маркеров и уточнён лимит в Doxygen runner::run(). | ✅ |
 | RN17 | `load_empty` | Новый runner публикует нулевой runnable load | ✅ |
-| RN18 | `load_tracks_attach_completion` | Attach увеличивает load, completion возвращает его к нулю | ✅ |
+| RN18 | `load_tracks_attach_completion` | Внешний и вложенный локальный attach учитывают каждый узел до завершения. Нагрузка проходит последовательность 1, 2, 1, 0 | ✅ |
 | RN19 | `empty_all_pools` | Все три пула пусты → empty() = true | ✅ |
 | RN20 | `empty_with_tasks` | Есть задачи в любом пуле → empty() = false | ✅ |
 | RN21 | `runner_move` | Move-конструктор переносит задачи | ✅ |
 | RN22 | `attach_and_run` | attach(task) + run() выполняет задачу | ✅ (добавлен) |
 | RN23 | `suspending_task_run` | Задача с таймаутом обрабатывается раннером | ✅ (добавлен) |
-| RN24 | `declined_redirect_retains_source_load` | Отказ router redirect сохраняет source load до reattach publication | ✅ |
-| RN25 | `polling_declined_redirect_retains_source_load` | Polling task сохраняет тот же непрерывный accounting | ✅ |
+| RN24 | `declined_redirect_retains_source_load` | При отказе redirect сохраняется нагрузка отправителя. Роутер из деструктора не попадает в следующую итерацию | ✅ |
+| RN25 | `polling_declined_redirect_retains_source_load` | Та же проверка нагрузки и замены роутера при обработке очереди polling | ✅ |
 
 ---
 
@@ -461,7 +461,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | D8 | `interrupt_signal` | interrupt() публикует конкретный `interruption_signal` и только его | ✅ |
 | D9 | `terminate_signal` | terminate() публикует конкретный `termination_signal` и только его | ✅ |
 | D10 | `reset_signal_drains_all_pending_signals` | смешанный набор signals дренируется полностью, повторный reset идемпотентен | ✅ |
-| D11 | `balanced_selection_uses_every_runner` | равный load распределяется по всем 4 runner-ам без index bias | ✅ |
+| D11 | `balanced_selection_uses_every_runner` | равный load после reload распределяется по всем 2, 3, 4 и 7 раннерам | ✅ |
 | D12 | `dispatcher_fixture.worker_round_lifecycle` | Четыре порции задач после пустых run() исполняются на одном рабочем потоке. Сохранение thread_local счётчика исключает пересоздание потока с тем же ID. Проверен наблюдаемый цикл ожидания и пробуждения без измерения времени сна. | ✅ |
 | D13 | `dispatcher_fixture.dispatcher_reload_during_run` | Вместо удалённого fetch_config проверен публичный reload. После смены g_config._runners_amount с 1 на 3 и освобождения dispatcher задачи видят три разных runner. | ✅ |
 | D14 | `dispatcher_fixture.multi_runner_parallelism` | Четыре задачи одновременно встречаются под condition_variable в четырёх разных потоках, включая поток вызова run(). Ограниченное ожидание выявляет последовательное исполнение. | ✅ |
@@ -798,7 +798,7 @@ B31 закрыт отдельными fs regressions 2026-09-23.
 | SP2 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | Текущий spawn принимает только дочернюю задачу. Родитель явно переходит на выбранный runner, get_runner ребёнка подтверждает наследование цели, join завершается успешно. | ✅ |
 | SP3 | `post_uses_attach_front` | post → задача в начало очереди | ✅ |
 | SP4 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | get_runner возвращает исходный runner до reattach и целевой после возобновления на нём. | ✅ |
-| SP5 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | После выполнения только исходного runner у цели load равен 1, продолжение ещё не началось. Router меняет цель, а публикацию узла выполняет runner после redirect. | ✅ |
+| SP5 | `spawn_extra_fixture.reattach_then_spawn_on_specific_runner` | После выполнения только исходного runner у цели load равен 1, продолжение ещё не началось. Встроенный роутер публикует узел в redirect. | ✅ |
 | SP6 | `roaming_true` | roaming(true) → _flags.roaming = true | ✅ |
 | SP7 | `roaming_false` | roaming(false) → _flags.roaming = false | ✅ |
 | SP8 | `polling_true` | polling(true) → задача идёт в _service_pool | ✅ |
@@ -891,7 +891,7 @@ co_await/co_yield операцию (снимается при её успешн�
 |---|------|--------------|--------|
 | BK1 | `backup_cancel_fires_lifo` | 3 backup + cancel → выполнение в обратном порядке [3,2,1] | ✅ |
 | BK2 | `backup_normal_completion_no_fire` | `co_return` → коллбеки не выполнены | ✅ |
-| BK3 | `backup_destroy_incomplete_fires` | eager promise в main (без runner): ~async() → fire через `ace::schedule` fallback | ✅ |
+| BK3 | `backup_destroy_incomplete_fires`, `observer_separates_backup_from_frame_destruction` | Уничтожение незавершённого владельца планирует backup даже при удержании фрейма наблюдателем | ✅ |
 | BK4 | `backup_fire_scheduled_not_inline` | fire НЕ инлайновый: маркер драйвера (100) до коллбека (1) в канале | ✅ |
 | BK5 | `backup_task_payload_awaited` | task-коллбек co_await-ится до завершения (с его таймером), LIFO-смесь callable/task | ✅ |
 | BK6 | `insure_fires_when_cancelled_during_protected_await` | отмена на защищаемой co_await → страховка сработала | ✅ |
@@ -1013,7 +1013,7 @@ its thread-local protocol.
 | X27 | `or_ping_automaton_loop_no_value_loss` | 2 automaton → or-гонка ping в цикле (8 итераций) → проверка что cancel_yield не разрушает автоматон и не теряет co_yield значения | ✅ (добавлен) |
 | X29 | `kernelic_overflow_buffer_stress` | 6000 висящих read (>4096 ring) → overflow-буфер kernel_entity без ghost SQE → все завершаются | ✅ (покрывает B8/B9/B76; host repeats 10/10) |
 | X30 | `reattach_nullptr_noop` | reattach(nullptr) → await_ready=true, задача не суспендится | ✅ (добавлен) |
-| X31 | `reattach_cross_runner_migration` | 2 раннера: задача мигрирует между ними через reattach_router::redirect | ✅ (добавлен) |
+| X31 | `base_fixture.reattach_cross_runner_migration` | 32 пары переходов между двумя раннерами с проверкой каждой цели | ✅ (добавлен) |
 | X32 | `cancel_spawned_with_channel` (переоткрыт) | spawn → channel.pull → cancel — БЫЛ DISABLED (hang, B7); после фикса channel_router::cancel проходит стабильно | ✅ (переоткрыт) |
 | X33 | `do_timer_on_runner_test` / `do_expire_on_runner_test` (переработаны) | Каждый таймер не раньше своего deadline (F6); relative test дополнительно проверяет exact-once ID и reported duration без hard upper bound (B84) | ✅ (переработаны) |
 
@@ -1053,7 +1053,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | Fixture source | Fixture | GTests |
 |----------------|---------|-------:|
 | `tests/arena_fixture.cpp` | `arena_fixture` | 30 |
-| `tests/backup_fixture.cpp` | `backup_fixture` | 26 |
+| `tests/backup_fixture.cpp` | `backup_fixture` | 27 |
 | `tests/base_fixture.cpp` | `base_fixture` | 19 |
 | `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 29 |
 | `tests/channel_fixture.cpp` | `channel_fixture` | 5 |
@@ -1092,15 +1092,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **665** |
+| **Итого: 40 файлов** | | **666** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **674 ACE** tests:
-665 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
+Default Meson configuration (`ace_entry=false`) регистрирует **675 ACE** tests:
+666 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
 `buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
 становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
 с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 673 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
+capability и содержит 674 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -2001,3 +2001,56 @@ loopback и проверка LSan в профилях ASan не пропуска
 | GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 681/681 | 3325/3325 |
 | GCC 16.2.1, TSan | 673/673 | 3325/3325 |
 | Clang 23.1.7, ASan + UBSan + LSan | 674/674 | 3325/3325 |
+
+## Наблюдатели и время жизни backup
+
+Проверка 2026-12-26 на основе `00853f2`.
+
+- `backup_fixture.observer_separates_backup_from_frame_destruction`
+  сопоставляет необработанное исключение, явную отмену и уничтожение
+  незавершённого владельца. Проверяет статус во время раскрутки,
+  отложенный однократный вызов backup и момент разрушения локального
+  объекта при удержании фрейма наблюдателем.
+- `context_fixture.rule_selects_promise_router` проверяет, что после
+  удаления владельца два наблюдателя используют один пользовательский
+  роутер с приватным переопределением и одноразовым результатом. Другой
+  фрейм получает независимое состояние. Новые предельные размеры для
+  `task` и `promise<>` на x86-64 составляют 72 и 56 байт. На `00853f2`
+  обе проверки не компилируются из-за размеров 88 и 72 байта.
+- `control_block_fixture.handle_finished` воспроизводил SIGSEGV на
+  `00853f2` при попытке чтения результата из завершённого блока без
+  роутера. Теперь операция возвращает false и сохраняет значение приёмника.
+- `dispatcher_fixture.balanced_selection_uses_every_runner` проверяет
+  загрузку на 2, 3, 4 и 7 раннерах с перезагрузкой конфигурации.
+  Для каждого размера проверяются все адресаты и разница нагрузок.
+- В `runner_fixture` тесты RN24 и RN25 отклоняют две переадресации
+  подряд. При первой деструктор устанавливает другой роутер. На
+  промежуточной реализации без повторной проверки слота оба теста
+  падали при вызове его `redirect()`. В общем пути повторная очистка
+  сохранена, прямую передачу использует только встроенный `reattach`.
+- RN18 проверяет постановку родителя из внешнего потока и дочерней
+  задачи через локальный `attach`. При исчерпании внешней очереди
+  первый раунд завершается с одной задачей в локальной очереди.
+  Второй раунд выполняет её один раз и обнуляет счётчик.
+- `base_fixture.reattach_cross_runner_migration` выполняет 32 пары
+  переходов и проверяет 64 результата. SP5 проверяет отдельно, что
+  исходный раннер опубликовал один узел и продолжение наследует цель.
+
+В отдельной сборке GCC без санитайзеров семь наборов (backup, context,
+control_block, dispatcher, runner, base, spawn_extra) прошли три
+перемешанных запуска по 163 теста. Вторую сборку
+`dispatcher_fixture` выполнили с `-U__SIZEOF_INT128__` для проверки
+ветви с делением по модулю. Все 25 тестов прошли три раза с
+`--gtest_shuffle`. Это проверка выбора ветви на GCC x86-64.
+
+Для полных проверок выполнены `meson setup --reconfigure`, `meson compile`,
+`meson test --suite ace --no-rebuild --print-errorlogs --num-processes 6`
+и `ace_tests --gtest_shuffle --gtest_repeat=5` через
+`tests/sanitized_test_runner.py`. На хосте доступны io_uring и loopback.
+Ошибок, диагностик санитайзеров и пропусков нет.
+
+| Профиль | Meson | Перемешанные GTests |
+|---|---:|---:|
+| GCC 16.2.1, ASan + UBSan + LSan, ace_entry=true | 682/682 | 3330/3330 |
+| GCC 16.2.1, TSan | 674/674 | 3330/3330 |
+| Clang 23.1.7, ASan + UBSan + LSan | 675/675 | 3330/3330 |

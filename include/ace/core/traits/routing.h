@@ -89,9 +89,9 @@ namespace ace::core::traits {
      * @brief Abstract interface for routers that manage a coroutine's
      *        external control block (join / cancel from outside the scheduler).
      *
-     * @details This router is installed into a @c control_block by
-     * @c async::setup_control_block() and accessed through
-     * @c control_block_handle.  It allows external code to:
+     * @details A @c control_block_handle calls the operations bound to its
+     * prefix. They resolve a built-in router on demand or reuse the custom
+     * router owned by the frame. External code can use:
      *  - @c redirect(waiter) — register a waiter that will be resumed when the
      *    producer coroutine finishes.
      *  - @c cancel() — request cancellation of the producer coroutine.

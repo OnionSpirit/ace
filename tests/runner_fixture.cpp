@@ -93,12 +93,31 @@ TEST_F(runner_fixture, load_empty) {
     EXPECT_EQ(0u, runner.load());
 }
 
-// Verifies that attach publishes runnable load and terminal execution removes it.
+// External and nested local attaches each count one node until its completion.
 TEST_F(runner_fixture, load_tracks_attach_completion) {
     ace::core::runner runner;
-    runner.attach(dummy_task());
+    int calls = 0;
+    auto child = [&]() -> ace::task {
+        ++calls;
+        EXPECT_EQ(1u, runner.load());
+        co_return;
+    };
+    auto parent = [&]() -> ace::task {
+        runner.attach(child());
+        // The parent still counts and the child must be queued, never run inline.
+        EXPECT_EQ(2u, runner.load());
+        EXPECT_EQ(0, calls);
+        co_return;
+    };
+    runner.attach(parent());
     EXPECT_EQ(1u, runner.load());
     EXPECT_TRUE(runner.run());
+    // The external queue is now exhausted. Its empty probe ends this
+    // pumping round and selects the local queue for the next one.
+    EXPECT_EQ(0, calls);
+    EXPECT_EQ(1u, runner.load());
+    EXPECT_TRUE(runner.run());
+    EXPECT_EQ(1, calls);
     EXPECT_EQ(0u, runner.load());
 }
 
@@ -129,23 +148,35 @@ struct declined_redirect : ace::core::traits::future_traits<declined_redirect> {
     IMPORT_FUTURE_ENV(declined_redirect)
     ace::core::runner& source;
     std::size_t& observed;
-    declined_redirect(ace::core::runner& runner, std::size_t& load)
-        : source(runner), observed(load) {}
+    bool replace;
+    declined_redirect(ace::core::runner& runner, std::size_t& load, bool replace_on_release)
+        : source(runner), observed(load), replace(replace_on_release) {}
+
+    struct replacement final : ace::runner_router {
+        bool redirect(ace::omni_node) override {
+            ADD_FAILURE() << "A router installed during cleanup escaped to the next dispatch";
+            return false;
+        }
+    };
 
     struct router final : ace::runner_router {
         ace::core::runner& source;
         std::size_t& observed;
+        ace::task::runner_router_slot_t* slot;
         bool redirected = false;
-        router(ace::core::runner& runner, std::size_t& load)
-            : source(runner), observed(load) {}
+        router(ace::core::runner& runner, std::size_t& load, ace::task::runner_router_slot_t* target)
+            : source(runner), observed(load), slot(target) {}
         bool redirect(ace::omni_node) override { redirected = true; return false; }
         ~router() override {
-            if (redirected)
-                observed = source.load();
+            if (not redirected) return;
+            observed = source.load();
+            // reset() clears the pointer before invoking the custom destructor.
+            if (slot) *slot = replacement {};
         }
     };
     bool await_suspend(auto coroutine) {
-        coroutine.promise()._runner_router = router {source, observed};
+        auto& slot = coroutine.promise()._runner_router;
+        slot = router {source, observed, replace ? &slot : nullptr};
         return true;
     }
     void await_resume() {}
@@ -158,7 +189,15 @@ ace::task observe_declined_redirect(
         co_await ace::futures::polling(true);
         co_await ace::suspend {};
     }
-    co_await declined_redirect(runner, observed);
+    // The first attempt also exercises the service queue when polling.
+    for (bool replace : {true, false}) {
+        observed = 0;
+        co_await declined_redirect(runner, observed, replace);
+        // Each continuation must see its own router retired before the
+        // destination acquires a second reference to the runnable node.
+        EXPECT_EQ(1u, observed);
+        EXPECT_EQ(1u, runner.load());
+    }
     finished = true;
 }
 

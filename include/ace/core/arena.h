@@ -186,7 +186,7 @@ namespace ace::core {
                 arena* _instance;
 
                 // Keep pool construction out of the per-allocation TLS lookup.
-                [[gnu::cold, gnu::noinline]] owner() : _instance(new arena) {}
+                ACE_COLD ACE_NOINLINE owner() : _instance(new arena) {}
 
                 ~owner() { _instance->retire(); }
             };
@@ -433,7 +433,7 @@ namespace ace::core {
          * @return Initialised header with one new owner reference.
          * @throws std::bad_alloc if the allocation fails.
          */
-        [[nodiscard, gnu::noinline]] chunk_header* obtain_uncached(std::size_t total, bool transient) {
+        [[nodiscard]] ACE_NOINLINE chunk_header* obtain_uncached(std::size_t total, bool transient) {
             void* mem = nullptr;
             if (transient) {
                 mem = std::malloc(total);
@@ -475,7 +475,7 @@ namespace ace::core {
          * @brief Check the drain interval when both limit and occupancy are nonzero.
          * @details Occupancy above the limit requires a drain on every operation.
          */
-        [[gnu::noinline]] void drain_limited() {
+        ACE_NOINLINE void drain_limited() {
             const auto every = cfg::g_config._max_allocation_size / _occupied;
             if (every == 0 or (_op_counter % every) == 0) drain_channel();
         }
@@ -513,7 +513,7 @@ namespace ace::core {
          * acquire part makes every detached link visible. A late notification
          * for an already drained stack simply yields an empty list next time.
          */
-        [[gnu::noinline]] void drain_pooled() noexcept {
+        ACE_NOINLINE void drain_pooled() noexcept {
             auto mask = _extern_release._pending.exchange(0, std::memory_order_relaxed);
             while (mask != 0) {
                 auto& stack = _extern_release._released_chunks[std::countr_zero(mask)].head;

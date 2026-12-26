@@ -31,7 +31,7 @@ struct alignas(16) aligned_local {
 };
 
 template <std::size_t PayloadSize>
-[[gnu::noinline]] ace::task aligned_coroutine(int& destroyed, std::uintptr_t& before, std::uintptr_t& after) {
+ACE_NOINLINE ace::task aligned_coroutine(int& destroyed, std::uintptr_t& before, std::uintptr_t& after) {
     aligned_local<PayloadSize> local(destroyed);
     before = reinterpret_cast<std::uintptr_t>(&local);
     co_await std::suspend_always {};

@@ -65,10 +65,18 @@ namespace ace::core {
          * @param slot Exception captured by the child promise.
          * @throws The captured exception or std::logic_error on a second attempt.
          */
-        [[noreturn, gnu::cold, gnu::noinline]] inline void rethrow_failure(std::exception_ptr& slot) {
+        [[noreturn]] ACE_COLD ACE_NOINLINE inline void rethrow_failure(std::exception_ptr& slot) {
             if (auto failure = std::exchange(slot, {}))
                 std::rethrow_exception(failure);
             throw std::logic_error("async failure already consumed");
+        }
+
+        /**
+         * @brief Share the empty-await diagnostic across coroutine types.
+         * @throws std::invalid_argument Always, including for a moved-from task.
+         */
+        [[noreturn]] ACE_COLD ACE_NOINLINE inline void throw_empty_async() {
+            throw std::invalid_argument("cannot await an empty async");
         }
 
         /// @brief Active while forced teardown prevents suspended code from releasing guards.
@@ -235,8 +243,18 @@ namespace ace::core {
          * until the last reference, including any outstanding I/O, is released.
          * Report only failures that never reached a direct awaiting caller.
          */
-        ~async() override {
-            if (not _coroutine) return;
+        ACE_INLINE ~async() override {
+            // After a move the compiler can discard the entire empty cleanup.
+            if (_coroutine) release_owner();
+        }
+
+    private:
+        /**
+         * @brief Retire a non-empty task and release its owning reference.
+         * @details Keep cancellation and final frame destruction shared by all
+         * callers. The last release may invalidate the promise immediately.
+         */
+        ACE_NOINLINE void release_owner() noexcept {
             auto& promise = _coroutine.promise();
             const auto state = promise.status();
             if (state != e_finished) [[unlikely]]
@@ -253,12 +271,11 @@ namespace ace::core {
                 detail::destroy_frame(_coroutine);
         }
 
-    private:
         /**
          * @brief Separate cancellation and unconsumed diagnostics from normal completion.
          * @param state Lifecycle immediately before the owner gives up its frame.
          */
-        [[gnu::noinline]] void retire_unfinished(promise_lifecycle state) noexcept {
+        ACE_NOINLINE void retire_unfinished(promise_lifecycle state) noexcept {
             auto& promise = _coroutine.promise();
             if (state != e_failed) promise.status(e_canceled);
             else if (promise._exception) std::fputs("Unhandled exception.\n", stderr);
@@ -546,7 +563,7 @@ namespace ace::core {
          * @throws std::invalid_argument if the coroutine has no frame.
          */
         ACE_INLINE bool drive() {
-            if (not _coroutine) throw std::invalid_argument("cannot await an empty async");
+            if (not _coroutine) detail::throw_empty_async();
             if (_coroutine.done()) return true;
             if (_coroutine.promise().status() == e_canceled) return true;
             // NOTE: Necessary to create execution gap to read yield value from calling side

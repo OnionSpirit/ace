@@ -1094,6 +1094,8 @@ namespace ace::io::detail {
 
         /**
          * @brief Formats @p args into memory obtained from @p mem_selector.
+         * @details Keep the sizing and formatting passes together in one body
+         * per selector and argument pack, shared by all call sites.
          * @tparam mem_selector Member function selecting append (@c memtail) or prepend (@c memhead) memory.
          * @tparam Args Format argument types.
          * @param fmt Format string.
@@ -1102,7 +1104,7 @@ namespace ace::io::detail {
          */
         template <void* (buffer::*mem_selector)(std::size_t), class... Args>
         requires (sizeof...(Args) > 0)
-        bool emplace(std::format_string<Args...>&& fmt, Args&&... args) {
+        ACE_NOINLINE bool emplace(std::format_string<Args...>&& fmt, Args&&... args) {
             const size_t len = std::formatted_size(std::forward<std::format_string<Args...>>(fmt), std::forward<Args>(args)...);
             if (auto mem = static_cast<char*>((this->*mem_selector)(len))) {
                 std::format_to_n(mem, len, std::forward<std::format_string<Args...>>(fmt), std::forward<Args>(args)...);

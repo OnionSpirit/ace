@@ -234,7 +234,8 @@ TEST_F(context_fixture, empty_async_rejects_observation_and_await) {
     auto await_empty = [](ace::task& operation, bool& result) -> ace::task {
         try {
             co_await operation;
-        } catch (const std::invalid_argument&) {
+        } catch (const std::invalid_argument& error) {
+            EXPECT_STREQ("cannot await an empty async", error.what());
             result = true;
         }
     };
@@ -354,12 +355,28 @@ TEST_F(context_fixture, is_exist_false_when_done) {
     EXPECT_FALSE(t.is_exist());
 }
 
-// Verifies that moving a task clears the source coroutine handle.
+// Moving a task clears the source. Its destruction must leave the new owner's frame intact.
 TEST_F(context_fixture, async_move_leaves_source_null) {
     auto t = completed_task();
     ace::task moved(std::move(t));
     // A null source prevents both task destructors from destroying the same frame.
     EXPECT_EQ(nullptr, t._coroutine);
+
+    int destroyed = 0;
+    {
+        auto transfer = [](int& count) {
+            auto source = tracked_task(std::make_unique<lifetime_token>(count), false);
+            return ace::task{std::move(source)};
+        };
+        auto owner = transfer(destroyed);
+        // The source is already gone. Only the returned task owns the suspended frame.
+        EXPECT_EQ(0, destroyed);
+        ASSERT_TRUE(owner.is_exist());
+        owner.awake();
+        EXPECT_TRUE(owner.observe().finished());
+        EXPECT_EQ(0, destroyed);
+    }
+    EXPECT_EQ(1, destroyed);
 }
 
 // Verifies replacement releases each old frame exactly once across lifecycle and observer states.

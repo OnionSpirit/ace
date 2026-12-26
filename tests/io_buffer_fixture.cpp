@@ -308,6 +308,10 @@ TEST_F(io_buffer_fixture, buffer_prepend_format) {
     buffer.append("world");
     buffer.prepend("hello ");
     EXPECT_EQ("hello world", buffer.as<std::string>());
+    // Exercise the formatting overload with a nonempty argument pack and an lvalue.
+    int id = 42;
+    ASSERT_TRUE(buffer.prepend("[{:04}] ", id));
+    EXPECT_EQ("[0042] hello world", buffer.as<std::string>());
 }
 
 // Verifies that string-view prepend preserves the expected payload order.

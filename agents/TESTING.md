@@ -2184,3 +2184,27 @@ ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
 ```
 
 Процент покрытия заново не измерялся.
+
+## Очистка после перемещения async
+
+`context_fixture.async_move_leaves_source_null` дополнительно проверяет
+уничтожение источника до первого возобновления получателя. Единственная
+копия токена живёт до освобождения фрейма. В
+`context_fixture.empty_async_rejects_observation_and_await` проверяются
+тип и сообщение исключения для пустого ожидания. В
+`io_buffer_fixture.buffer_prepend_format` проверяется вставка с форматной
+строкой и lvalue-аргументом перед уже записанными данными.
+
+После сборки Ninja на Linux выполнено
+`meson test --no-rebuild --suite ace --print-errorlogs -j 6`. Пройдены
+692/692 в GCC 16.2.1 с ASan, UBSan, LSan и ace_entry, 685/685 в Clang
+23.1.7 с ASan, UBSan, LSan и 684/684 в GCC с TSan. Пропусков нет.
+В GCC с ASan дополнительно прошли пять перемешанных запусков по 254 теста.
+
+```bash
+ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
+  '--gtest_filter=arena_fixture.*:io_buffer_fixture.*:spawn_fixture.*:control_block_fixture.*:spawn_extra_fixture.*:backup_fixture.*:base_fixture.nested_*:compose_extra_fixture.nested_*:context_fixture.*:yield_fixture.*:runner_fixture.*:channel_fixture.*:dispatcher_fixture.*'
+```
+
+Синтаксис размещения атрибутов также проверен Clang с целевой платформой
+`x86_64-pc-windows-msvc`. Сборка всего ACE с MSVC не проводилась.

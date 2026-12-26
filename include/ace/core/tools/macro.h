@@ -54,6 +54,31 @@ typedef struct {} ACE_EMPTY_TYPE;
 #define ACE_INLINE inline
 #endif
 
+/**
+ * @brief Keep a function call out of the caller's generated body.
+ * @details Expands to the compiler's no-inline annotation when supported.
+ */
+#if defined(_MSC_VER)
+#define ACE_NOINLINE __declspec(noinline)
+#elif defined(__clang__) || defined(__GNUC__)
+#define ACE_NOINLINE __attribute__((noinline))
+#else
+#define ACE_NOINLINE
+#endif
+
+/**
+ * @brief Mark a function as infrequently executed where the compiler supports it.
+ * @details GCC and Clang use this hint for optimisation and code placement.
+ * MSVC has no equivalent function annotation, so its expansion is empty.
+ */
+#if defined(_MSC_VER)
+#define ACE_COLD
+#elif defined(__clang__) || defined(__GNUC__)
+#define ACE_COLD __attribute__((cold))
+#else
+#define ACE_COLD
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 /// @brief Weak symbol attribute (GCC/Clang) — allows user override of @c main().
 #define ACE_WEAK __attribute__((weak))

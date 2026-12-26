@@ -87,7 +87,7 @@ namespace ace::core {
          * @param message Diagnostic for the attempted read or write.
          * @throws std::runtime_error Always, as the promise has no control block.
          */
-        [[noreturn, gnu::cold]] static void missing_block(const char* message) {
+        [[noreturn]] ACE_COLD static void missing_block(const char* message) {
             throw std::runtime_error(message);
         }
 

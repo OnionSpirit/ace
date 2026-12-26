@@ -140,7 +140,7 @@ namespace ace::core {
          * @param state Selector local to the submitting thread.
          * @param runners Configured runner count, at least two for automatic sampling.
          */
-        [[gnu::cold, gnu::noinline]] static void init_selector(selector_state& state, std::size_t runners) noexcept {
+        ACE_COLD ACE_NOINLINE static void init_selector(selector_state& state, std::size_t runners) noexcept {
             state._runners = runners;
             state._random ^= static_cast<std::uint64_t>(
                 std::hash<std::thread::id> {}(std::this_thread::get_id()));

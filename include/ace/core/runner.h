@@ -389,7 +389,7 @@ namespace ace::core {
         void discard_queued_tasks() noexcept;
 
         /// @brief Advance every transition, waking only a registered dispatcher or external listener.
-        void signal_activity() noexcept {
+        ACE_NOINLINE void signal_activity() noexcept {
             if (not _activity_epoch) return;
             _activity_epoch->fetch_add(1, std::memory_order_seq_cst);
             if (_waiting.activity == nullptr or _waiting.activity->load(std::memory_order_seq_cst) != 0)

@@ -123,6 +123,12 @@ runner/router state, waiters, lifecycle status, roaming/polling flags и return 
 yield storage. `initial_suspend()` делегирует `Rule::initial_result()`, а
 `final_suspend()` сохраняет frame до корректного освобождения observers.
 
+Деструктор `async` проверяет наличие фрейма. После перемещения в `spawn`
+или в очередь у источника остаётся пустой дескриптор, и очистка ему не нужна.
+Для непустой корутины `release_owner()` выполняет отмену при необходимости,
+будит ожидающих, снимает роутер и освобождает ссылку владельца. При последней
+ссылке фрейм уничтожается, поэтому обращаться к promise после этого нельзя.
+
 В `promise_traits` одна структура `promise_flags _flags` с битами
 `roaming`, `polling`, `visit_only` и `retained_operation`. Все биты
 разделяют одну область памяти. Передача узла между раннерами сериализует
@@ -811,7 +817,12 @@ Source остаётся пустым и пригодным к повторном
 | `include/ace/core/tools/id_alloc.h` | `id_allocator`, `async_id_allocator`. |
 | `include/ace/core/tools/lifetime.h` | Debug lifetime tracer. |
 | `include/ace/core/tools/testing_toolkit.h` | Общая CRTP-база: закрытый `define_tools()`, публичный `debug_tools`. |
-| `include/ace/core/tools/macro.h` | Cache-line, router storage, diagnostics, `is_debug` и inline macros. |
+| `include/ace/core/tools/macro.h` | Выравнивание, диагностика, `is_debug` и атрибуты `ACE_INLINE`, `ACE_NOINLINE`, `ACE_COLD`, `ACE_WEAK`. |
+
+Компиляторные атрибуты задаются в `macro.h`. Для GCC и Clang
+`ACE_NOINLINE` и `ACE_COLD` обозначают запрет встраивания и редкий путь.
+В MSVC для первого используется `__declspec(noinline)`, второй пуст.
+Если подходящего атрибута нет, корректность кода сохраняется без него.
 
 ## Критические ограничения
 

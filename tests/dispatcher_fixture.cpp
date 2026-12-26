@@ -295,6 +295,43 @@ TEST_F(dispatcher_fixture, concurrent_schedule_during_run_executes_before_quiesc
     EXPECT_EQ(static_cast<std::size_t>(scheduled), completed.load());
 }
 
+// A worker finishing its previous round must leave later submissions for the next run().
+TEST_F(dispatcher_fixture, submissions_between_runs_wait_for_next_run) {
+    ace::cfg::g_config._runners_amount = 2;
+    ASSERT_TRUE(ace::reload());
+    std::vector<ace::core::runner*> owners(2);
+    ace::schedule(report_runner(owners, 0));
+    ace::schedule(report_runner(owners, 1));
+    ace::run();
+    ASSERT_NE(owners[0], owners[1]);
+    const auto* main = ace::core::dispatcher::local_service_runner();
+    auto* worker = owners[0] == main ? owners[1] : owners[0];
+
+    std::atomic_bool allowed = false;
+    std::atomic_size_t early{}, completed{};
+    auto check = [&]() -> ace::task {
+        if (not allowed.load()) ++early;
+        ++completed;
+        co_return;
+    };
+    constexpr std::size_t rounds = 4096;
+    for (std::size_t i = 0; i < rounds; ++i) {
+        // Prepare the frame up front to publish immediately after the worker's
+        // load reaches zero, while its old pull loop may still have budget.
+        auto next = check();
+        ace::schedule(simple_dispatched(), worker);
+        ace::run();
+        allowed.store(false);
+        ace::schedule(std::move(next), worker);
+        std::this_thread::yield();
+        allowed.store(true);
+        ace::run();
+    }
+    EXPECT_EQ(0u, early.load());
+    EXPECT_EQ(rounds, completed.load());
+    EXPECT_TRUE(ace::empty());
+}
+
 // In a fresh Meson test process, an invalid initial count must still leave a usable main runner.
 TEST_F(dispatcher_fixture, zero_initial_count_keeps_main_runner) {
     ace::cfg::g_config._runners_amount = 0;

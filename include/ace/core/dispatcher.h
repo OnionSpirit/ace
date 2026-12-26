@@ -11,7 +11,8 @@
  * - The <b>main thread</b> runs @c runner[0] directly from @c dispatcher::run().
  * - Persistent <b>worker threads</b> drive runners 1..N-1 and sleep on atomic
  *   epochs while no run is active or their runner has no runnable work.
- * - @c run() drives runner 0 and blocks until every published per-runner load is zero.
+ * - @c run() drives runner 0 and waits for zero load and the end of admitted
+ *   worker rounds. Later submissions wait for the next call.
  *
  * ### Task assignment
  *
@@ -103,7 +104,7 @@ namespace ace::core {
      * @c runner per configured thread, launches worker @c jthreads for runners
      * 1..N-1, and runs runner 0 on the calling thread inside @c run().
      *
-     * The @c run() call blocks until all runner loads are zero. Tasks are
+     * The @c run() call waits for workers to finish their last pulls. Tasks are
      * distributed by bounded load-aware sampling unless explicitly targeted.
      */
     class dispatcher : public dispatcher_testing::debug_tools {
@@ -113,8 +114,12 @@ namespace ace::core {
          * @details A rejected zero configuration must still leave a main runner.
          * Keep startup out of the accessor used for every scheduled task.
          */
-        ACE_COLD ACE_NOINLINE dispatcher()
-            : _runners(std::max<std::size_t>(cfg::g_config._runners_amount, 1)) {
+        ACE_NOINLINE dispatcher()
+            : _runners([] {
+                // Configure storage before any runner allocates its dummy queue node.
+                (void)configure_nukes_node_allocator();
+                return std::max<std::size_t>(cfg::g_config._runners_amount, 1);
+            }()) {
             bind_runners();
         }
 
@@ -220,10 +225,52 @@ namespace ace::core {
          */
         void bind_runners() noexcept;
 
+        /**
+         * @brief Let workers process queued work after startup or a failed idle check.
+         * @details Open the gate before sampling the loads. In the sequentially
+         * consistent order, a zero-to-one transition either precedes that scan
+         * or wakes the worker itself after the gate opens.
+         */
+        void open_rounds() noexcept {
+            _execution_enabled.store(true, std::memory_order_seq_cst);
+            for (std::size_t runner_id = 1; runner_id < _runners.size(); ++runner_id) {
+                auto& local = _runners[runner_id];
+                if (local._runnable_load.load(std::memory_order_seq_cst) != 0)
+                    local.notify_worker();
+            }
+        }
+
+        /**
+         * @brief Stop further pulls before accepting an idle snapshot.
+         * @param observed Activity epoch sampled before the first load scan.
+         * @return True if the dispatcher may return. Otherwise reopen it to
+         * service work published or migrated during the attempted close.
+         * @details Zero load can precede the end of a worker's pull loop. The
+         * gate store and the admission check pair with the worker's store and
+         * gate check. Either we observe its admission or it observes the closed
+         * gate. Never wait for user work while other workers cannot enter.
+         */
+        bool close_rounds(std::uint64_t observed) noexcept {
+            _execution_enabled.store(false, std::memory_order_seq_cst);
+            for (const auto& owner : _runners) {
+                while (owner._waiting.in_round.load(std::memory_order_seq_cst)) {
+                    if (not owner.quiescent() or _activity_epoch.load(std::memory_order_acquire) != observed)
+                        return false;
+                    std::this_thread::yield();
+                }
+                if (not owner.quiescent()) return false;
+            }
+            return _activity_epoch.load(std::memory_order_acquire) == observed;
+        }
+
         /// @brief Creates persistent workers with rollback on thread-construction failure.
         void ensure_workers();
 
-        /// @brief Requests stop, wakes and joins all persistent workers.
+        /**
+         * @brief Wake every constructed worker after requesting stop and before joining it.
+         * @details Startup rollback can leave only a prefix of the worker set.
+         * Worker zero serves runner one. Runner zero belongs to the caller.
+         */
         void stop_workers() noexcept;
 
         /**
@@ -237,12 +284,7 @@ namespace ace::core {
          * @return Reference to the unique dispatcher instance.
          */
         static dispatcher &get_instance() {
-            // Share the singleton's initialization guard. Queue construction
-            // needs the allocator before its first dummy node, even before main().
-            static dispatcher instance = [] {
-                (void)configure_nukes_node_allocator();
-                return dispatcher{};
-            }();
+            static dispatcher instance;
             return instance;
         }
 
@@ -362,10 +404,10 @@ inline void ace::core::dispatcher::bind_runners() noexcept {
 
 inline void ace::core::dispatcher::stop_workers() noexcept {
     _execution_enabled.store(false, std::memory_order_release);
-    for (auto& worker : _workers)
-        worker.request_stop();
-    for (std::size_t runner_id = 1; runner_id < _runners.size(); ++runner_id)
-        _runners[runner_id].notify_worker();
+    for (std::size_t i = 0; i < _workers.size(); ++i) {
+        _workers[i].request_stop();
+        _runners[i + 1].notify_worker();
+    }
     _workers.clear();
 }
 
@@ -384,8 +426,9 @@ inline void ace::core::dispatcher::ensure_workers() {
                         toolkit_t::_worker_start_hook(runner_id);
                 }
             }();
-            _workers.emplace_back(
-                std::bind_front(&dispatcher::worker_tf, this), runner_id);
+            _workers.emplace_back([this, runner_id](const std::stop_token& stop) {
+                worker_tf(stop, runner_id);
+            });
         }
     } catch (...) {
         stop_workers();
@@ -398,23 +441,24 @@ inline void ace::core::dispatcher::worker_tf(
     const std::size_t worker_id) noexcept
 {
     runner& local_runner = _runners[worker_id];
-    std::stop_callback wake_on_stop {
-        stoken,
-        [&local_runner] { local_runner.notify_worker(); }
-    };
     std::uint32_t polling_rounds = 0;
 
     while (not stoken.stop_requested()) {
         const std::uint64_t observed = local_runner.wake_epoch();
-        if (not _execution_enabled.load(std::memory_order_acquire) or local_runner.load() == 0) {
-            if (not stoken.stop_requested()
-                and (not _execution_enabled.load(std::memory_order_acquire) or local_runner.load() == 0))
+        if (not _execution_enabled.load(std::memory_order_seq_cst) or local_runner.load() == 0) {
+            if (not stoken.stop_requested())
                 local_runner.wait_for_work(observed);
             polling_rounds = 0;
             continue;
         }
 
-        run_round(local_runner, polling_rounds);
+        // Claim the whole busy period, then recheck the gate before touching
+        // a queue. The earlier check could have raced with close_rounds().
+        auto& in_round = local_runner._waiting.in_round;
+        in_round.store(true, std::memory_order_seq_cst);
+        while (_execution_enabled.load(std::memory_order_seq_cst) and local_runner.load() != 0)
+            run_round(local_runner, polling_rounds);
+        in_round.store(false, std::memory_order_release);
     }
 }
 
@@ -521,10 +565,11 @@ namespace ace {
     /**
      * @brief Execute all scheduled tasks — blocks until the queue is empty.
      * @details Launches worker threads for runners 1..N-1, runs runner 0
-     * on the calling thread, and polls until all runners report no tasks in an
-     * activity-epoch-stable snapshot. Workers start executing only after all
-     * threads have been constructed. A startup exception leaves scheduled tasks
-     * untouched, so the caller can retry run().
+     * on the calling thread, and polls until all runners report no tasks in a
+     * stable activity snapshot. Wait for previous worker pulls to end so a
+     * submission after return cannot run before the next call. Workers start
+     * executing only after all threads have been constructed. A startup
+     * exception leaves scheduled tasks untouched, so the caller can retry run().
      * @throws std::logic_error if already running or shutting down.
      * @throws std::system_error on worker construction failure.
      * @throws std::bad_alloc on worker storage allocation failure.
@@ -543,9 +588,7 @@ namespace ace {
             throw;
         }
 
-        self._execution_enabled.store(true, std::memory_order_release);
-        for (std::size_t runner_id = 1; runner_id < self._runners.size(); ++runner_id)
-            self._runners[runner_id].notify_worker();
+        if (not self._workers.empty()) self.open_rounds();
 
         std::uint32_t polling_rounds = 0;
         while (true) {
@@ -560,8 +603,10 @@ namespace ace {
                 // A runnable node may migrate from a runner not yet visited by
                 // empty() to one already visited. Accept the O(N) snapshot only
                 // if no 0->1 or 1->0 transition occurred during the scan.
-                if (self._activity_epoch.load(std::memory_order_acquire) == observed)
-                    break;
+                if (self._activity_epoch.load(std::memory_order_acquire) != observed)
+                    continue;
+                if (self._workers.empty() or self.close_rounds(observed)) break;
+                self.open_rounds();
                 continue;
             }
             if (main_runner.quiescent())
@@ -569,7 +614,6 @@ namespace ace {
                                              core::detail::activity_waiters, main_runner._waiting.spins);
         }
 
-        self._execution_enabled.store(false, std::memory_order_release);
         self._run_active.store(false, std::memory_order_release);
     }
 

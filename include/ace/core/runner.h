@@ -133,6 +133,7 @@ namespace ace::core {
             mutable std::atomic_uint workers {}; ///< Threads registered for a blocking wake epoch wait.
             bool shared_epoch {}; ///< Only dispatcher epochs have a known waiter count.
             std::uint8_t spins { 80 }; ///< Active checks before parking, disabled on oversubscribed dispatchers.
+            std::atomic_bool in_round {}; ///< Claim worker admission before checking the gate and until all pulls end.
             int timer = -1; ///< Owner-only monotonic timer, allocated lazily for deadline sleeps.
             std::atomic_int alarm {-1}; ///< Borrowed timer descriptor published only during an interruptible wait.
 

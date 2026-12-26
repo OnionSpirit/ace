@@ -1,12 +1,15 @@
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -292,6 +295,18 @@ TEST_F(dispatcher_fixture, concurrent_schedule_during_run_executes_before_quiesc
     EXPECT_EQ(static_cast<std::size_t>(scheduled), completed.load());
 }
 
+// In a fresh Meson test process, an invalid initial count must still leave a usable main runner.
+TEST_F(dispatcher_fixture, zero_initial_count_keeps_main_runner) {
+    ace::cfg::g_config._runners_amount = 0;
+    EXPECT_FALSE(ace::reload());
+    // Automatic scheduling needs a valid destination even before any successful reload.
+    std::atomic_size_t completed{};
+    ace::schedule(increment(completed));
+    ace::run();
+    EXPECT_EQ(1u, completed.load());
+    EXPECT_TRUE(ace::empty());
+}
+
 // Verifies that zero-runner reload is rejected without corrupting the old dispatcher.
 TEST_F(dispatcher_fixture, reload_zero_is_transactional) {
     ace::cfg::g_config._runners_amount = 2;
@@ -305,6 +320,40 @@ TEST_F(dispatcher_fixture, reload_zero_is_transactional) {
     ace::run();
     // Both old runners remaining observable proves that rejection did not partially commit.
     EXPECT_EQ(2u, std::set<ace::core::runner*>(runners.begin(), runners.end()).size());
+}
+
+// A failed first construction must leave the singleton available to concurrent publishers.
+TEST_F(dispatcher_fixture, failed_start_allows_concurrent_retry) {
+    // This exceeds vector<runner>::max_size(), so the constructor fails before allocating storage.
+    ace::cfg::g_config._runners_amount = std::numeric_limits<std::size_t>::max();
+    ASSERT_FALSE(ace::reload());
+    ace::cfg::g_config._runners_amount = 1;
+
+    constexpr int producers = 4;
+    std::barrier start(producers);
+    std::atomic_bool aborted{};
+    std::atomic_size_t completed{};
+    std::vector<std::jthread> threads;
+    threads.reserve(producers);
+    try {
+        for (int i = 0; i < producers; ++i) {
+            threads.emplace_back([&] {
+                auto task = increment(completed);
+                start.arrive_and_wait();
+                if (not aborted.load()) ace::schedule(std::move(task));
+            });
+        }
+    } catch (...) {
+        // A jthread stop request cannot release a barrier missing its last participants.
+        aborted.store(true);
+        for (auto i = threads.size(); i < producers; ++i) start.arrive_and_drop();
+        throw;
+    }
+    threads.clear();
+    // All producers must have published to the same dispatcher observed by run().
+    ace::run();
+    EXPECT_EQ(static_cast<std::size_t>(producers), completed.load());
+    EXPECT_TRUE(ace::empty());
 }
 
 // Verifies that reload rejects pending work and preserves it for the old configuration.

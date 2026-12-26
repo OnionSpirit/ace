@@ -108,11 +108,13 @@ namespace ace::core {
      */
     class dispatcher : public dispatcher_testing::debug_tools {
 
-        /// @brief Creates runners and worker states from the current configuration.
-        dispatcher() {
-            const std::size_t initial_runners = std::max<std::size_t>(
-                cfg::g_config._runners_amount, 1);
-            _runners.resize(initial_runners);
+        /**
+         * @brief Construct the initial runner set once, without a vector growth path.
+         * @details A rejected zero configuration must still leave a main runner.
+         * Keep startup out of the accessor used for every scheduled task.
+         */
+        ACE_COLD ACE_NOINLINE dispatcher()
+            : _runners(std::max<std::size_t>(cfg::g_config._runners_amount, 1)) {
             bind_runners();
         }
 
@@ -235,10 +237,12 @@ namespace ace::core {
          * @return Reference to the unique dispatcher instance.
          */
         static dispatcher &get_instance() {
-            // Configure Nukes before constructing runner queues: their dummy
-            // nodes are the first dynamic queue allocations in a fresh ACE process.
-            (void)configure_nukes_node_allocator();
-            static dispatcher instance;
+            // Share the singleton's initialization guard. Queue construction
+            // needs the allocator before its first dummy node, even before main().
+            static dispatcher instance = [] {
+                (void)configure_nukes_node_allocator();
+                return dispatcher{};
+            }();
             return instance;
         }
 
@@ -463,10 +467,9 @@ namespace ace {
      * @brief Reload the balancer configuration.
      * @details Changing runner count requires idle queues and no retained
      * or external operations. Serialize configuration changes with external scheduling.
-     * Keep this infrequent worker-pool rebuild separate from steady-state dispatch.
      * @return @c true on success, @c false if the requested configuration cannot be applied.
      */
-    ACE_COLD inline bool reload() noexcept {
+    inline bool reload() noexcept {
         try {
             auto& self = core::dispatcher::get_instance();
             const std::size_t candidate = cfg::g_config._runners_amount;

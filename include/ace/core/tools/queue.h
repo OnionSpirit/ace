@@ -106,7 +106,7 @@ namespace ace::core::tools {
          * @brief Publish a whole slab only after allocation and registration succeed.
          * @details Keep the once-per-slab allocation path out of timer and I/O enqueue sites.
          */
-        ACE_COLD ACE_NOINLINE void grow() {
+        ACE_NOINLINE void grow() {
             []<typename toolkit_t = slab_mempool_testing::debug_tools> {
                 if constexpr (is_debug) {
                     if (toolkit_t::_slab_growth_hook)

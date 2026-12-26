@@ -464,23 +464,36 @@ namespace ace::services {
          * @brief Order mixed phases once so each later poll can stop at the first future timer.
          * @param timers Unexpired records from a single millisecond, in registration order.
          * @details A nanosecond remainder has 20 significant bits. Four stable
-         * radix passes need 32 local queue heads and no per-timer allocation.
-         * Moving the links preserves cancellation pointers and FIFO ties.
-         * No router can run until every node is back in the wheel.
+         * radix passes need 32 pairs of links. Detached nodes form temporary
+         * FIFO lists without constructing queues or looking up the slab pool.
+         * Restore queue ownership before any router can cancel a neighbour.
+         * Node addresses and registration order for equal phases stay intact.
          */
         static void sort_phases(core::tools::queue<timer_record>& timers) noexcept {
             constexpr int bits = 5;
             constexpr int count = 1 << bits;
-            time_slot bins[count];
+            /// @brief Keep both ends so a detached timer joins its phase group in constant time.
+            struct chain {
+                timer_node* head{};
+                timer_node* tail{};
+            };
             for (int shift = 0; shift < 20; shift += bits) {
+                chain bins[count]{};
                 while (not timers.empty()) {
                     auto&& node = timers.pop();
-                    const auto index = (node.data()->_fraction.count() >> shift) & (count - 1);
-                    bins[index]._timers.enqueue(std::move(node));
+                    auto& bin = bins[(node.data()->_fraction.count() >> shift) & (count - 1)];
+                    if (bin.tail) bin.tail->next = &node;
+                    else bin.head = &node;
+                    bin.tail = &node;
                 }
-                for (auto& bin : bins)
-                    while (not bin.empty())
-                        timers.enqueue(bin._timers.pop());
+                for (const auto& bin : bins) {
+                    for (auto* node = bin.head; node; ) {
+                        // enqueue() clears the forward link. Save it before restoring ownership.
+                        auto* next = node->next;
+                        timers.enqueue(std::move(*node));
+                        node = next;
+                    }
+                }
             }
         }
 
@@ -563,7 +576,7 @@ namespace ace::services {
          * @throws std::bad_alloc if level or slot storage cannot be allocated.
          */
         template <typename rep_t, typename period_t>
-        ACE_COLD ACE_NOINLINE explicit hierarchical_time_wheel(
+        ACE_NOINLINE explicit hierarchical_time_wheel(
             const std::chrono::duration<rep_t, period_t> tick_duration, const std::size_t slot_count)
             : _current_ts(floor_to_tick(std::chrono::steady_clock::now()))
             , _release_bound(_current_ts)

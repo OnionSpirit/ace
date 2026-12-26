@@ -1,6 +1,6 @@
 # ACE Framework - Benchmarking Guide
 
-> Активные benchmark-карточки, их статусы и результаты новых измерений находятся в `board/Tasks/benchmarks/`. Этот документ хранит инвентарь сценариев, методику и исторические результаты; не является вторым активным backlog.
+> Этот документ хранит инвентарь сценариев, методику и результаты измерений. Отдельные описания выполненных задач удалены; их история доступна в Git.
 
 Названия сценариев в таблицах приведены к текущим идентификаторам. Исторические результаты BM2 относятся к той же нагрузке с миграцией ожидающего.
 
@@ -104,7 +104,7 @@ service ping (4096 ring entries), one runner. Setup allocates observer storage
 outside timing; each iteration measures scheduling, deferred enqueue/moves,
 submission and completion. Every observer must receive exactly one zero result.
 Baseline and result use the same scenario and GCC release options; measurements
-and environment are recorded in `board/Tasks/benchmarks/BM27.md` and issue B60.
+and environment are recorded below under BM27 and issue B60 in `ISSUES.md`.
 
 ## B75: dynamic Nukes queue reclamation (2026-08-30)
 
@@ -272,7 +272,6 @@ Clang 22 release-target успешно собрался, затем
 4.88422M items/s при load average 2.73. Это только smoke result без baseline;
 вывод о регрессии или улучшении не делается.
 
-
 ## Проверка исправлений B52/B77/B79 (2026-09-21)
 
 Использованы существующие BM9, BM11, BM16, BM24 и BM25; новые сценарии не
@@ -323,7 +322,6 @@ scheduler CPU time не заменяет wall-clock latency. BM16 после и�
   --benchmark_min_time=0.05s --benchmark_repetitions=5
 ```
 
-
 ## B80: исключение test-only instrumentation из release (2026-09-22)
 
 Использованы существующие BM9, BM11, BM24 и BM25, без добавления сценариев.
@@ -366,7 +364,6 @@ JSON: `/tmp/ace-toolkit-perf-{1-baseline,2-current,3-current,4-baseline}.json`.
   --benchmark_min_time=0.05s --benchmark_repetitions=5 \
   --benchmark_out=results.json --benchmark_out_format=json
 ```
-
 
 ### Перенос выбора toolkit в CRTP (2026-09-22)
 
@@ -433,7 +430,6 @@ LD_LIBRARY_PATH=/home/ivanm/code/cxx/ace/build-bench/subprojects/benchmark-1.8.4
 Baseline binary: `/tmp/ace-b45-baseline/ace_benchmarks`; current binary:
 `build-bench/ace_benchmarks`. Данные: `/tmp/ace-b45-perf-{1-baseline,2-current,3-current,4-baseline}.json`.
 
-
 ## B85: контроль automaton ping после исправления cancellation (2026-09-25)
 
 Существующий BM18 `bm_automaton_ping`: один runner, 5000 automatons ×
@@ -465,7 +461,6 @@ baseline-сериями; устойчивое замедление обычно�
 regressions и LSan, а его необходимая работа теперь включает возврат узла
 runner-у вместо потери ownership. Вывод о производительности cancellation
 из этих измерений не делается.
-
 
 ## Контроль после B40/B42/B43/B46 — 2026-10-02
 
@@ -502,7 +497,6 @@ path. B40/B46 выполняют обязательный cleanup вместо �
 сравнивать цену полного cleanup с прежней утечкой как оптимизацию некорректно.
 Сложность destruction непустой queue теперь O(N); enqueue/remove не изменены.
 
-
 ### Расширение B56: short/null accept output (2026-10-02)
 
 Дополнительный benchmark не добавлен: исправление сохраняет scalar capacity
@@ -516,7 +510,7 @@ path. B40/B46 выполняют обязательный cleanup вместо �
 GCC16.2.1 release, AMD Ryzen5 7500F,1 runner,6000 NOPs, ABBA ×5 repeats.
 Все20 samples без errors. CPU median baseline0.356201ms/current0.355119ms
 (-0.30%, меньше межсерийного разброса; ускорение не заявляется).
-Полный protocol и paths: `board/Tasks/benchmarks/BM27.md`.
+История полного протокола BM27 доступна в Git.
 
 ## B87: стоимость выравнивания frame — 2026-11-01
 
@@ -598,8 +592,8 @@ runners, BM18 5000automatons ×10yields, BM27 6000NOP/ring4096. Остальны
 типизированный append и создание send/recv/sendto соответственно. Динамический
 span содержит 16 или 64 элемента `uint32_t`. Один поток, без runners и
 submission, GCC 16.2.1 release. Для одинаковой нагрузки baseline и B44
-разница CPU-медиан укладывается в межсерийный разброс. Параметры и 80 измерений
-описаны в [BM28](../board/Tasks/benchmarks/BM28.md).
+разница CPU-медиан укладывается в межсерийный разброс. История параметров
+и 80 измерений BM28 доступна в Git.
 
 ## Проверка B89/B90 — 2026-11-14
 
@@ -611,8 +605,6 @@ submission, GCC 16.2.1 release. Для одинаковой нагрузки bas
 ### BM29. bm_buffer_materialize
 
 В `benchmarks/benchmarks.cpp` сравниваются string, byte vector и clone для 64, 4096 и 1048576 байтов в 1, 16 или 64 фрагментах. Проверки корректности вынесены в io_buffer_fixture.
-
-[Карточка](../board/Tasks/benchmarks/BM29.md).
 
 ## Сравнение brainstorm — N5, N6, N7
 
@@ -896,7 +888,7 @@ taskset -c 0-7 ./ace_benchmarks --benchmark_filter='^bm_(bounded_channel|channel
 taskset -c 0-7 ./ace_benchmarks --benchmark_min_time=0.05s --benchmark_repetitions=5 --benchmark_out=results.json
 ```
 
-В карточках BM1–BM29 указаны медианы `real_time` на итерацию и диапазоны по всем вариантам. Для многопоточной нагрузки `real_time` учитывает работу всех runner-ов. В первой серии 98 из 108 вариантов имеют изменение медианы в пределах ±10%; медиана изменений составляет +0,49%. Контрольный повтор показывает, что большинство более крупных изменений зависят от порядка прогона и шума планирования. Условия CPU scaling сохранялись одинаковыми.
+Для многопоточной нагрузки `real_time` учитывает работу всех runner-ов. В первой серии 98 из 108 вариантов имеют изменение медианы в пределах ±10%; медиана изменений составляет +0,49%. Контрольный повтор показывает, что большинство более крупных изменений зависят от порядка прогона и шума планирования. Условия CPU scaling сохранялись одинаковыми.
 
 BM2 выполняет 800 000 isolate/release операций на восьми runner-ах. B102 исправляет возврат на исходный runner после contended isolate, прежде пропускавшийся из-за `reattach{nullptr}`. Исправленная версия выполняет дополнительные межпоточные возвраты, поэтому старый и новый прогоны различаются фактической маршрутизацией. Рост wall time воспроизводится в обоих порядках. Вклад отдельных изменений B102 и B106 не выделялся.
 
@@ -1023,7 +1015,7 @@ ace::task pipe_load(std::uint64_t count, std::uint64_t& sum, bool asynchronous) 
 
 ### Полный макробенчмарк после оптимизации
 
-Тот же baseline `5949f7f`, GCC 16.2.1, C++23, release `-O3 -DNDEBUG`, Google Benchmark 1.8.4, Ryzen 5 7500F, CPU 0–7, governor powersave. В каждой версии выполнены 108 вариантов по пять повторов; все 1080 измерений без ошибок. Затем 15 вариантов в обратном порядке, ещё 150 измерений. Медианы wall time, диапазон по пяти измерениям. В карточках BM1–BM29 записаны результаты всех вариантов и соответствующие повторные измерения.
+Тот же baseline `5949f7f`, GCC 16.2.1, C++23, release `-O3 -DNDEBUG`, Google Benchmark 1.8.4, Ryzen 5 7500F, CPU 0–7, governor powersave. В каждой версии выполнены 108 вариантов по пять повторов; все 1080 измерений без ошибок. Затем 15 вариантов в обратном порядке, ещё 150 измерений. Медианы wall time, диапазон по пяти измерениям.
 
 ```sh
 taskset -c 0-7 ./ace_benchmarks --benchmark_min_time=0.05s --benchmark_repetitions=5 --benchmark_out=results.json

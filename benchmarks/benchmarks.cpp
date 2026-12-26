@@ -755,10 +755,10 @@ static void bm_pipe_io_roundtrip(benchmark::State& state) {
 BENCHMARK(bm_pipe_io_roundtrip)->Unit(benchmark::kMillisecond);
 
 // ==========================================================================
-// BM15 - channel_pending_push: asynchronous push with backpressure
+// BM15 - channel_pending_push: eager sends on an unbounded channel
 // ==========================================================================
-// The producer uses pending_push while the consumer pulls values, measuring the
-// channel buffer backpressure path through channel_router and pending_push.
+// Includes completed promises, queue growth and the consumer's pull loop.
+// Use bm_bounded_channel to measure waiting for capacity.
 
 static void bm_channel_pending_push(benchmark::State& state) {
     constexpr int messages = 20000;

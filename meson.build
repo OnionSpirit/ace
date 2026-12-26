@@ -204,6 +204,8 @@ if tests_enabled
     )
 
     python = import('python').find_installation('python3')
+    test('benchmarks.comparison', python,
+         args: ['-B', files('benchmarks/test_compare.py')[0]], suite: 'ace')
     test(
         'kernel.storage_contract',
         python,
@@ -385,6 +387,9 @@ endif
 
 # Benchmarks compilation option
 benchmarks_enabled = get_option('benchmarks')
+if get_option('asio_benchmarks') and not benchmarks_enabled
+    error('Enable -Dbenchmarks=true to build the paired ACE and Asio workloads')
+endif
 
 if benchmarks_enabled
     message('Benchmarks requested')
@@ -431,10 +436,52 @@ if benchmarks_enabled
     benchmark(
         'ace_benchmarks',
         benchmark_executable,
+        # Calibration and 111 workloads can exceed Meson's 30 s default.
+        timeout: 120,
         args: [
             '--benchmark_min_time=0.1s',
             '--benchmark_color=true',
             '--benchmark_counters_tabular=true',
         ]
     )
+
+    # Keep the existing executable comparable across revisions. ACE workloads
+    # are part of the normal suite even on machines without Boost headers.
+    threads = dependency('threads')
+    workloads = [
+        ['ace_pairs', files('benchmarks/paired_ace.cpp', 'benchmarks/warm_ace.cpp',
+                            'benchmarks/echo_ace.cpp'), [ace_dep]],
+        ['ace_probes', files('benchmarks/probes.cpp'), [ace_dep]],
+    ]
+    if get_option('asio_benchmarks')
+        foreach header : ['boost/asio.hpp', 'boost/asio/experimental/channel.hpp']
+            if not compiler.has_header(header)
+                error('The optional Asio benchmarks require ' + header)
+            endif
+        endforeach
+        asio_sources = files('benchmarks/paired_asio.cpp', 'benchmarks/warm_asio.cpp',
+                             'benchmarks/echo_asio.cpp')
+        workloads += [['asio_pairs', asio_sources, []]]
+        # Optional second Linux backend, using exactly the same Asio source.
+        # Keep the normal build independent of io_uring support in Boost headers.
+        executable(
+            'asio_uring_pairs',
+            sources: asio_sources + files('benchmarks/main.cpp'),
+            cpp_args: benchmark_compile_args + ['-DBOOST_ASIO_HAS_IO_URING', '-DBOOST_ASIO_DISABLE_EPOLL'],
+            dependencies: [benchmark_dep, threads, liburing],
+            override_options: ['debug=false', 'optimization=3', 'b_ndebug=true'],
+            build_by_default: false,
+        )
+    endif
+    foreach workload : workloads
+        target = executable(
+            workload[0],
+            sources: workload[1] + files('benchmarks/main.cpp'),
+            cpp_args: benchmark_compile_args,
+            dependencies: [benchmark_dep, threads] + workload[2],
+            override_options: ['debug=false', 'optimization=3', 'b_ndebug=true'],
+        )
+        benchmark(workload[0], target,
+            args: ['--benchmark_min_time=0.1s', '--benchmark_color=false'])
+    endforeach
 endif

@@ -783,13 +783,18 @@ CAS при публикации и exchange при отсоединении вы
 проверку пустого стека. Ссылка на арену удерживается до завершения уведомления.
 
 При повторном использовании блока `allocate()` заново начинает время жизни
-области данных. Вызов `obtain_uncached()` нужен только для выделения через
+области данных. Вызов `new_chunk()` нужен только для выделения через
 PMR или `malloc` и регистрации новой ссылки на арену.
 
 Счётчик операций учитывает каждое выделение и освобождение. При ненулевых
 лимите и занятости арена проверяет канал возврата через каждые
 `max(1, max_allocation_size / occupied_bytes)` операций. Нулевой лимит
 или нулевая занятость означают проверку при каждом выделении.
+Счётчик ссылок владельца выровнен на отдельную кеш-линию от полей
+`_single` и `_pending`. Возврат блока на чужом потоке меняет счётчик
+даже при неизменной маске. Разделение сохраняет протокол владения и
+не увеличивает заголовок отдельного блока.
+
 Debug pool_held_bytes включает PMR metadata, live_system_chunks учитывает также
 transient chunks. Для zero-copy send kernel_controller хранит результат отправки
 до CQE с F_NOTIF, не интерпретируя её флаги как число байтов.
@@ -816,7 +821,7 @@ Source остаётся пустым и пригодным к повторном
 | `include/ace/core/tools/omniptr.h` | `omniptr<T...>` ограничивает типы указателей, сохраняет явный путь через `void*` и отдаёт адрес слота первого типа через `operator&`. Требуется единое представление объектных указателей. |
 | `include/ace/core/tools/id_alloc.h` | `id_allocator`, `async_id_allocator`. |
 | `include/ace/core/tools/lifetime.h` | Debug lifetime tracer. |
-| `include/ace/core/tools/testing_toolkit.h` | Общая CRTP-база: закрытый `define_tools()`, публичный `debug_tools`. |
+| `include/ace/core/tools/testing_toolkit.h` | Общая CRTP-база: закрытый `select_tools()`, публичный `debug_tools`. |
 | `include/ace/core/tools/macro.h` | Выравнивание, диагностика, `is_debug` и атрибуты `ACE_INLINE`, `ACE_NOINLINE`, `ACE_COLD`, `ACE_WEAK`. |
 
 Компиляторные атрибуты задаются в `macro.h`. Для GCC и Clang
@@ -894,6 +899,15 @@ Source остаётся пустым и пригодным к повторном
 | `discover_tests.py` | Source discovery и binary consistency verification. |
 
 ## Тесты, сборка и coverage
+
+В сборке с `-Dbenchmarks=true` исходный набор `ace_benchmarks`
+дополнен двумя отдельными целями. `ace_pairs` выполняет 20 конфигураций
+повторяемых нагрузок, а `ace_probes` разделяет подготовку и копирование
+буфера, публикацию в канал и постановку задач. Они не требуют Boost.
+Опция `-Dasio_benchmarks=true` добавляет сборку варианта Asio
+для тех же сценариев. Команды, методика и ограничения сравнения приведены
+в [руководстве](../benchmarks/README.md).
+
 
 ### Текущая карта
 
@@ -983,7 +997,7 @@ Google Benchmark target `ace_benchmarks` включается `-Dbenchmarks=true
 `hierarchical_time_wheel`, `kernel_controller`, `arena`, `extern_release`,
 `nukes_node_arena`. Общий CRTP `ace::core::tools::testing_mixin<derived_t>`
 из `include/ace/core/tools/testing_toolkit.h` содержит закрытый
-`static consteval define_tools()` с `if constexpr (is_debug)` и публичный
+`static consteval select_tools()` с `if constexpr (is_debug)` и публичный
 `debug_tools`. Метод возвращает `std::type_identity`: derived toolkit ещё
 неполный при инстанцировании базы и не должен конструироваться. Alias извлекает
 выбранный тип — toolkit для debug или отдельный локальный пустой тип для release.

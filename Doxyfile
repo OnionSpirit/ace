@@ -17,7 +17,8 @@ OUTPUT_LANGUAGE        = English
 # Input
 #---------------------------------------------------------------------------
 INPUT                  = include \
-                         README.md
+                         README.md \
+                         benchmarks/README.md
 INPUT_ENCODING         = UTF-8
 FILE_PATTERNS          = *.h *.hpp
 RECURSIVE              = YES
@@ -66,7 +67,8 @@ MACRO_EXPANSION        = YES
 EXPAND_ONLY_PREDEF     = NO
 SEARCH_INCLUDES        = YES
 INCLUDE_PATH           = include
-PREDEFINED             = __GNUC__
+# Keep declarations visible to Doxygen without parsing attributes as method names.
+PREDEFINED             = __GNUC__ "ACE_INLINE:=inline" "ACE_NOINLINE:=" "ACE_COLD:="
 SKIP_FUNCTION_MACROS   = NO
 BUILTIN_STL_SUPPORT    = YES
 

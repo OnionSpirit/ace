@@ -2208,3 +2208,32 @@ ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
 
 Синтаксис размещения атрибутов также проверен Clang с целевой платформой
 `x86_64-pc-windows-msvc`. Сборка всего ACE с MSVC не проводилась.
+
+## Форматирование, публикация в канал и сравнительные измерения
+
+- В `arena_fixture.cpp` две проверки при компиляции исключают совместное
+  размещение счётчика удержаний с полями публикации возвратов в одной линии кэша.
+- `io_buffer_fixture.format_boundaries_and_clone` проверяет число вызовов
+  пользовательского форматтера, вставку с обеих сторон, встроенный NUL,
+  длины 0, 1, 127, 128, 129 и 4096 байт, клонирование и сборку. На
+  `d2216f0` короткая строка форматировалась дважды, что воспроизвело сбой
+  новой проверки.
+- `channel_extra_fixture.dynamic_send_completion_outlives_queue` проверяет
+  передачу перемещаемых значений и время жизни завершённой операции.
+  `channel_extra_fixture.immediate_pending_push_preserves_observer_and_failure`
+  проверяет наблюдение за готовой операцией и отказ выделения памяти до
+  публикации для обоих вариантов канала.
+- Тест Meson `benchmarks.comparison` запускает шесть тестов Python без
+  зависимости от Boost. Проверяются пересчёт единиц, исключение агрегатов,
+  совпадение конфигураций и объёма работы, ошибки процесса и негодные выборки.
+  Отдельный запуск — `python3 -B benchmarks/test_compare.py`.
+
+На Linux команда `meson test --no-rebuild -C <build> --suite ace --print-errorlogs -j 6`
+прошла в трёх сборках. GCC 16.2.1 с ASan, UBSan, LSan и ace_entry прошёл
+695 из 695, Clang 23.1.7 с ASan, UBSan и LSan — 688 из 688, GCC с TSan —
+687 из 687. В GCC с ASan прошли также пять запусков по 285 тестов.
+
+```bash
+ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
+  '--gtest_filter=arena_fixture.*:io_buffer_fixture.*:spawn_fixture.*:control_block_fixture.*:spawn_extra_fixture.*:backup_fixture.*:base_fixture.nested_*:compose_extra_fixture.nested_*:context_fixture.*:yield_fixture.*:runner_fixture.*:channel_fixture.*:channel_extra_fixture.*:dispatcher_fixture.*'
+```

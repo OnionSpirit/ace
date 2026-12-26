@@ -206,7 +206,7 @@ Shared services serialize startup. Callers still synchronize payload access.
 `is_debug` is true when `NDEBUG` is absent. Test-only hooks and allocator
 statistics are inherited from `Toolkit::debug_tools`. Each toolkit derives
 from `ace::core::tools::testing_mixin<Toolkit>`, which selects that base
-through its compile-time `define_tools()` method.
+through its compile-time `select_tools()` method.
 With `NDEBUG`, those bases are empty: injection setters, `arena::stats()`,
 `arena::live_system_chunks`, and `nukes_node_arena::outstanding_bytes()` are
 unavailable. Release I/O initializes liburing directly.
@@ -550,6 +550,10 @@ allowed; an unassembled buffer with no chunks is unchanged.
 payload into the requested container. Unsupported target types are compile-time
 errors.
 
+Formatted append and prepend use one bounded pass for up to 128 bytes.
+Longer output is formatted again in its final chunk. Custom formatters should
+produce consistent output across passes and must not rely on being called twice.
+
 Typed `buffer::append()` and `prepend()` throw `std::length_error` if the byte
 count exceeds `size_t`. The buffer is unchanged.
 
@@ -763,6 +767,21 @@ For an existing build directory, use
 not correctness tests and should be compared across repeated runs in the same
 environment.
 
+With `-Dbenchmarks=true`, Meson also registers `ace_pairs` (portable workload
+definitions for ACE) and `ace_probes` (isolated clone, send and submit paths).
+Neither requires Boost. To run the same workloads against Boost.Asio, install
+Boost headers with C++20 coroutine and experimental channel support, then run
+
+```bash
+meson setup build-compare -Dbenchmarks=true -Dasio_benchmarks=true
+meson compile -C build-compare ace_pairs asio_pairs
+python3 benchmarks/compare.py --ace build-compare/ace_pairs --asio build-compare/asio_pairs --out /tmp/ace-comparison
+```
+
+Local pipe and socket workloads require working Linux `io_uring` for ACE.
+The [workload guide](benchmarks/README.md) describes the separate Asio
+`io_uring` target, the measurement boundaries and the capability matrix.
+
 ## API Documentation
 
 The Doxygen target is generated directly from the project configuration; it is
@@ -772,8 +791,8 @@ not a Meson build target:
 doxygen Doxyfile
 ```
 
-Open `docs/doxygen/html/index.html`. The Doxygen input includes this README and
-all public headers under `include/`.
+Open `docs/doxygen/html/index.html`. The Doxygen input includes this README,
+the benchmark guide and all public headers under `include/`.
 
 ## Project Status
 

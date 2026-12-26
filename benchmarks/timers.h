@@ -12,6 +12,7 @@
 #define ACE_BENCHMARKS_TIMERS_H
 
 #include "paired.h"
+#include "timer_churn.h"
 #include <algorithm>
 #include <chrono>
 #include <vector>
@@ -89,44 +90,8 @@ std::chrono::milliseconds delay(int id) {
     return std::chrono::milliseconds(1);
 }
 
-/** @brief Split a complete cancel-and-drain batch at matching points in each event loop. */
-struct churn {
-    using clock = std::chrono::steady_clock;
-    using deadline = std::chrono::time_point<clock, std::chrono::milliseconds>;
-
-    std::vector<int> retired; ///< Each armed wait must release its frame or acknowledge cancellation.
-    int started = 0;
-    bool failed = false;
-    deadline base;
-    clock::time_point start, armed, canceled;
-
-    /// @brief Reuse the same result storage across all iterations.
-    explicit churn(int count) : retired(count) {}
-
-    /// @brief Use identical far-future deadlines so every wait is still live at cancellation.
-    deadline expires(int id) const {
-        return base + std::chrono::milliseconds((static_cast<unsigned>(id) * 4051u) & 8191u);
-    }
-
-    /// @brief Clear the previous batch before any timer borrows its completion counter.
-    void reset() {
-        std::fill(retired.begin(), retired.end(), 0);
-        started = 0;
-        failed = false;
-        base = std::chrono::ceil<std::chrono::milliseconds>(clock::now()) + std::chrono::minutes(1);
-        armed = canceled = {};
-    }
-
-    /// @brief Check both phase boundaries and every cancellation before accepting a measurement.
-    bool valid() const {
-        return not failed and started == static_cast<int>(retired.size())
-            and start <= armed and armed <= canceled and canceled < base
-            and std::all_of(retired.begin(), retired.end(), [](int n) { return n == 1; });
-    }
-};
-
 /**
- * @brief Measure dispatch through registration, cancellation requests and the full batch separately.
+ * @brief Measure dispatch through the registration check, cancellation requests and the full batch separately.
  * @tparam runtime_t Single-thread runtime that drains all completions before returning.
  * @param state The shared batch size comes from the benchmark argument.
  */

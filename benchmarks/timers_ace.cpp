@@ -4,36 +4,13 @@
  */
 #include "timers.h"
 #include "timer_post.h"
-#include <ace/ace.h>
-#include <ace/futures/timeout.h>
+#include "timers_ace.h"
 #include <exception>
 
 namespace {
 
-/** @brief Drain borrowed completion slots before teardown, including a partially scheduled batch. */
-class runner_scope {
-public:
-    /// @brief Select one runner before any coroutine borrows result storage.
-    runner_scope() {
-        ace::cfg::g_config._runners_amount = 1;
-        if (not ace::reload()) throw std::runtime_error("ACE timer runner configuration failed");
-        ace::reset_signal();
-    }
-
-    runner_scope(const runner_scope&) = delete;
-    runner_scope& operator=(const runner_scope&) = delete;
-
-    /// @brief Finish queued waits while their results are alive and leave the dispatcher idle.
-    ~runner_scope() noexcept {
-        try {
-            if (not ace::empty()) ace::run();
-        } catch (...) {
-            std::terminate();
-        }
-        if (not ace::reload()) std::terminate();
-        ace::reset_signal();
-    }
-};
+using paired::timers::cancel_batch;
+using paired::timers::runner_scope;
 
 /** @brief Preserve one identifier and detect early delivery against the original relative request. */
 template<bool spread>
@@ -88,58 +65,6 @@ void bm_pair_timer_batch(benchmark::State& state) { measure_timers<false>(state)
 
 /// @brief Exercise mixed one-to-sixteen-millisecond deadlines in varied registration order.
 void bm_pair_timer_spread(benchmark::State& state) { measure_timers<true>(state); }
-
-using paired::timers::churn;
-
-/** @brief Keep one observer per task until all timeouts are armed on the same runner. */
-struct cancel_batch {
-    std::vector<ace::core::control_block_handle> handles;
-    runner_scope runtime; ///< Drain any outstanding tasks before freeing their observers.
-
-    explicit cancel_batch(int count) : handles(count) {}
-
-    /// @brief A canceled ACE frame releases its locals without continuing past the await.
-    static ace::task wait(churn& result, int id) {
-        struct guard {
-            int& count;
-            ~guard() { ++count; }
-        } retired{result.retired[id]};
-        ++result.started;
-        try {
-            co_await ace::expire(result.expires(id));
-        } catch (...) {
-            // Both a registration failure and normal expiry invalidate this batch.
-        }
-        result.failed = true;
-    }
-
-    /// @brief A final FIFO task requests every cancellation before the runner drains wakeups.
-    ace::task cancel(churn& result) {
-        result.armed = churn::clock::now();
-        if (result.started != static_cast<int>(handles.size())) result.failed = true;
-        for (auto& handle : handles) handle.cancel();
-        result.canceled = churn::clock::now();
-        co_return;
-    }
-
-    /// @brief Include observer creation and final frame reclamation in total elapsed time.
-    void run(churn& result) {
-        try {
-            for (int id = 0; id < static_cast<int>(handles.size()); ++id) {
-                auto task = wait(result, id);
-                handles[id] = task.observe();
-                ace::schedule(std::move(task));
-            }
-            ace::schedule(cancel(result));
-            result.start = churn::clock::now();
-            ace::run();
-        } catch (...) {
-            for (auto& handle : handles) handle.cancel();
-            throw;
-        }
-        if (not ace::empty()) result.failed = true;
-    }
-};
 
 /// @brief Compare complete batches of waits canceled through task observers.
 void bm_pair_timer_churn(benchmark::State& state) { paired::timers::measure_churn<cancel_batch>(state); }

@@ -14,6 +14,7 @@
 #include <ace/core/tools/lifetime.h>
 #include <ace/futures/timeout.h>
 #include <ace/services/clock.h>
+#include "../benchmarks/timers_ace.h"
 
 using namespace std::chrono_literals;
 namespace tool = ace::core::tools;
@@ -623,6 +624,58 @@ ace::task uncaught_timer_failure(bool& destroyed) {
 }
 
 } // namespace
+
+// The cancellation benchmark must observe a failed clock start before canceling its only task.
+TEST_F(timer_fixture, cancellation_batch_rejects_clock_start_failure) {
+    paired::timers::churn results(1);
+    paired::timers::cancel_batch runtime(1);
+    results.reset();
+    {
+        const service_failure_scope<ace::services::clock> failure;
+        runtime.run(results);
+    }
+
+    // Both counters look successful even if the cancellation marker masked the exception.
+    EXPECT_EQ(results.started, 1);
+    EXPECT_EQ(results.retired.front(), 1);
+    EXPECT_TRUE(results.failed);
+    EXPECT_FALSE(results.valid());
+    EXPECT_TRUE(ace::empty());
+    results.reset();
+    runtime.run(results);
+    EXPECT_TRUE(results.valid());
+}
+
+// An insertion failure on the final wait must invalidate the entire 128-timer benchmark batch.
+TEST_F(timer_fixture, cancellation_batch_rejects_last_insertion_failure) {
+    constexpr int count = 128;
+    paired::timers::churn results(count);
+    paired::timers::cancel_batch runtime(count);
+    results.reset();
+    runtime.run(results);
+    ASSERT_TRUE(results.valid());
+
+    results.reset();
+    {
+        exhausted_timer_pool failure;
+        // The warmup left at least one full batch of slots. Return exactly
+        // count - 1 so only the last insertion has to grow the disabled pool.
+        ASSERT_GE(failure.held.size(), static_cast<std::size_t>(count));
+        for (int i = 1; i < count; ++i) {
+            ace::services::timer_record::_timer_mempool.free(failure.held.back());
+            failure.held.pop_back();
+        }
+        runtime.run(results);
+    }
+    EXPECT_EQ(results.started, count);
+    EXPECT_EQ(results.retired, std::vector<int>(count, 1));
+    EXPECT_TRUE(results.failed);
+    EXPECT_FALSE(results.valid());
+    EXPECT_TRUE(ace::empty());
+    results.reset();
+    runtime.run(results);
+    EXPECT_TRUE(results.valid());
+}
 
 // Verifies timeout service allocation failure is catchable in the awaiting coroutine.
 TEST_F(timer_fixture, service_allocation_failure_rethrows_at_await) {

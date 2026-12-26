@@ -178,7 +178,8 @@ def report(data):
                   ("mean", "maximum"))
     metrics_table(TIMER_METRICS["churn"], "Timer registration and cancellation",
                   "Values are ns per timer. Arm covers event-loop entry through the cancellation marker, "
-                  "including coroutine dispatch and timer registration. Cancel covers cancellation requests, "
+                  "including coroutine dispatch and timer registration. The ACE marker yields once so a failed registration "
+                  "can report its error before cancellation. Cancel covers cancellation requests, "
                   "excluding drain. Total batch timing above includes creation, scheduling and completion drain.",
                   ("arm", "cancel"))
     metrics_table(TIMER_METRICS["post"], "External submission during a timer wait",

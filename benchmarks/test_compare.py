@@ -102,6 +102,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("22.000 [20.000..24.000]", text)
         self.assertIn("33.000 [30.000..36.000]", text)
         self.assertIn("66.000 [60.000..72.000]", text)
+        self.assertIn("The ACE marker yields once", text)
         self.assertIn("44.000 [40.000..48.000]", text)
         self.assertIn("high-water mark", text)
         self.assertIn("coroutine dispatch", text)

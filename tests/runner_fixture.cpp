@@ -1,6 +1,8 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <poll.h>
+#include <sys/timerfd.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -256,19 +258,26 @@ namespace {
 struct park_once : ace::core::traits::future_traits<park_once> {
     IMPORT_FUTURE_ENV(park_once)
     ace::omni_node& parked;
-    explicit park_once(ace::omni_node& slot) : parked(slot) {}
+    const std::function<void()>* on_release;
+    explicit park_once(ace::omni_node& slot, const std::function<void()>* callback = nullptr)
+        : parked(slot), on_release(callback) {}
 
     struct router final : ace::runner_router {
-        ace::omni_node& parked;
-        explicit router(ace::omni_node& slot) : parked(slot) {}
+        park_once& wait;
+        bool active {};
+        explicit router(park_once& owner) : wait(owner) {}
         bool redirect(ace::omni_node node) override {
-            parked = node;
+            wait.parked = node;
+            active = true;
             return true;
+        }
+        ~router() override {
+            if (active and wait.on_release != nullptr) (*wait.on_release)();
         }
     };
 
     bool await_suspend(auto coroutine) {
-        coroutine.promise()._runner_router = router{parked};
+        coroutine.promise()._runner_router = router{*this};
         return true;
     }
     void await_resume() {}
@@ -563,6 +572,121 @@ TEST_F(runner_fixture, fetch_task_node_empty) {
     EXPECT_TRUE(owner.quiescent());
 }
 
+// A waiting service may back off only after ordinary external work has drained.
+TEST_F(runner_fixture, external_queue_prevents_polling_backoff) {
+    ace::core::runner owner;
+    bool stop = false;
+    auto service = [&]() -> ace::task {
+        co_await ace::futures::polling(true);
+        while (not stop) co_await ace::suspend{};
+    };
+    owner.attach(service());
+    ASSERT_TRUE(owner.yank());
+    ASSERT_TRUE(owner.is_polling());
+
+    // Outside run(), attach publishes through the same queue used by a remote runner.
+    // Check both sides of a round boundary without a wall-clock threshold.
+    for (int i = 0; i < 129; ++i) owner.attach(dummy_task());
+    EXPECT_FALSE(owner.is_polling());
+    EXPECT_TRUE(owner.run());
+    EXPECT_FALSE(owner.is_polling());
+    while (owner.load() > 1) owner.run();
+    EXPECT_TRUE(owner.is_polling());
+    stop = true;
+    EXPECT_TRUE(owner.run());
+    EXPECT_TRUE(owner.quiescent());
+}
+
+// The first ordinary task must interrupt a registered deadline sleep.
+TEST_F(runner_fixture, external_task_interrupts_clock_wait) {
+    bool stop = false;
+    auto service = [&]() -> ace::task {
+        co_await ace::futures::polling(true);
+        while (not stop) co_await ace::suspend{};
+    };
+    ace::core::runner owner;
+    owner.attach(service());
+    ASSERT_TRUE(owner.yank());
+    ASSERT_TRUE(owner.is_polling());
+
+    // Model the interval between waiter registration and ppoll. Using a distant
+    // expiration distinguishes a retained notification from the timer firing on its own.
+    auto& wait = owner._waiting;
+    wait.timer = ::timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    ASSERT_GE(wait.timer, 0);
+    const itimerspec later{{}, {3600, 0}};
+    ASSERT_EQ(0, ::timerfd_settime(wait.timer, 0, &later, nullptr));
+    wait.alarm.store(wait.timer);
+    std::thread producer([&] { owner.attach(dummy_task()); });
+    producer.join();
+    pollfd event{wait.timer, POLLIN, 0};
+    EXPECT_EQ(1, ::poll(&event, 1, 1000));
+    EXPECT_NE(0, event.revents & POLLIN);
+    wait.alarm.store(-1);
+    stop = true;
+    while (not owner.quiescent()) owner.run();
+}
+
+// A stalled reattachment must not prevent a later publisher from waking the sleeping owner.
+TEST_F(runner_fixture, clock_wake_survives_pending_publication) {
+    bool stop = false;
+    ace::core::runner owner;
+    auto& wait = owner._waiting;
+    wait.timer = ::timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    ASSERT_GE(wait.timer, 0);
+    const itimerspec later{{}, {3600, 0}};
+    ASSERT_EQ(0, ::timerfd_settime(wait.timer, 0, &later, nullptr));
+    std::vector<int> order;
+    ace::omni_node parked;
+    const std::function<void()> publish = [&] {
+        // The previous publisher has counted its node, but its router is
+        // still retiring. Only the new publication can deliver this wake.
+        EXPECT_EQ(2u, owner.load());
+        std::thread second([&] { owner.attach(record_marker(order, 2)); });
+        second.join();
+        pollfd event{wait.timer, POLLIN, 0};
+        EXPECT_EQ(1, ::poll(&event, 1, 1000));
+        EXPECT_NE(0, event.revents & POLLIN);
+    };
+    auto first = [&]() -> ace::task {
+        co_await park_once{parked, &publish};
+        order.push_back(1);
+    };
+    auto service = [&]() -> ace::task {
+        co_await ace::futures::polling(true);
+        while (not stop) co_await ace::suspend{};
+    };
+    owner.attach(first());
+    owner.attach(service());
+    ASSERT_TRUE(owner.yank());
+    ASSERT_TRUE(owner.yank());
+    ASSERT_TRUE(parked);
+    ASSERT_TRUE(owner.is_polling());
+    wait.alarm.store(wait.timer);
+    ace::core::runner::reattach(parked);
+    wait.alarm.store(-1);
+    stop = true;
+    while (not owner.quiescent()) owner.run();
+    EXPECT_EQ((std::vector<int>{2, 1}), order);
+}
+
+// The dispatcher may suppress unused notifications only for its own activity epoch.
+TEST_F(runner_fixture, external_activity_epoch_observes_both_transitions) {
+    std::atomic<std::uint64_t> epoch{};
+    ace::core::runner owner;
+    owner.bind_activity_epoch(&epoch);
+    std::thread producer([&] {
+        epoch.wait(0);
+        // A second publication while the runner is already active is not a transition.
+        owner.attach(dummy_task());
+    });
+    owner.attach(dummy_task());
+    producer.join();
+    EXPECT_EQ(1u, epoch.load());
+    while (not owner.quiescent()) owner.run();
+    EXPECT_EQ(2u, epoch.load());
+}
+
 // One run processes exactly 128 regular ready tasks and leaves the next queued.
 TEST_F(runner_fixture, run_processes_128) {
     ace::core::runner owner;
@@ -822,6 +946,23 @@ TEST_F(runner_fixture, wheel_delivers_on_exact_deadline_across_wraps) {
     EXPECT_EQ((std::vector<int>{0, 1, 3, 4, 5, 15, 16, 17, 63, 64, 65}), tasks.order);
 }
 
+// The last cancellation must retire the service's sleep hint on the same thread.
+TEST_F(runner_fixture, wheel_cancellation_withdraws_poll_deadline) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    auto* timer = ace::services::clock::subscribe(tasks.park(42), 1min);
+    ASSERT_NE(nullptr, timer);
+    tasks.owner.run();
+    // The dispatcher consumes this hint outside run(). A standalone runner
+    // exposes both snapshots without relying on any particular sleep duration.
+    constexpr auto unset = std::chrono::steady_clock::time_point::max();
+    EXPECT_NE(unset, ace::core::detail::poll_until);
+    ace::services::clock::detach(timer);
+    tasks.drain();
+    EXPECT_EQ(unset, ace::core::detail::poll_until);
+    EXPECT_EQ((std::vector<int>{42}), tasks.order);
+}
+
 // A non-unit tick can contain several deadlines in reverse registration order.
 TEST_F(runner_fixture, wheel_partial_slot_and_cancellation) {
     using namespace std::chrono_literals;
@@ -863,6 +1004,74 @@ TEST_F(runner_fixture, wheel_retries_same_deadline_after_budget) {
     for (int i = 0; i < 1025; ++i) EXPECT_EQ(i, tasks.order[i]);
 }
 
+// Interleaved fractional deadlines keep their cancellation identity and FIFO ties.
+TEST_F(runner_fixture, wheel_mixed_phases_keep_ties_and_cancellation) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 4);
+    const auto due = wheel.current_time() + 1min;
+    // The production clock chooses phases at registration. Set the public record
+    // remainder before the first poll to reproduce a precise mixed slot without sleeps.
+    auto arm = [&](int id, std::chrono::nanoseconds phase) {
+        auto* entry = wheel.subscribe_at(tasks.park(id), due);
+        entry->data()->_fraction = phase;
+        return entry;
+    };
+    arm(1, 999999ns);
+    auto* cancel = arm(2, 32ns);
+    arm(3, 524288ns);
+    arm(4, 31ns);
+    arm(5, 524288ns);
+    arm(6, 1ns);
+    EXPECT_EQ(0u, wheel.advance(due));
+    wheel.detach(cancel);
+    tasks.drain();
+    // Insert another deadline while the first slot still has a pending prefix.
+    auto* far = wheel.subscribe_at(tasks.park(7), due + 4ms);
+    EXPECT_EQ(1u, wheel.advance(due + 1ns));
+    EXPECT_EQ(0u, wheel.advance(due + 30ns));
+    EXPECT_EQ(1u, wheel.advance(due + 31ns));
+    EXPECT_EQ(0u, wheel.advance(due + 524287ns));
+    EXPECT_EQ(2u, wheel.advance(due + 524288ns));
+    EXPECT_EQ(1u, wheel.advance(due + 999999ns));
+    wheel.detach(far);
+    tasks.drain();
+    EXPECT_TRUE(wheel.empty());
+    EXPECT_EQ((std::vector<int>{2, 6, 4, 3, 5, 1, 7}), tasks.order);
+}
+
+// A future prefix must not hide a second group of due records when the first poll hits its budget.
+TEST_F(runner_fixture, wheel_mixed_phases_survive_release_limit) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 4);
+    const auto due = wheel.current_time() + 1min;
+    auto arm = [&](int id, std::chrono::nanoseconds phase) {
+        auto* entry = wheel.subscribe_at(tasks.park(id), due);
+        entry->data()->_fraction = phase;
+        return entry;
+    };
+    // Reproduce a spread batch where later registrations expire before the first ones.
+    arm(1028, 900us);
+    auto* cancel = arm(1026, 800us);
+    arm(1027, 700us);
+    for (int id = 0; id < 1026; ++id) arm(id, 0ns);
+    EXPECT_EQ(1024u, wheel.advance(due));
+    wheel.detach(cancel);
+    EXPECT_EQ(2u, wheel.advance(due));
+    EXPECT_EQ(0u, wheel.advance(due + 699us));
+    EXPECT_EQ(1u, wheel.advance(due + 700us));
+    EXPECT_EQ(0u, wheel.advance(due + 800us));
+    EXPECT_EQ(1u, wheel.advance(due + 900us));
+    tasks.drain();
+    ASSERT_EQ(1029u, tasks.order.size());
+    for (int id = 0; id < 1024; ++id) EXPECT_EQ(id, tasks.order[id]);
+    // Detach requeues once, before the next poll can deliver the two remaining ties.
+    const std::vector<int> tail(tasks.order.begin() + 1024, tasks.order.end());
+    EXPECT_EQ((std::vector<int>{1026, 1024, 1025, 1027, 1028}), tail);
+    EXPECT_TRUE(wheel.empty());
+}
+
 namespace {
 // A timer router may touch other timers when reattachment retires it.
 struct on_expiry : ace::core::traits::future_traits<on_expiry> {
@@ -870,16 +1079,20 @@ struct on_expiry : ace::core::traits::future_traits<on_expiry> {
     ace::services::hierarchical_time_wheel& wheel;
     ace::services::timepoint_t due;
     const std::function<void()>& action;
+    ace::services::timer_node** registration;
 
     on_expiry(ace::services::hierarchical_time_wheel& clock, ace::services::timepoint_t deadline,
-              const std::function<void()>& callback) : wheel(clock), due(deadline), action(callback) {}
+              const std::function<void()>& callback, ace::services::timer_node** entry = nullptr)
+        : wheel(clock), due(deadline), action(callback), registration(entry) {}
 
     struct router final : ace::runner_router {
         on_expiry& wait;
         bool active {};
         explicit router(on_expiry& owner) : wait(owner) {}
         bool redirect(ace::omni_node node) override {
-            active = wait.wheel.subscribe_at(node, wait.due) != nullptr;
+            auto* entry = wait.wheel.subscribe_at(node, wait.due);
+            active = entry != nullptr;
+            if (wait.registration) *wait.registration = entry;
             return true;
         }
         ~router() override {
@@ -892,6 +1105,60 @@ struct on_expiry : ace::core::traits::future_traits<on_expiry> {
     }
     void await_resume() {}
 };
+}
+
+// Retiring a canceled timer can invoke user code which inspects or advances the same wheel.
+TEST_F(runner_fixture, wheel_detach_unlinks_before_router_retirement) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 16);
+    const auto due = wheel.current_time() + 1min;
+    ace::services::timer_node* timer = nullptr;
+    bool retired = false;
+    const std::function<void()> inspect = [&] {
+        retired = true;
+        // A nested advance must not be able to publish the departing task a second time.
+        ASSERT_TRUE(wheel.empty());
+        EXPECT_EQ(0u, wheel.advance(due));
+    };
+    auto wait = [&]() -> ace::task {
+        co_await on_expiry(wheel, due, inspect, &timer);
+        tasks.order.push_back(1);
+    };
+    tasks.owner.attach(wait());
+    tasks.drain();
+    ASSERT_NE(nullptr, timer);
+    wheel.detach(timer);
+    EXPECT_TRUE(retired);
+    tasks.drain();
+    EXPECT_EQ((std::vector<int>{1}), tasks.order);
+    EXPECT_TRUE(wheel.empty());
+}
+
+// Each expiring router sees its own registration gone and every staged neighbour still live.
+TEST_F(runner_fixture, wheel_expiry_accounts_before_router_retirement) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 16);
+    const auto due = wheel.current_time() + 1min;
+    std::vector<bool> idle;
+    const std::function<void()> inspect = [&] {
+        idle.push_back(wheel.empty());
+        // A nested advance cannot consume records already staged by the outer delivery.
+        EXPECT_EQ(0u, wheel.advance(due));
+    };
+    auto wait = [&](int id) -> ace::task {
+        co_await on_expiry(wheel, due, inspect);
+        tasks.order.push_back(id);
+    };
+    tasks.owner.attach(wait(1));
+    tasks.owner.attach(wait(2));
+    tasks.drain();
+    EXPECT_EQ(2u, wheel.advance(due));
+    EXPECT_EQ((std::vector<bool>{false, true}), idle);
+    tasks.drain();
+    EXPECT_EQ((std::vector<int>{1, 2}), tasks.order);
+    EXPECT_TRUE(wheel.empty());
 }
 
 // A timer cancelled by the preceding router must not also be delivered as expired.

@@ -244,6 +244,29 @@ if tests_enabled
         depends: [buffer_conversion_contract],
         suite: ['ace', 'sanitizer'],
     )
+    # Interpose only in this test so real dispatcher code sees failures and
+    # publications on both sides of wait registration without runtime hooks.
+    timer_wrap_args = [
+        '-Wl,--wrap=timerfd_create',
+        '-Wl,--wrap=timerfd_settime',
+        '-Wl,--wrap=ppoll',
+    ]
+    if cpp_compiler.has_multi_link_arguments(timer_wrap_args)
+        timer_wait_contract = executable(
+            'ace_timer_wait_contract',
+            'tests/timer_wait_contract.cpp',
+            link_args: timer_wrap_args,
+            dependencies: [ace_dep, dependency('threads')],
+            override_options: test_sanitizer_options,
+        )
+        test(
+            'timer.wait_contract',
+            python,
+            args: sanitized_test_runner_args + [timer_wait_contract],
+            depends: [timer_wait_contract],
+            suite: ['ace', 'sanitizer'],
+        )
+    endif
     discovered_tests = run_command(
       python, discovery_script, 'discover', test_fixture_sources,
       check: true
@@ -452,6 +475,7 @@ if benchmarks_enabled
         ['ace_pairs', files('benchmarks/paired_ace.cpp', 'benchmarks/warm_ace.cpp',
                             'benchmarks/echo_ace.cpp'), [ace_dep]],
         ['ace_probes', files('benchmarks/probes.cpp'), [ace_dep]],
+        ['ace_timers', files('benchmarks/timers_ace.cpp'), [ace_dep]],
     ]
     if get_option('asio_benchmarks')
         foreach header : ['boost/asio.hpp', 'boost/asio/experimental/channel.hpp']
@@ -462,6 +486,7 @@ if benchmarks_enabled
         asio_sources = files('benchmarks/paired_asio.cpp', 'benchmarks/warm_asio.cpp',
                              'benchmarks/echo_asio.cpp')
         workloads += [['asio_pairs', asio_sources, []]]
+        workloads += [['asio_timers', files('benchmarks/timers_asio.cpp'), []]]
         # Optional second Linux backend, using exactly the same Asio source.
         # Keep the normal build independent of io_uring support in Boost headers.
         executable(
@@ -482,6 +507,8 @@ if benchmarks_enabled
             override_options: ['debug=false', 'optimization=3', 'b_ndebug=true'],
         )
         benchmark(workload[0], target,
+            # Leave room for cold allocation and warmup of the million-timer batches.
+            timeout: workload[0].endswith('_timers') ? 180 : 30,
             args: ['--benchmark_min_time=0.1s', '--benchmark_color=false'])
     endforeach
 endif

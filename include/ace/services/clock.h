@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include "ace/core/tools/testing_toolkit.h"
 #include "ace/core/async.h"
@@ -203,6 +204,25 @@ namespace ace::services {
         friend struct hierarchical_time_wheel;
 
         /**
+         * @brief Allocate one level from geometry that the hierarchy has already validated.
+         * @details Each coarser tick is an exact multiple of the previous one.
+         * Keeping it integral avoids repeating duration conversion and slot rounding.
+         * @param tick Validated positive step size.
+         * @param slots Power-of-two slot count.
+         * @param budget Shared expiration budget owned by the hierarchy.
+         * @param owner Hierarchy that redistributes timers on wrap.
+         * @param upper Next coarser level, if already available.
+         */
+        time_wheel(std::in_place_t, duration_t tick, std::size_t slots, int* budget,
+                   hierarchical_time_wheel* owner, time_wheel* upper = nullptr)
+            : _slot_count(slots)
+            , _tick_duration(tick)
+            , _slots(_slot_count)
+            , _release_budget_ptr(budget)
+            , _upper_time_wheel(upper)
+            , _hierarchical(owner) {}
+
+        /**
          * @brief Converts a constructor tick to a positive, representable millisecond duration.
          * @tparam rep_t Duration representation type.
          * @tparam period_t Duration period type.
@@ -274,13 +294,8 @@ namespace ace::services {
                             int* release_budget_ptr,
                             hierarchical_time_wheel* hierarchical,
                             time_wheel* upper_time_wheel = nullptr)
-            : _slot_count(checked_slot_count(slot_count))
-            , _tick_duration(checked_tick_duration(tick_duration))
-            , _slots(_slot_count)
-            , _release_budget_ptr(release_budget_ptr)
-            , _upper_time_wheel(upper_time_wheel)
-            , _hierarchical(hierarchical)
-            {};
+            : time_wheel(std::in_place, checked_tick_duration(tick_duration),
+                         checked_slot_count(slot_count), release_budget_ptr, hierarchical, upper_time_wheel) {}
 
         /**
          * @brief Inserts a new timer into the slot selected by an explicit hand offset.
@@ -380,7 +395,8 @@ namespace ace::services {
      *
      * @details Composed of multiple @c time_wheel instances arranged in increasing
      * tick duration.  Timers are placed into the level that best matches their
-     * duration (logarithmic wheel selection).  Each call to @c advance() moves
+     * duration using the highest set bit of the remaining tick count.
+     * Each call to @c advance() moves
      * the finest wheel's hand by the number of ticks that have passed since the
      * last advance.
      *
@@ -432,21 +448,50 @@ namespace ace::services {
          * @return Stable slab node used by cancellation.
          */
         timer_node* insert_timer(omni_node node, timepoint_t expires) {
-            auto* stored = bucket(expires - _release_bound)._timers.enqueue(timer_record{node, expires});
+            const auto remaining = expires - _release_bound;
+            auto* stored = bucket(remaining)._timers.enqueue(timer_record{node, expires});
             ++_timer_count;
-            _next_check = {};
-            _ordered = false;
+            // Later slots cannot change either the next due phase or the
+            // ordering of the open slot, even if they share its lower bits.
+            if (remaining < _tick_duration) {
+                _next_check = {};
+                _ordered = false;
+            }
             return stored;
+        }
+
+        /**
+         * @brief Order mixed phases once so each later poll can stop at the first future timer.
+         * @param timers Unexpired records from a single millisecond, in registration order.
+         * @details A nanosecond remainder has 20 significant bits. Four stable
+         * radix passes need 32 local queue heads and no per-timer allocation.
+         * Moving the links preserves cancellation pointers and FIFO ties.
+         * No router can run until every node is back in the wheel.
+         */
+        static void sort_phases(core::tools::queue<timer_record>& timers) noexcept {
+            constexpr int bits = 5;
+            constexpr int count = 1 << bits;
+            time_slot bins[count];
+            for (int shift = 0; shift < 20; shift += bits) {
+                while (not timers.empty()) {
+                    auto&& node = timers.pop();
+                    const auto index = (node.data()->_fraction.count() >> shift) & (count - 1);
+                    bins[index]._timers.enqueue(std::move(node));
+                }
+                for (auto& bin : bins)
+                    while (not bin.empty())
+                        timers.enqueue(bin._timers.pop());
+            }
         }
 
         /**
          * @brief Stage due tasks without closing the slot before its tick ends.
          * @param ready Nodes awaiting delivery after all queue walks have finished.
          * @param phase Fraction elapsed since the last whole millisecond.
-         * @details The first scan checks ordering. Ordered batches need only
-         * a prefix on later polls. Out-of-order deadlines may require another
-         * scan of the open slot at the next due phase. Stage nodes before
-         * releasing routers, since a destructor can cancel any neighbour.
+         * @details Order a mixed 1 ms slot once, including when a future prefix
+         * precedes a full budget of due timers. Wider custom ticks can span
+         * multiple milliseconds and retain the full deadline comparison. Stage
+         * nodes before releasing routers, since a destructor can cancel any neighbour.
          */
         void collect_open(time_slot& ready, std::chrono::nanoseconds phase) {
             if (phase < _next_check) return;
@@ -464,6 +509,10 @@ namespace ace::services {
                     ready._timers.enqueue(std::move(*node));
                     if (--_release_budget == 0) {
                         _next_check = {};
+                        // Removing only a prefix preserves the previous ordering
+                        // information. Otherwise sort now to avoid revisiting the
+                        // same future prefix once per delivery budget.
+                        if (not last) return;
                         ordered = false;
                         break;
                     }
@@ -476,6 +525,10 @@ namespace ace::services {
                     last = &timer;
                 }
                 node = next;
+            }
+            if (not ordered and _tick_duration == duration_t{1}) {
+                sort_phases(queue);
+                ordered = true;
             }
             _ordered = ordered;
         }
@@ -538,7 +591,7 @@ namespace ace::services {
                             toolkit_t::_initialization_hook(index + 1);
                     }
                 }(i);
-                _time_wheels.emplace_back(tick, _slot_count, &_release_budget, this);
+                _time_wheels.push_back(time_wheel(std::in_place, tick, _slot_count, &_release_budget, this));
                 // There is no next level after the last iteration; multiplying
                 // there could overflow even for a valid finest tick.
                 if (i + 1 < wheels_amount)
@@ -550,9 +603,11 @@ namespace ace::services {
         }
 
         /**
-         * @brief Advances the wheel by the elapsed time, expiring due timers.
+         * @brief Stage due timers within the release budget before resuming their tasks.
          * @param timestamp Fresh monotonic timestamp sampled for this advance.
-         * @return Amount of expired timers
+         * @return Number delivered by this call, excluding staged timers canceled by a peer.
+         * @details Retire each registration before invoking its router. A nested
+         * poll must still see staged neighbours as live until their own turn.
          */
         std::size_t advance(const precise_timepoint_t timestamp) {
 
@@ -567,10 +622,12 @@ namespace ace::services {
             }
             if (_release_budget > 0 and _current_ts >= _release_bound)
                 collect_open(ready, timestamp - _current_ts);
-            // Router retirement can cancel a staged neighbour or register another
-            // timer. Count actual deliveries only, after synchronizing the cursor.
-            const auto expired = ready.expire_up_to(_release_limit);
-            _timer_count -= expired;
+            // Router retirement can cancel the next node, so fetch it afresh.
+            std::size_t expired = 0;
+            while (auto* node = ready._timers.first()) {
+                detach(node);
+                ++expired;
+            }
             return expired;
         }
 
@@ -669,13 +726,18 @@ namespace ace::services {
         }
 
         /**
-         * @brief Cancels a subscribed timer and returns its task to the runner.
-         * @param node Timer node to detach.
+         * @brief Retire a timer before returning its task to the runner.
+         * @param node Live registration in this wheel, consumed by the call.
+         * @details Reattachment destroys the router. Its destructor may inspect
+         * or advance the same wheel, so the task must no longer be eligible
+         * for delivery and the timer count must already reflect the removal.
          */
         void detach(timer_node* node) {
-            // NOTE: Pushing context back to the runner. It is already marked as canceled
-            core::runner::reattach(node->data()->_context);
-            _timer_count -= (node->remove() & 0b1);
+            auto task = node->data()->_context;
+            if (node->remove()) {
+                --_timer_count;
+                core::runner::reattach(task);
+            }
         }
 
     };
@@ -749,17 +811,30 @@ namespace ace::services {
         }
 
         /**
-         * @brief Service ping — advances the wheel and expires due timers.
+         * @brief Deliver due tasks and bound the next idle sleep on this thread.
+         * @details A lone timer in the next base slot can supply its own phase
+         * immediately. Empty wheels withdraw the hint to avoid delaying other services.
          * @return @c true while timers remain pending.
          */
         static bool ping() {
             auto& wheel = inspect()._wheel;
             const auto now = std::chrono::steady_clock::now();
             wheel.advance(now);
-            if (wheel.empty()) return false;
-            // Sleep at most to the next slot boundary or a nearer fractional
-            // deadline. The dispatcher consumes this hint once on this thread.
-            core::detail::poll_until = wheel.current_time() + wheel._next_check;
+            if (wheel.empty()) {
+                core::detail::poll_until = precise_timepoint_t::max();
+                return false;
+            }
+            auto next = wheel.current_time() + wheel._next_check;
+            // A single record in the following slot has no earlier neighbour.
+            // Sleep once to its phase instead of waking at the slot boundary
+            // just to discover the remaining fraction. A cascade can leave
+            // this slot empty, in which case the boundary is still required.
+            if (wheel._next_check == duration_t{1} and wheel._timer_count == 1) {
+                auto& base = wheel._time_wheels.front();
+                auto& slot = base._slots[(base._hand + 1) & (base._slot_count - 1)];
+                if (auto* timer = slot._timers.first()) next += timer->data()->_fraction;
+            }
+            core::detail::poll_until = next;
             return true;
         }
     };

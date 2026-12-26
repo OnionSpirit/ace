@@ -10,8 +10,8 @@
  *
  * 1. The first call to @c touch(runner_pool) spawns the service coroutine into
  *    the dispatcher on the given runner (or dispatcher will select runner).
- * 2. On 16th dispatcher iteration the service coroutine resumes and calls
- *    @c ping(). If @c ping() returns @c false, the loop retires unless a concurrent
+ * 2. After 16 successful pulls or when ordinary work runs out, the runner
+ *    polls a service. If @c ping() returns @c false, the loop retires unless a concurrent
  *    shared touch requested another poll.
  * 3. The next call to @c touch() re-spawns the service if it was detached.
  *
@@ -24,13 +24,13 @@
  *
  * ### Example: clock service
  *
- * @c ace::core::clock derives from @c service_traits<clock, e_thread_local> and
+ * @c ace::services::clock derives from @c service_traits<clock, e_thread_local> and
  * implements @c bool ping() which calls @c hierarchical_time_wheel::advance().
  *
  * @tparam derived_t      The concrete service type (CRTP).
  * @tparam spawn_mode_v   Spawn mode — thread-local or thread-shared.
  *
- * @see ace::core::clock, ace::core::service_spawn_mode
+ * @see ace::services::clock, ace::core::service_spawn_mode
  */
 #ifndef ACE_CORE_SERVICE_H
 #define ACE_CORE_SERVICE_H
@@ -137,9 +137,10 @@ namespace ace::core::traits {
 
         /**
          * @brief Publish one polling task or propagate the scheduling error.
+         * @details Keep startup separate from repeated touches of an already active service.
          * @param rnr Target runner, or nullptr for dispatcher selection.
          */
-        void respawn(runner* rnr) {
+        ACE_COLD ACE_NOINLINE void respawn(runner* rnr) {
             if constexpr (is_debug) {
                 if (this->_respawn_hook) this->_respawn_hook();
             }

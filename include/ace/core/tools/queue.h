@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "ace/core/tools/macro.h"
 #include "ace/core/tools/testing_toolkit.h"
 
 namespace ace::core::tools {
@@ -102,9 +103,10 @@ namespace ace::core::tools {
         static constexpr size_t CHUNK_SIZE = 1024; ///< Nodes per slab allocation.
 
         /**
-         * @brief Grow node capacity only after slab allocation and registration both succeed.
+         * @brief Publish a whole slab only after allocation and registration succeed.
+         * @details Keep the once-per-slab allocation path out of timer and I/O enqueue sites.
          */
-        void grow() {
+        ACE_COLD ACE_NOINLINE void grow() {
             []<typename toolkit_t = slab_mempool_testing::debug_tools> {
                 if constexpr (is_debug) {
                     if (toolkit_t::_slab_growth_hook)

@@ -17,6 +17,16 @@ def document(batch=8, unit="ns", name="bm_pair_x", repetitions=2):
                            for i in range(repetitions)]}
 
 
+def timer_document(kind="batch", count=8192):
+    data = document(batch=count, name=f"bm_pair_timer_{kind}/{count}/real_time")
+    for i, row in enumerate(data["benchmarks"]):
+        if kind == "churn":
+            row.update(arm_ns=20 + i * 4, cancel_ns=10 + i * 2)
+        else:
+            row.update(mean_late_ns=10 + i * 2, max_late_ns=30 + i * 6)
+    return data
+
+
 class ComparisonTests(unittest.TestCase):
     def test_normalization_and_aggregate_exclusion(self):
         data = document(unit="us")
@@ -41,6 +51,105 @@ class ComparisonTests(unittest.TestCase):
         for value in variants:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 compare.observations(value, 2)
+
+    def test_timer_scaling_preserves_the_shared_wait(self):
+        for scenario in ("timer_batch", "timer_spread"):
+            timer = compare.observations(timer_document(scenario.removeprefix("timer_")), 2)
+            runs = {label: [timer, timer] for label in ("ACE", "Asio")}
+            with self.subTest(scenario=scenario):
+                self.assertIn("| — | — | 1.000 |", compare.report(compare.combine(runs, 2, 1)))
+
+        # A registration followed by cancellation has no shared sleep.
+        timer = compare.observations(timer_document("churn"), 2)
+        runs = {label: [timer, timer] for label in ("ACE", "Asio")}
+        self.assertNotIn("| — | — |", compare.report(compare.combine(runs, 2, 1)))
+
+    def test_external_post_reports_the_wakeup_separately_from_the_pending_timer(self):
+        data = document(batch=16, name="bm_pair_timer_post/real_time")
+        for i, row in enumerate(data["benchmarks"]):
+            row.update(mean_post_ns=4000 + i * 200, max_post_ns=10000)
+        parsed = compare.observations(data, 2)
+        runs = {label: [parsed, parsed] for label in ("ACE", "Asio")}
+        report = compare.report(compare.combine(runs, 2, 1))
+        self.assertIn("| — | — | 1.000 |", report)
+        self.assertIn("4100.000 [4000.000..4200.000]", report)
+        for key, invalid in (("batch", 1), ("mean_post_ns", 10001),
+                             ("max_post_ns", -1), ("name", "bm_pair_timer_post/16/real_time")):
+            broken = copy.deepcopy(data)
+            for row in broken["benchmarks"]:
+                row[key] = invalid
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare.observations(broken, 2)
+
+    def test_timer_metrics_keep_nanoseconds_and_report_each_side(self):
+        data = timer_document()
+        # Counter names already carry ns, independently of the elapsed-time unit.
+        for row in data["benchmarks"]:
+            row["time_unit"] = "us"
+        timer = compare.observations(data, 2)
+        churn = compare.observations(timer_document("churn"), 2)
+        timer.update(churn)
+        asio = copy.deepcopy(timer)
+        for group in asio.values():
+            for key, values in group["metrics"].items():
+                group["metrics"][key] = [value * 2 for value in values]
+        runs = {"ACE": [timer, timer], "Asio": [asio, asio]}
+        merged = compare.combine(runs, 2, 1)
+        self.assertEqual(merged["bm_pair_timer_batch/8192/real_time"]["metrics"]
+                         ["mean_late_ns"]["ACE"], [10, 12, 10, 12])
+        text = compare.report(merged)
+        self.assertIn("11.000 [10.000..12.000]", text)
+        self.assertIn("22.000 [20.000..24.000]", text)
+        self.assertIn("33.000 [30.000..36.000]", text)
+        self.assertIn("66.000 [60.000..72.000]", text)
+        self.assertIn("44.000 [40.000..48.000]", text)
+        self.assertIn("high-water mark", text)
+        self.assertIn("coroutine dispatch", text)
+        self.assertIn("excluding drain", text)
+
+    def test_timer_lateness_lists_both_uniform_and_spread_populations(self):
+        parsed = compare.observations(timer_document("batch", 128), 2)
+        parsed.update(compare.observations(timer_document("spread", 128), 2))
+        runs = {label: [parsed, parsed] for label in ("ACE", "Asio")}
+        report = compare.report(compare.combine(runs, 2, 1))
+        lateness = report.split("## Timer lateness", 1)[1]
+        for scenario in ("batch", "spread"):
+            self.assertIn(f"bm_pair_timer_{scenario}/128/real_time | 11.000", lateness)
+
+    def test_timer_metrics_reject_missing_invalid_and_inconsistent_values(self):
+        for kind, metric in (("batch", "mean_late_ns"), ("spread", "max_late_ns"),
+                             ("churn", "arm_ns"), ("churn", "cancel_ns")):
+            for value in (None, True, "1", -1, float("nan"), float("inf")):
+                data = timer_document(kind)
+                if value is None:
+                    del data["benchmarks"][0][metric]
+                else:
+                    data["benchmarks"][0][metric] = value
+                with self.subTest(kind=kind, metric=metric, value=value), self.assertRaises(ValueError):
+                    compare.observations(data, 2)
+        data = timer_document()
+        data["benchmarks"][0]["mean_late_ns"] = 31
+        with self.assertRaises(ValueError):
+            compare.observations(data, 2)
+
+    def test_timer_names_require_matching_population(self):
+        for suffix in ("", "/real_time", "/0/real_time", "/-1/real_time",
+                       "/8192/extra", "/8192/real_time/extra", "/128/real_time"):
+            data = timer_document()
+            for row in data["benchmarks"]:
+                row["name"] = "bm_pair_timer_batch" + suffix
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                compare.observations(data, 2)
+
+    def test_timer_metrics_accept_zero_and_require_complete_process_samples(self):
+        data = timer_document()
+        for row in data["benchmarks"]:
+            row.update(mean_late_ns=0, max_late_ns=0)
+        parsed = compare.observations(data, 2)
+        broken = copy.deepcopy(parsed)
+        broken["bm_pair_timer_batch/8192/real_time"]["metrics"]["mean_late_ns"].pop()
+        with self.assertRaises(ValueError):
+            compare.combine({"ACE": [parsed, parsed], "Asio": [broken, parsed]}, 2, 1)
 
     def test_invalid_batch_units_time_and_repetitions(self):
         for key, value in (("batch", 0), ("batch", 1.5), ("batch", True),

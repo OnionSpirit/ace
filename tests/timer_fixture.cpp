@@ -418,6 +418,87 @@ TEST_F(timer_fixture, timeout_zero) {
         std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 500);
 }
 
+// Non-positive delays still yield, but do not require a clock service or a wheel allocation.
+TEST_F(timer_fixture, immediate_timeouts_yield_without_starting_clock) {
+    std::vector<int> order;
+    bool failed = false;
+    auto immediate = [&]() -> ace::task {
+        order.push_back(1);
+        try {
+            co_await ace::timeout(0ms);
+            order.push_back(3);
+            co_await ace::timeout(-1ms);
+            order.push_back(4);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+    };
+    auto marker = [&]() -> ace::task {
+        order.push_back(2);
+        co_return;
+    };
+    // Both tasks are queued before run(). A ready (non-suspending) await
+    // would execute marker 3 before marker 2 and break cooperative yielding.
+    const service_failure_scope<ace::services::clock> no_clock;
+    ace::schedule(immediate());
+    ace::schedule(marker());
+    ace::run();
+    EXPECT_FALSE(failed);
+    EXPECT_EQ((std::vector<int>{1, 2, 3, 4}), order);
+    EXPECT_TRUE(ace::empty());
+}
+
+// An eager child can reach a zero wait before its parent enters the await protocol.
+TEST_F(timer_fixture, eager_immediate_timeout_keeps_a_scheduling_turn) {
+    std::vector<int> order;
+    auto child = [&]() -> ace::promise<void> {
+        order.push_back(1);
+        co_await ace::timeout(0ms);
+        order.push_back(3);
+    };
+    auto parent = [&]() -> ace::task {
+        auto waiting = child();
+        co_await std::move(waiting);
+        order.push_back(4);
+    };
+    auto marker = [&]() -> ace::task {
+        order.push_back(2);
+        co_return;
+    };
+    ace::schedule(parent());
+    ace::schedule(marker());
+    ace::run();
+    // The parent's first readiness check must not consume the child's pending yield.
+    EXPECT_EQ((std::vector<int>{1, 2, 3, 4}), order);
+    EXPECT_TRUE(ace::empty());
+}
+
+// A manual first resume can leave a lazy child in the same position as an eager child.
+TEST_F(timer_fixture, started_immediate_timeout_keeps_a_scheduling_turn) {
+    std::vector<int> order;
+    auto child = [&]() -> ace::task {
+        order.push_back(1);
+        co_await ace::timeout(0ms);
+        order.push_back(3);
+    };
+    auto parent = [&]() -> ace::task {
+        auto waiting = child();
+        waiting.awake();
+        co_await std::move(waiting);
+        order.push_back(4);
+    };
+    auto marker = [&]() -> ace::task {
+        order.push_back(2);
+        co_return;
+    };
+    ace::schedule(parent());
+    ace::schedule(marker());
+    ace::run();
+    // Running on a dispatcher thread does not imply the child owns a queue node.
+    EXPECT_EQ((std::vector<int>{1, 2, 3, 4}), order);
+    EXPECT_TRUE(ace::empty());
+}
+
 // Verifies that a short timeout completes within the clock's accepted tolerance.
 TEST_F(timer_fixture, timeout_short) {
     const auto start = std::chrono::steady_clock::now();
@@ -637,6 +718,23 @@ TEST_F(timer_fixture, timeout_negative) {
     ace::run();
     EXPECT_EQ(0, winner);
     EXPECT_TRUE(ace::empty());
+}
+
+// Equal operand types must retain distinct winner indices and cancel all remaining timers.
+TEST_F(timer_fixture, timeout_race_reports_each_position) {
+    auto race = [](int target, int& winner) -> ace::task {
+        const auto delay = [target](int index) { return index == target ? 1ms : 1min; };
+        winner = co_await (ace::timeout(delay(0)) or ace::timeout(delay(1))
+                           or ace::timeout(delay(2)) or ace::timeout(delay(3)));
+    };
+    for (int target = 0; target < 4; ++target) {
+        int winner = -1;
+        ace::schedule(race(target, winner));
+        ace::run();
+        EXPECT_EQ(target, winner);
+        // A leaked losing observer would keep the clock service alive beyond the winning wait.
+        EXPECT_TRUE(ace::empty());
+    }
 }
 
 // Verifies a registered timer is canceled, cleaned up and joined on the original runner.

@@ -26,22 +26,21 @@
 #define ACE_CORE_DISPATCHER_H
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <utility>
 #include <functional>
 #include <thread>
+#include <poll.h>
 #include <sched.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 
 #include "ace/core/tools/testing_toolkit.h"
 #include "ace/core/tools/macro.h"
 #include "ace/core/runner.h"
 #include "ace/core/signal.h"
 #include "ace/core/config.h"
-
-namespace ace::core::detail {
-    /// @brief A service may shorten the next polling sleep on its own thread.
-    inline thread_local auto poll_until = std::chrono::steady_clock::time_point::max();
-}
 
 namespace ace {
 
@@ -166,7 +165,6 @@ namespace ace::core {
         ACE_CACHE_LINE(1)
 
         std::atomic<std::uint64_t> _activity_epoch      { };  ///< Runner active/idle transition sequence.
-        std::atomic_uint _activity_waiters {}; ///< Main thread registered for a blocking epoch wait.
         std::atomic_bool           _run_active          { false }; ///< Excludes reentry during run and final shutdown.
 
         std::atomic_bool _execution_enabled { false }; ///< Workers may execute only after successful startup.
@@ -176,10 +174,15 @@ namespace ace::core {
         sig_pipe_t _sig_pipe{};  ///< Signal pipe shared with all service routines.
 
         /**
-         * @brief Applies bounded adaptive backoff to polling services.
+         * @brief Shorten the requested sleep to the nearest service deadline.
          * @param rounds Consecutive polling rounds, updated in place.
+         * @param local Current runner with at least one queued polling service.
+         * @details A lone clock can be interrupted by new work. Other polling
+         * services retain their normal yield and exponential backoff policy.
+         * A failed kernel timer falls back to the same bounded sleep. Actual
+         * wakeup time also depends on operating system scheduling.
          */
-        static void polling_backoff(std::uint32_t& rounds) noexcept;
+        static void polling_backoff(std::uint32_t& rounds, runner& local) noexcept;
 
         /**
          * @brief Give a counted insertion a bounded chance to reach the queue before yielding.
@@ -190,8 +193,11 @@ namespace ace::core {
          * Oversubscribed pools yield immediately to leave CPU time for the producer.
          */
         static ACE_NOINLINE void run_round(runner& local, std::uint32_t& rounds) noexcept {
+            // A hint belongs to the service round that produced it, even
+            // after shutdown or when another runner takes over this thread.
+            detail::poll_until = std::chrono::steady_clock::time_point::max();
             const bool progressed = local.run();
-            if (local.is_polling()) polling_backoff(rounds);
+            if (local.is_polling()) polling_backoff(rounds, local);
             else if (progressed) rounds = 0;
             else if (local._waiting.spins == 0 or rounds >= 7) std::this_thread::yield();
             else ++rounds;
@@ -288,20 +294,53 @@ namespace ace::core {
 inline thread_local ace::core::dispatcher::selector_state
     ace::core::dispatcher::_selector_state {};
 
-inline void ace::core::dispatcher::polling_backoff(std::uint32_t& rounds) noexcept {
-    if (rounds < 16) {
+inline void ace::core::dispatcher::polling_backoff(std::uint32_t& rounds, runner& local) noexcept {
+    using clock = std::chrono::steady_clock;
+    const auto until = std::exchange(detail::poll_until, clock::time_point::max());
+    // Count services on the owner thread. A producer can increase load()
+    // between is_polling() and this point without changing the service queue.
+    const bool lone_clock = until != clock::time_point::max()
+        and local._service_pool.inspect_head()->_next == nullptr;
+    if (not lone_clock and rounds < 16) {
         ++rounds;
         std::this_thread::yield();
         return;
     }
-    const std::uint32_t shift = std::min<std::uint32_t>(rounds - 16, 10);
+    // A lone clock has an explicit deadline and can be interrupted by work.
+    // It can sleep straight to that deadline within the normal 1024 us cap.
+    const auto shift = lone_clock ? 10u : std::min<std::uint32_t>(rounds - 16, 10);
     const auto delay = std::chrono::microseconds { std::uint32_t {1} << shift };
     if (rounds < 26)
         ++rounds;
-    using clock = std::chrono::steady_clock;
-    const auto until = std::exchange(core::detail::poll_until, clock::time_point::max());
-    if (until == clock::time_point::max()) std::this_thread::sleep_for(delay);
-    else std::this_thread::sleep_for(std::min<clock::duration>(delay, until - clock::now()));
+    if (until == clock::time_point::max()) {
+        std::this_thread::sleep_for(delay);
+        return;
+    }
+
+    const auto left = std::min<clock::duration>(delay, until - clock::now());
+    if (left <= clock::duration::zero()) return;
+
+    // A monotonic timerfd avoids coalescing short sleeps with unrelated
+    // timers. Never change the caller's thread-wide timer slack.
+    auto& wait = local._waiting;
+    if (wait.timer < 0)
+        wait.timer = ::timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(left).count();
+    const itimerspec request{{}, {0, static_cast<long>(ns)}};
+    if (wait.timer >= 0 and ::timerfd_settime(wait.timer, 0, &request, nullptr) == 0) {
+        // Rearming clears prior expirations. Bound the poll itself as well,
+        // so an interrupted or externally disturbed wait cannot stall a runner.
+        pollfd event{wait.timer, POLLIN, 0};
+        if (lone_clock) wait.alarm.store(wait.timer, std::memory_order_seq_cst);
+        // Pair with acquire_runnable(), including the gap between counting
+        // an external task and publishing its node to the insertion queue.
+        const bool idle = not lone_clock or local._runnable_load.load(std::memory_order_seq_cst) == 1;
+        const int result = idle ? ::ppoll(&event, 1, &request.it_value, nullptr) : 0;
+        if (lone_clock) wait.alarm.store(-1, std::memory_order_seq_cst);
+        if (result == 0 or (result > 0 and (event.revents & POLLIN) != 0)
+            or (result < 0 and errno == EINTR)) return;
+    }
+    std::this_thread::sleep_for(std::min<clock::duration>(left, until - clock::now()));
 }
 
 inline void ace::core::dispatcher::bind_runners() noexcept {
@@ -313,7 +352,7 @@ inline void ace::core::dispatcher::bind_runners() noexcept {
     for (auto& runner : _runners) {
         if (oversubscribed) runner._waiting.spins = 0;
         runner.bind_activity_epoch(&_activity_epoch);
-        runner._waiting.activity = &_activity_waiters;
+        runner._waiting.shared_epoch = true;
     }
 }
 
@@ -424,9 +463,10 @@ namespace ace {
      * @brief Reload the balancer configuration.
      * @details Changing runner count requires idle queues and no retained
      * or external operations. Serialize configuration changes with external scheduling.
+     * Keep this infrequent worker-pool rebuild separate from steady-state dispatch.
      * @return @c true on success, @c false if the requested configuration cannot be applied.
      */
-    inline bool reload() noexcept {
+    ACE_COLD inline bool reload() noexcept {
         try {
             auto& self = core::dispatcher::get_instance();
             const std::size_t candidate = cfg::g_config._runners_amount;
@@ -512,7 +552,7 @@ namespace ace {
                 continue;
             }
 
-            const std::uint64_t observed = self._activity_epoch.load(std::memory_order_acquire);
+            const auto observed = self._activity_epoch.load(std::memory_order_acquire);
             if (empty()) {
                 // A runnable node may migrate from a runner not yet visited by
                 // empty() to one already visited. Accept the O(N) snapshot only
@@ -523,7 +563,7 @@ namespace ace {
             }
             if (main_runner.quiescent())
                 core::detail::wait_for_epoch(self._activity_epoch, observed,
-                                             self._activity_waiters, main_runner._waiting.spins);
+                                             core::detail::activity_waiters, main_runner._waiting.spins);
         }
 
         self._execution_enabled.store(false, std::memory_order_release);

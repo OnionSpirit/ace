@@ -10,8 +10,8 @@
  * 1. @c co_await timeout(dur) calls @c await_suspend().
  * 2. A @c timeout_router is placed in the promise's router slot.
  * 3. The runner sees the router and calls @c router.redirect(node).
- * 4. The router calls @c clock::subscribe(node, dur) which inserts the
- *    node into the time wheel.
+ * 4. A non-positive relative wait returns to the ready queue. For a positive
+ *    wait, @c clock::subscribe(node, dur) inserts the node into the wheel.
  * 5. When @c dur elapses the clock's @c ping() releases the task back to its
  *    runner via @c runner::reattach().
  *
@@ -25,7 +25,8 @@
  * ace::task timed() {
  *     co_await ace::futures::timeout(500ms);
  *
- *     auto deadline = ace::core::clock::current_time() + 2s;
+ *     auto deadline = std::chrono::ceil<std::chrono::milliseconds>(
+ *         std::chrono::steady_clock::now()) + 2s;
  *     co_await ace::futures::expire(deadline);
  *     co_return;
  * }
@@ -53,21 +54,20 @@ struct expire;
  * @details Positive durations are rounded up to milliseconds at construction
  * time. Registration samples monotonic time directly and immediately inserts
  * the resulting absolute deadline into the wheel. Zero and negative durations
- * remain immediate. Scheduler load may delay completion, but a positive
- * timeout never completes before its armed deadline.
+ * still yield to the scheduler without starting the clock. Scheduler load
+ * may delay completion. A positive timeout never precedes its armed deadline.
  */
 class ACE_AWAIT_NODISCARD timeout : public core::traits::future_traits<timeout> {
 
-    services::duration_t  _duration {}; ///< Relative suspension duration in milliseconds.
-    services::timepoint_t _expires;  ///< Absolute deadline when @c _absolute is set.
-    bool                  _absolute {}; ///< Whether this future preserves an absolute deadline.
+    services::duration_t _time {}; ///< Delay or milliseconds since the steady epoch, never both.
+    bool _absolute {}; ///< Keep an absolute deadline fixed while the coroutine waits to be scheduled.
 
     /**
      * @brief Preserve an absolute deadline without converting it into a relative wait.
      * @param expires Absolute monotonic deadline to preserve until routing.
      */
     explicit timeout(const services::timepoint_t expires)
-        : _expires(expires)
+        : _time(expires.time_since_epoch())
         , _absolute(true) {}
 
     std::exception_ptr _error; ///< Registration failure rethrown inside the awaiting coroutine.
@@ -91,19 +91,19 @@ public:
     requires std::is_integral_v<I>
     explicit timeout(std::chrono::duration<I, T> t) {
         if (t <= decltype(t)::zero()) [[unlikely]] {
-            _duration = services::duration_t::zero();
+            _time = services::duration_t::zero();
             return;
         }
         // Positive sub-millisecond waits round up to the wheel tick so they
         // cannot become immediate and complete before the requested duration.
-        _duration = std::chrono::ceil<std::chrono::milliseconds>(t);
+        _time = std::chrono::ceil<std::chrono::milliseconds>(t);
     };
 
-    /// @brief Request an immediate clock wait without a positive delay.
+    /// @brief Yield once without registering a deadline.
     timeout() = default;
 
     /**
-     * @brief C++20 awaitable protocol — install the @c timeout_router.
+     * @brief Preserve the suspension until the runner can route this wait.
      * @param coroutine  Handle to the suspending coroutine's promise.
      * @return Always @c true — the coroutine always suspends.
      */
@@ -143,7 +143,7 @@ struct ACE_AWAIT_NODISCARD expire : timeout {
     explicit expire(services::timepoint_t expires)
         : timeout(expires) {}
 
-    /// @brief Request an immediate clock wait without a positive delay.
+    /// @brief Yield once without registering a deadline.
     expire() = default;
 };
 
@@ -174,9 +174,8 @@ returnT ACE_FUTURE_TIMEOUT_SPACE
 /**
  * @brief Router that registers a suspended task in the clock service.
  *
- * @details On @c redirect() the task is subscribed to the clock's time wheel
- * with the timeout's duration; on @c cancel() the pending timer is detached
- * and the node returns to its runner.
+ * @details The runner requeues an immediate yield directly. Otherwise the
+ * router subscribes the task to the wheel and detaches it on cancellation.
  */
 struct ACE_FUTURE_TIMEOUT_SPACE timeout_router : runner_router {
 
@@ -191,14 +190,18 @@ struct ACE_FUTURE_TIMEOUT_SPACE timeout_router : runner_router {
         : _timeout(timeout_) {};
 
     /**
-     * @brief Subscribes the suspended task to the clock service.
+     * @brief Register a deadline or return an immediate wait to the scheduling queue.
      * @param node Task node to schedule for wake-up.
+     * @return Whether the clock took ownership. A declined redirect requeues
+     * the task, preserving the suspension of an eager child before its first poll.
      */
     bool redirect(const omni_node node) override {
+        if (not _timeout->_absolute and _timeout->_time == services::duration_t::zero())
+            return false;
         try {
             auto* inserted = _timeout->_absolute
-                ? services::clock::subscribe_at(node, _timeout->_expires)
-                : services::clock::subscribe(node, _timeout->_duration);
+                ? services::clock::subscribe_at(node, services::timepoint_t{_timeout->_time})
+                : services::clock::subscribe(node, _timeout->_time);
             // Immediate reattachment destroys this router inside subscribe().
             // Only a retained timer leaves the router alive for this assignment.
             if (inserted)
@@ -229,11 +232,14 @@ struct ACE_FUTURE_TIMEOUT_SPACE timeout_router : runner_router {
 
 ACE_FUTURE_TIMEOUT_MEMBER(bool)
 /**
- * @brief Installs the timeout router into the caller's promise.
+ * @brief Defer even a zero wait until the runner processes its queue node.
  * @param coroutine Caller coroutine promise accessor.
  * @return Always @c true — the coroutine always suspends.
  */
 await_suspend(auto coroutine) {
+    // An eager or manually started child may reach this wait before its
+    // parent's first readiness check. The router keeps that check from
+    // consuming the yield synchronously.
     coroutine.promise()._runner_router = timeout_router{this};
     return true;
 }

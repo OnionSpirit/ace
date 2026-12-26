@@ -388,15 +388,29 @@ namespace ace::core {
         return_t _result;                                                           ///< Stored result of the winning future.
 
         /**
-         * @brief Observer task that awaits one operand.
-         * @details On completion stores the result (if typed), cancels all other
-         * observers, and re-attaches the waiting caller.
+         * @brief Start one branch of a race while preserving its original position.
+         * @details Passing the index as data shares one coroutine body across
+         * repeated operand types, such as a race between several timeouts.
          * @tparam observer_idx  Index of this observer.
          * @tparam future_t      Operand future type.
          * @param future         Operand future to await.
+         * @return Lazy task that observes this operand on the caller's runner.
          */
         template <size_t observer_idx, typename future_t>
         task observer(future_t& future) {
+            return watch(future, observer_idx);
+        }
+
+    private:
+        /**
+         * @brief Deliver the winner and cancel every sibling after returning to the home runner.
+         * @tparam future_t Operand type, shared by branches with identical await semantics.
+         * @param future Borrowed operand kept alive by the suspended caller.
+         * @param observer_idx Branch to exclude from cancellation and report for void races.
+         * @return An independent observer frame holding this branch's index by value.
+         */
+        template <typename future_t>
+        task watch(future_t& future, int observer_idx) {
 
             typedef meta::resume_type<future_t> future_ret_t;
 
@@ -428,6 +442,7 @@ namespace ace::core {
             if (_waiter) runner::reattach(_waiter);
         };
 
+    public:
         /**
          * @brief Suspends the caller and starts all observers.
          * @details The coroutine promise accessor identifies the caller and its runner.

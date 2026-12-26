@@ -29,8 +29,11 @@
 #define ACE_RUNNER_H
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <exception>
+#include <sys/timerfd.h>
+#include <unistd.h>
 #include <utility>
 #include <nukes/dynamic/mpsc_queue.h>
 
@@ -41,6 +44,22 @@
 namespace ace::core {
 
     namespace detail {
+        /// @brief Register the singleton dispatcher's epoch waits without a counter pointer in every runner.
+        inline std::atomic_uint activity_waiters {};
+
+        /// @brief A service can request a wake time for its runner's next idle wait.
+        inline thread_local auto poll_until = std::chrono::steady_clock::time_point::max();
+
+        /**
+         * @brief Keep the platform's blocking-wait machinery out of uncontended handoffs.
+         * @param epoch Sequence already advanced by the publisher.
+         * @param all Wake every observer for activity changes, or one worker for new work.
+         */
+        ACE_COLD ACE_NOINLINE inline void notify_epoch(std::atomic<std::uint64_t>& epoch, bool all) noexcept {
+            if (all) epoch.notify_all();
+            else epoch.notify_one();
+        }
+
         /**
          * @brief Wait for an epoch transition, avoiding a blocking wait on short handoffs.
          * @param epoch Sequence incremented before the publisher checks the waiter count.
@@ -112,8 +131,13 @@ namespace ace::core {
          */
         struct wait_state {
             mutable std::atomic_uint workers {}; ///< Threads registered for a blocking wake epoch wait.
-            unsigned spins { 80 }; ///< Active checks before parking, disabled on oversubscribed dispatchers.
-            std::atomic_uint* activity {}; ///< Dispatcher wait count, null for externally bound epochs.
+            bool shared_epoch {}; ///< Only dispatcher epochs have a known waiter count.
+            std::uint8_t spins { 80 }; ///< Active checks before parking, disabled on oversubscribed dispatchers.
+            int timer = -1; ///< Owner-only monotonic timer, allocated lazily for deadline sleeps.
+            std::atomic_int alarm {-1}; ///< Borrowed timer descriptor published only during an interruptible wait.
+
+            /// @brief Keep the timer with this runner object across queue moves and close it after all publishers stop.
+            ~wait_state() { if (timer >= 0) ::close(timer); }
         } _waiting {};
 
         std::atomic<std::size_t>         _runnable_load  {};                             ///< Runnable and currently executing nodes.
@@ -260,7 +284,7 @@ namespace ace::core {
          */
         void bind_activity_epoch(std::atomic<std::uint64_t>* activity_epoch) noexcept {
             _activity_epoch = activity_epoch;
-            _waiting.activity = nullptr;
+            _waiting.shared_epoch = false;
         }
 
         /// @brief Capture the wake sequence before checking work to detect concurrent publication.
@@ -279,7 +303,8 @@ namespace ace::core {
         /// @brief Advance the epoch so an idle worker cannot sleep through a new batch.
         void notify_worker() noexcept {
             _wake_epoch.fetch_add(1, std::memory_order_seq_cst);
-            if (_waiting.workers.load(std::memory_order_seq_cst) != 0) _wake_epoch.notify_one();
+            if (_waiting.workers.load(std::memory_order_seq_cst) != 0)
+                detail::notify_epoch(_wake_epoch, false);
         }
 
         /**
@@ -296,16 +321,19 @@ namespace ace::core {
 
         /**
          * @brief Identify service-only rounds so the dispatcher can apply polling backoff.
-         * @return @c true if runner has only service tasks, @c false otherwise
+         * @return @c true when both ordinary task sources are empty and a service remains.
+         * @details A large external batch may span several rounds. Sleeping between
+         * them can delay timer registration even though work is already queued.
          */
         bool is_polling() const noexcept {
-            return _pool.empty() and not _service_pool.empty();
+            return _pool.empty() and not _service_pool.empty() and _insert_pool.empty();
         };
 
         /**
          * @brief Pump up to 128 successful @c yank() calls in one round.
          * @details Additional service polls are outside this budget. A round
-         * may end earlier when the selected task source runs out of work.
+         * may end earlier when the selected task source runs out of work or
+         * the only remaining service has supplied a wake deadline.
          * @return @c true if the runner made progress, @c false otherwise.
          */
         bool run() noexcept;
@@ -389,15 +417,47 @@ namespace ace::core {
         void discard_queued_tasks() noexcept;
 
         /// @brief Invalidate a dispatcher idle snapshot when a runner becomes busy or idle.
-        ACE_NOINLINE void signal_activity() noexcept {
-            if (not _activity_epoch) return;
-            _activity_epoch->fetch_add(1, std::memory_order_seq_cst);
-            if (_waiting.activity == nullptr or _waiting.activity->load(std::memory_order_seq_cst) != 0)
-                _activity_epoch->notify_all();
+        void signal_activity() noexcept {
+            auto* const epoch = _activity_epoch;
+            if (not epoch) return;
+            epoch->fetch_add(1, std::memory_order_seq_cst);
+            if (not _waiting.shared_epoch or detail::activity_waiters.load(std::memory_order_seq_cst) != 0)
+                detail::notify_epoch(*epoch, true);
         }
 
-        /// @brief Publishes one newly runnable node before queue insertion.
-        void acquire_runnable() noexcept;
+        /**
+         * @brief Count the node before publication so a waiting runner can detect incoming work.
+         * @details Idle workers wait for the epoch. A polling clock already counts
+         * toward load and is notified only after the external queue owns the node.
+         */
+        void acquire_runnable() noexcept {
+            const auto previous = _runnable_load.fetch_add(1, std::memory_order_seq_cst);
+            if (previous == 0) {
+                notify_worker();
+                signal_activity();
+            }
+        }
+
+        /**
+         * @brief Interrupt a timed sleep only after the runner can consume the new task.
+         * @param fd Borrowed descriptor kept open until publishers have stopped.
+         * @details A zero delay would disarm timerfd. A stale notice can only
+         * prompt another poll, since the wheel checks every deadline. If the
+         * syscall fails, the bounded poll still returns on its own.
+         */
+        static ACE_COLD ACE_NOINLINE void wake_timer(int fd) noexcept {
+            const itimerspec now{{}, {0, 1}};
+            (void)::timerfd_settime(fd, 0, &now, nullptr);
+        }
+
+        /**
+         * @brief Roll back a counted publication rejected by the insertion queue.
+         * @throws std::runtime_error The caller retains the unpublished task.
+         */
+        [[noreturn]] ACE_COLD ACE_NOINLINE void publication_failed() {
+            release_runnable();
+            throw std::runtime_error { "failed to publish a reattached task" };
+        }
 
         /**
          * @brief Publish a runnable node already counted by this runner.
@@ -410,8 +470,7 @@ namespace ace::core {
             if (local.as<runner>() == this) {
                 _pool.push_node(node);
             } else if (not push_insert_node(node)) {
-                release_runnable();
-                throw std::runtime_error { "failed to publish a reattached task" };
+                publication_failed();
             }
         }
 
@@ -424,7 +483,14 @@ namespace ace::core {
         /// @brief Pops one insertion node while excluding concurrent freelist capture/release.
         [[nodiscard]] insert_node_ptr pop_insert_node() noexcept;
 
-        /// @brief Publishes one node while excluding other insertion-queue transitions.
+        /**
+         * @brief Publish a counted node before waking a runner parked on its clock.
+         * @param node Task transferred to the destination on successful insertion.
+         * @return Whether the queue took ownership.
+         * @details The sequentially consistent alarm read follows the load
+         * increment. Either the waiter sees that increment or the publisher
+         * sees the registered descriptor. Save it before handing off the node.
+         */
         [[nodiscard]] bool push_insert_node(insert_node_ptr node) noexcept;
 
         /// @brief Returns one completed node to the insertion freelist safely.
@@ -618,7 +684,7 @@ namespace ace::core {
         this->_activity_epoch = t._activity_epoch;
         t._activity_epoch = nullptr;
         this->_waiting.spins = t._waiting.spins;
-        this->_waiting.activity = std::exchange(t._waiting.activity, nullptr);
+        this->_waiting.shared_epoch = std::exchange(t._waiting.shared_epoch, false);
         // Queued tasks retain their promise identity across queue movement.
         for (auto* node = const_cast<runner_pool_t::node_t*>(_pool.inspect_head()); node; node = node->_next)
             node->_data._coroutine.promise()._runner = this;
@@ -650,15 +716,6 @@ namespace ace::core {
     }
 
 
-    inline void runner::acquire_runnable() noexcept {
-        const std::size_t previous = _runnable_load.fetch_add(1, std::memory_order_seq_cst);
-        if (previous == 0) {
-            notify_worker();
-            signal_activity();
-        }
-    }
-
-
     inline void runner::release_runnable() noexcept {
         const std::size_t previous = _runnable_load.fetch_sub(1, std::memory_order_seq_cst);
         if (previous == 1) signal_activity();
@@ -678,7 +735,10 @@ namespace ace::core {
 
 
     inline bool runner::push_insert_node(insert_node_ptr node) noexcept {
-        return _insert_pool.push_node(node);
+        const int fd = _waiting.alarm.load(std::memory_order_seq_cst);
+        const bool published = _insert_pool.push_node(node);
+        if (fd >= 0 and published) [[unlikely]] wake_timer(fd);
+        return published;
     }
 
 
@@ -721,8 +781,7 @@ namespace ace::core {
             local_runner_ptr->_pool.push_node_front(node);
             local_runner_ptr->_pull_source = pull_source::e_local_pool;
         } else if (not target_runner_ptr->push_insert_node(node)) {
-            target_runner_ptr.as<runner>()->release_runnable();
-            throw std::runtime_error { "failed to publish a reattached task" };
+            target_runner_ptr.as<runner>()->publication_failed();
         }
     }
 
@@ -970,7 +1029,10 @@ namespace ace::core {
         current_runner_ptr = this;
         for (constexpr int yank_limit = 128; i < yank_limit and yank(); ++i) {
             if (i % 16 == 15) {
-                yank_service();
+                // Repeatedly resuming a lone clock here would spend the rest
+                // of the round sampling the same interval before backing off.
+                if (yank_service() and detail::poll_until != std::chrono::steady_clock::time_point::max()
+                    and load() == 1) break;
                 // Bound starvation without abandoning the source after its
                 // first item. This lets an externally published FIFO group
                 // reach the local queue before a just-suspended task reruns.

@@ -16,6 +16,25 @@ import sys
 import uuid
 
 SCALE_NS = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
+TIMER_METRICS = {
+    "batch": ("mean_late_ns", "max_late_ns"),
+    "spread": ("mean_late_ns", "max_late_ns"),
+    "churn": ("arm_ns", "cancel_ns"),
+    "post": ("mean_post_ns", "max_post_ns"),
+}
+
+
+def timer_kind(name):
+    """Recognize population-scaled timer names without changing the original timer pair."""
+    root = name.split("/", 1)[0].removeprefix("bm_pair_timer_")
+    if not name.startswith("bm_pair_timer_") or root not in TIMER_METRICS:
+        return None
+    if name == "bm_pair_timer_post/real_time":
+        return "post", 16
+    match = re.fullmatch(r"bm_pair_timer_(batch|spread|churn)/([1-9][0-9]*)/real_time", name)
+    if not match:
+        raise ValueError(f"{name}: invalid timer population name")
+    return match.group(1), int(match.group(2))
 
 
 def observations(document, repetitions):
@@ -39,6 +58,22 @@ def observations(document, repetitions):
             raise ValueError(f"{name}: missing numeric batch counter")
         if not math.isfinite(batch) or batch <= 0 or int(batch) != batch:
             raise ValueError(f"{name}: invalid batch counter")
+        timer = timer_kind(name)
+        metrics = {}
+        if timer:
+            kind, population = timer
+            if batch != population:
+                raise ValueError(f"{name}: batch differs from timer population")
+            for metric in TIMER_METRICS[kind]:
+                value = row.get(metric)
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"{name}: missing numeric {metric}")
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError(f"{name}: invalid {metric}")
+                metrics[metric] = value
+            first, second = TIMER_METRICS[kind]
+            if kind != "churn" and metrics[first] > metrics[second]:
+                raise ValueError(f"{name}: mean latency exceeds its maximum")
         if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
             raise ValueError(f"{name}: missing real_time")
         if not math.isfinite(elapsed) or elapsed <= 0 or unit not in SCALE_NS:
@@ -48,18 +83,22 @@ def observations(document, repetitions):
             raise ValueError(f"{name}: invalid/missing repetition_index")
         if row.get("repetitions", repetitions) != repetitions:
             raise ValueError(f"{name}: unexpected repetition count")
-        group = groups.setdefault(name, {"batch": int(batch), "unit": unit, "samples": {}})
+        group = groups.setdefault(name, {"batch": int(batch), "unit": unit, "samples": {},
+                                         "metrics": {key: {} for key in metrics}})
         if group["batch"] != batch or group["unit"] != unit:
             raise ValueError(f"{name}: inconsistent batch or unit")
         if index in group["samples"]:
             raise ValueError(f"{name}: duplicate repetition {index}")
         group["samples"][index] = elapsed * SCALE_NS[unit]
+        for key, value in metrics.items():
+            group["metrics"][key][index] = value
     if not groups:
         raise ValueError("No valid benchmark observations")
     for name, group in groups.items():
         if len(group["samples"]) != repetitions:
             raise ValueError(f"{name}: missing repetitions")
         group["samples"] = list(group["samples"].values())
+        group["metrics"] = {key: list(values.values()) for key, values in group["metrics"].items()}
     return groups
 
 
@@ -73,7 +112,8 @@ def combine(runs, repetitions, rounds):
     reference = runs["ACE"][0]
     if not reference:
         raise ValueError("Empty benchmark selection")
-    merged = {name: {"batch": group["batch"], "ACE": [], "Asio": []}
+    merged = {name: {"batch": group["batch"], "ACE": [], "Asio": [],
+                     "metrics": {key: {"ACE": [], "Asio": []} for key in group["metrics"]}}
               for name, group in reference.items()}
     for label, processes in runs.items():
         for process in processes:
@@ -84,6 +124,12 @@ def combine(runs, repetitions, rounds):
                     raise ValueError(f"{name}: paired batch or time units differ")
                 if len(group["samples"]) != repetitions:
                     raise ValueError(f"{name}: observation count differs")
+                if set(group["metrics"]) != set(reference[name]["metrics"]):
+                    raise ValueError(f"{name}: paired metric names differ")
+                for key, values in group["metrics"].items():
+                    if len(values) != repetitions:
+                        raise ValueError(f"{name}: {key} observation count differs")
+                    merged[name]["metrics"][key][label].extend(values)
                 merged[name][label].extend(group["samples"])
     return merged
 
@@ -99,17 +145,45 @@ def report(data):
              "|---|---:|---:|---:|---:|---:|---:|---:|"]
     def cell(values, divisor=1):
         return f"{statistics.median(values) / divisor:.3f} [{min(values) / divisor:.3f}..{max(values) / divisor:.3f}]"
-    for name, group in sorted(data.items()):
+    # Sort populations numerically within each timer workload.
+    ordered = sorted(data.items(), key=lambda item: (item[0].split("/")[0], item[1]["batch"], item[0]))
+    for name, group in ordered:
         ace, asio, batch = group["ACE"], group["Asio"], group["batch"]
         if not ace or not asio or len(ace) != len(asio):
             raise ValueError(f"{name}: empty or unequal samples")
         ratio = statistics.median(asio) / statistics.median(ace)
         escaped = name.replace("|", "\\|").replace("\n", " ")
-        timer = name.split("/", 1)[0] == "bm_pair_timer"
+        timer = name.split("/", 1)[0] in {
+            "bm_pair_timer", "bm_pair_timer_batch", "bm_pair_timer_spread", "bm_pair_timer_post"
+        }
         per_op = "— | —" if timer else f"{cell(ace, batch)} | {cell(asio, batch)}"
         lines.append(f"| {escaped} | {batch} | {len(ace)} | {cell(ace)} | {cell(asio)} | {per_op} | {ratio:.3f} |")
     if not data:
         raise ValueError("Empty report")
+    def metrics_table(keys, title, description, columns):
+        first, second = keys
+        rows = [(name, group["metrics"]) for name, group in ordered if first in group.get("metrics", {})]
+        if not rows:
+            return
+        lines.extend(["", f"## {title}", "", description, "",
+                      f"| Benchmark | ACE {columns[0]} ns | Asio {columns[0]} ns | ACE {columns[1]} ns | Asio {columns[1]} ns |",
+                      "|---|---:|---:|---:|---:|"])
+        for name, metrics in rows:
+            lines.append(f"| {name} | {cell(metrics[first]['ACE'])} | {cell(metrics[first]['Asio'])} | "
+                         f"{cell(metrics[second]['ACE'])} | {cell(metrics[second]['Asio'])} |")
+
+    maxima = "Each maximum is the high-water mark within one repetition. Its median and range summarize those maxima."
+    metrics_table(TIMER_METRICS["batch"], "Timer lateness",
+                  "Values are ns per timer after its requested deadline, including scheduling delay. " + maxima,
+                  ("mean", "maximum"))
+    metrics_table(TIMER_METRICS["churn"], "Timer registration and cancellation",
+                  "Values are ns per timer. Arm covers event-loop entry through the cancellation marker, "
+                  "including coroutine dispatch and timer registration. Cancel covers cancellation requests, "
+                  "excluding drain. Total batch timing above includes creation, scheduling and completion drain.",
+                  ("arm", "cancel"))
+    metrics_table(TIMER_METRICS["post"], "External submission during a timer wait",
+                  "Values are ns from remote submission to coroutine entry. Batch time includes the 10 ms wait. " + maxima,
+                  ("mean", "maximum"))
     return "\n".join(lines) + "\n"
 
 

@@ -153,6 +153,40 @@ TEST_F(dispatcher_fixture, multiple_schedule_run) {
     EXPECT_EQ(2, result[1]);
 }
 
+// A remote publication during repeated timed waits cannot end the original wait early or lose a task.
+TEST_F(dispatcher_fixture, remote_work_during_timer_waits) {
+    using namespace std::chrono_literals;
+    ace::cfg::g_config._runners_amount = 1;
+    ASSERT_TRUE(ace::reload());
+    std::atomic_size_t count{};
+    std::atomic_bool started{};
+    bool early = false;
+    auto timer = [&]() -> ace::task {
+        started.store(true);
+        started.notify_one();
+        for (int i = 0; i < 8; ++i) {
+            const auto before = std::chrono::steady_clock::now();
+            co_await ace::timeout(1ms);
+            if (std::chrono::steady_clock::now() - before < 1ms) early = true;
+        }
+    };
+    ace::schedule(timer());
+    std::thread producer([&] {
+        started.wait(false);
+        for (int i = 0; i < 16; ++i) {
+            std::this_thread::sleep_for(100us);
+            ace::schedule(increment(count));
+        }
+    });
+    ace::run();
+    producer.join();
+    // A heavily delayed producer may publish after the first run reached quiescence.
+    if (not ace::empty()) ace::run();
+    EXPECT_FALSE(early);
+    EXPECT_EQ(16u, count.load());
+    EXPECT_TRUE(ace::empty());
+}
+
 // Verifies that automatic selection distributes equal initial load without index bias.
 TEST_F(dispatcher_fixture, balanced_selection_uses_every_runner) {
     // Reload between power-of-two and odd sizes, including the single possible peer.

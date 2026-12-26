@@ -1,4 +1,5 @@
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -767,4 +768,201 @@ TEST_F(runner_fixture, wake_epoch_survives_wait_registration) {
     }
     worker.join();
     EXPECT_EQ(rounds, finished.load());
+}
+
+namespace {
+// Park real tasks without the dispatcher so advance() alone controls delivery time.
+struct wheel_tasks {
+    std::vector<int> order;
+    ace::omni_node parked;
+    ace::core::runner owner;
+
+    ace::omni_node park(int id) {
+        parked.reset();
+        owner.attach(park_marker(parked, order, id));
+        while (not owner.quiescent()) owner.run();
+        EXPECT_TRUE(parked);
+        return parked;
+    }
+
+    void drain() {
+        while (not owner.quiescent()) owner.run();
+    }
+};
+}
+
+// A single jump over a wheel wrap must use the hand at the cascade, not the old hand.
+TEST_F(runner_fixture, wheel_delivers_on_exact_deadline_across_wraps) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 4);
+    // A real distant deadline keeps registration independent of host scheduling latency.
+    const auto start = wheel.current_time() + 1min;
+    auto* anchor = wheel.subscribe_at(tasks.park(0), start);
+    ASSERT_NE(nullptr, anchor);
+    EXPECT_EQ(0u, wheel.advance(start - 1ns));
+    EXPECT_EQ(1u, wheel.advance(start));
+    tasks.drain();
+    // Advance off the origin, then exercise both sides of two cascade boundaries.
+    const auto origin = start + 1ms;
+    EXPECT_EQ(0u, wheel.advance(origin));
+    constexpr int ticks[] = {1, 3, 4, 5, 15, 16, 17, 63, 64, 65};
+    for (int tick : ticks)
+        ASSERT_NE(nullptr, wheel.subscribe_at(tasks.park(tick), origin + tick * 1ms));
+    for (int tick : ticks) {
+        const auto due = origin + tick * 1ms;
+        EXPECT_EQ(0u, wheel.advance(due - 1ns)) << tick;
+        EXPECT_EQ(1u, wheel.advance(due)) << tick;
+        tasks.drain();
+    }
+    // Drain late deliveries on a failing build before checking the final list.
+    wheel.advance(origin + 1s);
+    tasks.drain();
+    EXPECT_TRUE(wheel.empty());
+    EXPECT_EQ((std::vector<int>{0, 1, 3, 4, 5, 15, 16, 17, 63, 64, 65}), tasks.order);
+}
+
+// A non-unit tick can contain several deadlines in reverse registration order.
+TEST_F(runner_fixture, wheel_partial_slot_and_cancellation) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(10ms, 4);
+    const auto start = wheel.current_time() + 1min;
+    wheel.subscribe_at(tasks.park(7), start + 7ms);
+    auto* canceled = wheel.subscribe_at(tasks.park(5), start + 5ms);
+    wheel.subscribe_at(tasks.park(2), start + 2ms);
+    EXPECT_EQ(0u, wheel.advance(start + 1ms));
+    // The node must survive every cascade with its cancellation identity intact.
+    wheel.detach(canceled);
+    tasks.drain();
+    EXPECT_EQ(1u, wheel.advance(start + 2ms));
+    tasks.drain();
+    EXPECT_EQ(0u, wheel.advance(start + 7ms - 1ns));
+    EXPECT_EQ(1u, wheel.advance(start + 7ms));
+    wheel.advance(start + 1s);
+    tasks.drain();
+    EXPECT_EQ((std::vector<int>{5, 2, 7}), tasks.order);
+    EXPECT_TRUE(wheel.empty());
+}
+
+// Repeating advance at the same instant must service the tail of a budget-limited slot.
+TEST_F(runner_fixture, wheel_retries_same_deadline_after_budget) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 16);
+    const auto due = wheel.current_time() + 1min;
+    for (int i = 0; i < 1025; ++i) wheel.subscribe_at(tasks.park(i), due);
+    EXPECT_EQ(1024u, wheel.advance(due));
+    EXPECT_FALSE(wheel.empty());
+    EXPECT_EQ(1u, wheel.advance(due));
+    wheel.advance(due + 1s);
+    wheel.advance(due + 1s);
+    tasks.drain();
+    EXPECT_TRUE(wheel.empty());
+    ASSERT_EQ(1025u, tasks.order.size());
+    for (int i = 0; i < 1025; ++i) EXPECT_EQ(i, tasks.order[i]);
+}
+
+namespace {
+// A timer router may touch other timers when reattachment retires it.
+struct on_expiry : ace::core::traits::future_traits<on_expiry> {
+    IMPORT_FUTURE_ENV(on_expiry)
+    ace::services::hierarchical_time_wheel& wheel;
+    ace::services::timepoint_t due;
+    const std::function<void()>& action;
+
+    on_expiry(ace::services::hierarchical_time_wheel& clock, ace::services::timepoint_t deadline,
+              const std::function<void()>& callback) : wheel(clock), due(deadline), action(callback) {}
+
+    struct router final : ace::runner_router {
+        on_expiry& wait;
+        bool active {};
+        explicit router(on_expiry& owner) : wait(owner) {}
+        bool redirect(ace::omni_node node) override {
+            active = wait.wheel.subscribe_at(node, wait.due) != nullptr;
+            return true;
+        }
+        ~router() override {
+            if (active) wait.action();
+        }
+    };
+    bool await_suspend(auto coroutine) {
+        coroutine.promise()._runner_router = router{*this};
+        return true;
+    }
+    void await_resume() {}
+};
+}
+
+// A timer cancelled by the preceding router must not also be delivered as expired.
+TEST_F(runner_fixture, wheel_router_can_detach_next_timer) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 16);
+    const auto due = wheel.current_time() + 1min;
+    ace::services::timer_node* peer = nullptr;
+    const std::function<void()> cancel = [&] { wheel.detach(std::exchange(peer, nullptr)); };
+    auto first = [&]() -> ace::task {
+        co_await on_expiry(wheel, due, cancel);
+        tasks.order.push_back(1);
+    };
+    tasks.owner.attach(first());
+    tasks.drain();
+    peer = wheel.subscribe_at(tasks.park(2), due);
+    wheel.subscribe_at(tasks.park(3), due);
+    EXPECT_EQ(2u, wheel.advance(due));
+    tasks.drain();
+    EXPECT_EQ(nullptr, peer);
+    EXPECT_TRUE(wheel.empty());
+    EXPECT_EQ((std::vector<int>{2, 1, 3}), tasks.order);
+}
+
+// A relative timer retains the precise registration phase through a cascade.
+TEST_F(runner_fixture, wheel_relative_preserves_registration_phase) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 4);
+    auto task = tasks.park(1);
+    const auto before = std::chrono::steady_clock::now();
+    wheel.subscribe(task, 17ms);
+    const auto after = std::chrono::steady_clock::now();
+    // Bound the actual registration without assuming anything about OS wake-up latency.
+    EXPECT_EQ(0u, wheel.advance(before + 17ms - 1ns));
+    EXPECT_EQ(1u, wheel.advance(after + 17ms));
+    wheel.advance(after + 1s);
+    tasks.drain();
+    EXPECT_EQ((std::vector<int>{1}), tasks.order);
+    EXPECT_TRUE(wheel.empty());
+}
+
+// The registration phase must remain nonnegative even before the steady-clock epoch.
+TEST_F(runner_fixture, wheel_floor_preserves_negative_phase) {
+    using namespace std::chrono_literals;
+    const auto before_epoch = std::chrono::steady_clock::time_point{} - 1ns;
+    EXPECT_EQ(-1ms, ace::services::floor_to_tick(before_epoch).time_since_epoch());
+}
+
+// A callback during a multi-tick advance must see matching cursor and hand positions.
+TEST_F(runner_fixture, wheel_router_can_register_during_jump) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 16);
+    const auto start = wheel.current_time() + 1min;
+    auto second = tasks.park(2);
+    const std::function<void()> subscribe = [&] { wheel.subscribe_at(second, start + 10ms); };
+    auto first = [&]() -> ace::task {
+        co_await on_expiry(wheel, start + 2ms, subscribe);
+        tasks.order.push_back(1);
+    };
+    tasks.owner.attach(first());
+    tasks.drain();
+    EXPECT_EQ(0u, wheel.advance(start));
+    EXPECT_EQ(1u, wheel.advance(start + 5ms));
+    tasks.drain();
+    EXPECT_EQ(0u, wheel.advance(start + 10ms - 1ns));
+    EXPECT_EQ(1u, wheel.advance(start + 10ms));
+    wheel.advance(start + 1s);
+    tasks.drain();
+    EXPECT_TRUE(wheel.empty());
+    EXPECT_EQ((std::vector<int>{1, 2}), tasks.order);
 }

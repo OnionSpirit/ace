@@ -26,6 +26,8 @@
 #define ACE_CORE_DISPATCHER_H
 
 #include <algorithm>
+#include <chrono>
+#include <utility>
 #include <functional>
 #include <thread>
 #include <sched.h>
@@ -35,6 +37,11 @@
 #include "ace/core/runner.h"
 #include "ace/core/signal.h"
 #include "ace/core/config.h"
+
+namespace ace::core::detail {
+    /// @brief A service may shorten the next polling sleep on its own thread.
+    inline thread_local auto poll_until = std::chrono::steady_clock::time_point::max();
+}
 
 namespace ace {
 
@@ -175,7 +182,23 @@ namespace ace::core {
         static void polling_backoff(std::uint32_t& rounds) noexcept;
 
         /**
-         * @brief Worker thread entry — runs @c worker_round() until stop is requested.
+         * @brief Give a counted insertion a bounded chance to reach the queue before yielding.
+         * @param local Runner owned by this thread.
+         * @param rounds Consecutive misses or service polls since the last task.
+         * @details A publisher reserves load before linking its node. Yielding on
+         * the first empty read can deschedule the receiver during a short handoff.
+         * Oversubscribed pools yield immediately to leave CPU time for the producer.
+         */
+        static ACE_NOINLINE void run_round(runner& local, std::uint32_t& rounds) noexcept {
+            const bool progressed = local.run();
+            if (local.is_polling()) polling_backoff(rounds);
+            else if (progressed) rounds = 0;
+            else if (local._waiting.spins == 0 or rounds >= 7) std::this_thread::yield();
+            else ++rounds;
+        }
+
+        /**
+         * @brief Worker thread entry — runs @c run_round() until stop is requested.
          * @param stoken    Stop token for thread shutdown.
          * @param worker_id Zero-based index of the worker's runner.
          */
@@ -275,7 +298,10 @@ inline void ace::core::dispatcher::polling_backoff(std::uint32_t& rounds) noexce
     const auto delay = std::chrono::microseconds { std::uint32_t {1} << shift };
     if (rounds < 26)
         ++rounds;
-    std::this_thread::sleep_for(delay);
+    using clock = std::chrono::steady_clock;
+    const auto until = std::exchange(core::detail::poll_until, clock::time_point::max());
+    if (until == clock::time_point::max()) std::this_thread::sleep_for(delay);
+    else std::this_thread::sleep_for(std::min<clock::duration>(delay, until - clock::now()));
 }
 
 inline void ace::core::dispatcher::bind_runners() noexcept {
@@ -341,16 +367,11 @@ inline void ace::core::dispatcher::worker_tf(
             if (not stoken.stop_requested()
                 and (not _execution_enabled.load(std::memory_order_acquire) or local_runner.load() == 0))
                 local_runner.wait_for_work(observed);
+            polling_rounds = 0;
             continue;
         }
 
-        const bool progressed = local_runner.run();
-        if (local_runner.is_polling())
-            polling_backoff(polling_rounds);
-        else
-            polling_rounds = 0;
-        if (not progressed)
-            std::this_thread::yield();
+        run_round(local_runner, polling_rounds);
     }
 }
 
@@ -487,13 +508,7 @@ namespace ace {
         while (true) {
             auto& main_runner = self._runners[0];
             if (not main_runner.quiescent()) {
-                const bool progressed = main_runner.run();
-                if (main_runner.is_polling())
-                    core::dispatcher::polling_backoff(polling_rounds);
-                else
-                    polling_rounds = 0;
-                if (not progressed)
-                    std::this_thread::yield();
+                core::dispatcher::run_round(main_runner, polling_rounds);
                 continue;
             }
 

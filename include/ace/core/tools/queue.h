@@ -317,6 +317,9 @@ namespace ace::core::tools {
             return &node;
         }
 
+        /// @brief Visit queued nodes for selective removal without transferring ownership.
+        [[nodiscard]] q_node<T>* first() noexcept { return head; }
+
         /// @brief @c true when the queue holds no nodes.
         [[nodiscard]] bool empty() const noexcept { return head == nullptr; }
 

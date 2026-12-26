@@ -50,6 +50,28 @@ struct timer_fixture : base_fixture {
         co_return;
     }
 
+    // Per-ID bounds catch early wakes that other tasks' scheduler delays could mask.
+    static void check_timeouts(const std::vector<long>& expected,
+                               const std::vector<relative_observation>& res) {
+        ASSERT_EQ(expected.size(), res.size());
+        std::vector<bool> seen(expected.size(), false);
+        for (const auto& observation : res) {
+            SCOPED_TRACE(observation.id);
+            ASSERT_GE(observation.id, 0);
+            ASSERT_LT(static_cast<std::size_t>(observation.id), expected.size());
+            EXPECT_FALSE(seen[observation.id]);
+            seen[observation.id] = true;
+            // Derive the lower bound from the input, not the coroutine's reported duration.
+            const auto requested_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::milliseconds(expected[observation.id])).count();
+            EXPECT_EQ(requested_us, observation.requested_us);
+            EXPECT_GE(observation.elapsed_us, requested_us);
+        }
+        for (std::size_t id = 0; id < expected.size(); ++id)
+            EXPECT_TRUE(seen[id]) << "Missing timer ID " << id;
+        // Scheduler delays have no hard upper bound; Meson's process timeout catches hangs.
+    }
+
     template <typename Rep, typename Period>
     ace::task timer_waiter(std::chrono::duration<Rep, Period> dur,
                            ace::bus<int>& ch) {
@@ -324,23 +346,7 @@ TEST_F(timer_fixture, do_timer_on_runner_test) {
     ASSERT_TRUE(ace::empty());
 
     auto res = fetch(observations);
-    ASSERT_EQ(expected.size(), res.size());
-    std::vector<bool> seen(expected.size(), false);
-    for (const auto& observation : res) {
-        SCOPED_TRACE(observation.id);
-        ASSERT_GE(observation.id, 0);
-        ASSERT_LT(static_cast<std::size_t>(observation.id), expected.size());
-        EXPECT_FALSE(seen[observation.id]);
-        seen[observation.id] = true;
-        // Derive the lower bound from the input, not the coroutine's reported duration.
-        const auto requested_us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::milliseconds(expected[observation.id])).count();
-        EXPECT_EQ(requested_us, observation.requested_us);
-        EXPECT_GE(observation.elapsed_us, requested_us);
-    }
-    for (std::size_t id = 0; id < expected.size(); ++id)
-        EXPECT_TRUE(seen[id]) << "Missing timer ID " << id;
-    // Scheduler delays have no hard upper bound; Meson's process timeout catches hangs.
+    check_timeouts(expected, res);
 }
 
 // Verifies that every absolute deadline is delivered by expire().
@@ -371,47 +377,30 @@ TEST_F(timer_fixture, do_expire_on_runner_test) {
     }
 }
 
-// Verifies high-volume timer delivery across four runners.
+// Verify each of 1100 timers fires once, at or after its own deadline, across four runners.
 TEST_F(timer_fixture, do_timer_on_runner_parallel_test) {
-    using namespace std::chrono_literals;
     ace::cfg::g_config._runners_amount = 4;
-    ace::reload();
-    constexpr long sets_count = 110;
-    constexpr long max_in_set = 500;
-    constexpr long set_step = 50;
-    constexpr long set_size = max_in_set / set_step;
+    ASSERT_TRUE(ace::reload());
+    constexpr int sets = 110;
+    constexpr int longest_ms = 500;
+    constexpr int step_ms = 50;
+    std::vector<long> expected;
+    ace::bus<relative_observation> observations;
+    for (int i = 0; i < sets; ++i) {
+        for (int ms = step_ms; ms <= longest_ms; ms += step_ms) {
+            const auto id = static_cast<int>(expected.size());
+            expected.push_back(ms);
+            ace::schedule(observe_timeout(id, std::chrono::milliseconds(ms), observations));
+        }
+    }
 
-    for (int i = 0; i < sets_count; ++i)
-        for (int q = 50; q <= max_in_set; q += set_step)
-            ace::schedule(timer_waiter(std::chrono::milliseconds(q), _int_channel));
-
-    std::cout << "Tasks spawned" << std::endl;
-    const auto start_time = std::chrono::steady_clock::now();
+    const auto start = std::chrono::steady_clock::now();
     ace::run();
-    const auto end_time = std::chrono::steady_clock::now();
-    const auto ms_time = std::chrono::duration_cast<std::chrono::milliseconds>(
-        end_time - start_time).count();
-    // At least one maximum-duration timer must keep the run alive for about 500 ms.
-    EXPECT_GE(ms_time, 500);
-    std::cout << "Timers released after: " << ms_time << "ms.\n\t"
-                 "Timers amount: " << sets_count * set_size << ".\n\t"
-                 "Durations range: [" << set_step << "ms, " << max_in_set
-              << "ms], step: " << set_step << std::endl;
+    EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(longest_ms));
     ASSERT_TRUE(ace::empty());
-
-    std::vector<int> res;
-    ace::schedule(channel_fetcher(_int_channel, res));
-    ace::run();
-    ASSERT_TRUE(ace::empty());
-    ASSERT_EQ(res.size(), set_size * sets_count);
-
-    long real_sum {}, exp_sum {};
-    for (int i = 0; i < sets_count; ++i)
-        for (int q = set_step; q <= max_in_set; q += set_step)
-            exp_sum += q;
-    for (auto r : res) real_sum += r;
-    // Measured elapsed values include scheduling overhead and should exceed raw durations.
-    EXPECT_GT(real_sum, exp_sum);
+    // On-time wakes may be indistinguishable from their requested duration at
+    // millisecond precision. Require no early wake instead of mandatory delay.
+    check_timeouts(expected, fetch(observations));
 }
 
 // Verifies that a zero-duration timeout completes promptly and publishes its result.

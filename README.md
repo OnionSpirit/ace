@@ -502,13 +502,18 @@ destruction through a `noexcept` owner such as `std::unique_ptr` terminates.
 On normal scope exit, a missing release after `isolate()` also unlocks the mutex
 and throws `std::logic_error`.
 
-The thread-local clock samples `std::chrono::steady_clock` once when a timer is
-registered and once on each clock-service poll. A positive relative timeout is
-converted immediately to an absolute deadline and rounded up to the 1 ms wheel
-tick, so it cannot complete before its requested duration. `expire` preserves
-its absolute steady-clock deadline. Scheduler load can make either operation
-late; no hard upper bound on lateness is guaranteed. `clock::current_time()` is
-the most recently processed millisecond snapshot, not a fresh time query.
+The thread-local clock samples `std::chrono::steady_clock` when registering
+a timer. Positive relative durations round up to whole milliseconds. The
+registration timestamp retains its fractional millisecond, so a 1 ms timeout
+can finish exactly 1 ms after registration. The 1 ms wheel tick selects a
+bucket. A poll checks due timers within that bucket without waiting for its
+end. `expire` preserves its absolute steady-clock deadline.
+
+A timer cannot complete early. The scheduler limits its polling sleep to
+the next wheel check, but operating system scheduling, other work and the
+per-poll delivery limit can still delay a wake. There is no hard upper bound
+on lateness. `clock::current_time()` returns the last processed millisecond
+snapshot.
 If clock startup or timer insertion fails, the exception is delivered by
 `co_await timeout(...)` or `co_await expire(...)` inside the waiting coroutine.
 It can be caught there; an uncaught exception follows normal coroutine failure
@@ -768,7 +773,8 @@ not correctness tests and should be compared across repeated runs in the same
 environment.
 
 With `-Dbenchmarks=true`, Meson also registers `ace_pairs` (portable workload
-definitions for ACE) and `ace_probes` (isolated clone, send and submit paths).
+definitions for ACE) and `ace_probes` (isolated clone, send and submit paths,
+warmed cross-runner handoffs and observed timer lateness).
 Neither requires Boost. To run the same workloads against Boost.Asio, install
 Boost headers with C++20 coroutine and experimental channel support, then run
 

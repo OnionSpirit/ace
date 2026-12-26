@@ -473,6 +473,13 @@ router до dequeue владельцем после публикации из д
 | RN23 | `suspending_task_run` | Задача с таймаутом обрабатывается раннером | ✅ (добавлен) |
 | RN24 | `declined_redirect_retains_source_load` | При отказе redirect сохраняется нагрузка отправителя. Роутер из деструктора не попадает в следующую итерацию | ✅ |
 | RN25 | `polling_declined_redirect_retains_source_load` | Та же проверка нагрузки и замены роутера при обработке очереди polling | ✅ |
+| RN26 | `wheel_delivers_on_exact_deadline_across_wraps` | Время перед дедлайном и точно на нём, скачок через несколько границ с ненулевой фазой. | ✅ |
+| RN27 | `wheel_partial_slot_and_cancellation` | В одном тике в 10 мс зарегистрированы сроки в обратном порядке. Отмена после каскада действует по прежнему указателю. | ✅ |
+| RN28 | `wheel_retries_same_deadline_after_budget` | 1025 узлов с единым сроком возвращаются за два опроса с тем же временем. | ✅ |
+| RN29 | `wheel_router_can_detach_next_timer` | Уничтожение первого роутера снимает второй таймер из готовой партии. | ✅ |
+| RN30 | `wheel_relative_preserves_registration_phase` | Относительный срок после каскада попадает в интервал между двумя измерениями момента регистрации. | ✅ |
+| RN31 | `wheel_floor_preserves_negative_phase` | Округление вниз перед эпохой даёт неотрицательный остаток. | ✅ |
+| RN32 | `wheel_router_can_register_during_jump` | При продвижении сразу на несколько тиков деструктор роутера регистрирует новый таймер в нужном слоте. | ✅ |
 
 ---
 
@@ -724,7 +731,7 @@ Dispatcher должен обработать освобождение всех �
 
 ### 3.13 services/clock.h
 
-#### `ClockFixture` (не реализована), частично покрыто через `timer_fixture`
+#### Проверки через `timer_fixture`, `clock_initialization_fixture` и `runner_fixture`
 
 | # | Тест | Что проверяет | Статус |
 |---|------|--------------|--------|
@@ -732,7 +739,7 @@ Dispatcher должен обработать освобождение всех �
 | CL2 | `timeout_while_release_budget_is_exhausted` | Отстающий release cursor не сокращает новый timeout | ✅ |
 | CL3 | `timeout_positive_submillisecond_never_completes_early` | Positive sub-ms округляется вверх | ✅ |
 | CL4 | `expire_past_deadline_beats_new_relative_timeout` | Absolute deadline сохраняется до routing | ✅ |
-| CL5-CL18 | Остальные прямые тесты wheel/cascade/budget | ⬜ |
+| RN26–RN32 | Прямые проверки колеса с управляемым временем и реальными узлами задач приведены в разделе `runner_fixture`. | ✅ |
 
 ---
 
@@ -2236,4 +2243,37 @@ ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
 ```bash
 ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
   '--gtest_filter=arena_fixture.*:io_buffer_fixture.*:spawn_fixture.*:control_block_fixture.*:spawn_extra_fixture.*:backup_fixture.*:base_fixture.nested_*:compose_extra_fixture.nested_*:context_fixture.*:yield_fixture.*:runner_fixture.*:channel_fixture.*:channel_extra_fixture.*:dispatcher_fixture.*'
+```
+
+## Точность колеса и передача задачи между раннерами
+
+Прямые проверки RN26–RN32 используют `runner.attach()` и приостановку
+реального узла через пользовательский роутер. Сроки передаются в
+`wheel.advance(timestamp)` явно, без требования к тому, насколько быстро ОС
+выполнит тест. На `a59022f` три первых проверки не прошли. В промежуточных
+версиях RN29 обнаружил повторную выдачу отменённого узла, RN32 — повторный
+учёт уже пройденных тиков при регистрации из деструктора. В итоговой версии
+все семь прошли.
+
+В первом полном прогоне Clang прежний `do_timer_on_runner_parallel_test`
+потребовал, чтобы фактическая сумма миллисекунд обязательно превышала
+заданную. Обе оказались равны 302500. Четыре раннера теперь проверяются
+через успешный `reload()`, 1100 отдельных наблюдений и общую нижнюю
+границу 500 мс. `check_timeouts` проверяет уникальность ID, исходный запрос
+и фактическую длительность каждого ожидания в микросекундах.
+
+Повтор команды `meson test --no-rebuild -C <build> --suite ace --print-errorlogs -j 6`
+прошёл на Linux. GCC 16.2.1 с ASan, UBSan, LSan и ace_entry прошёл
+702/702, Clang 23.1.7 с ASan, UBSan и LSan — 695/695, GCC с TSan — 694/694.
+Дополнительно на GCC с ASan прошли 5 × 129 перемешанных тестов и 5 × 4
+проверки на каждой из двух масок CPU. Маска с одним CPU проверяет поведение
+двух раннеров при конкуренции за ядро.
+
+```bash
+ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
+  '--gtest_filter=runner_fixture.*:dispatcher_fixture.*:timer_fixture.*:clock_initialization_fixture.*:service_fixture.*:queue_fixture.*:base_fixture.reattach*'
+for mask in 3 2,3; do
+  taskset -c "$mask" ace_tests --gtest_repeat=5 \
+    '--gtest_filter=dispatcher_fixture.last_task_migration_completes_in_one_run:dispatcher_fixture.nested_migration_after_idle:runner_fixture.wake_epoch_survives_wait_registration:dispatcher_fixture.reattach_during_timeout'
+done
 ```

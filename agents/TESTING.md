@@ -4,8 +4,10 @@
 
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения
-> router_slot и перехода backup на локальный guard. Текущая default-конфигурация регистрирует 685 проверок ACE, в том числе 676 GTests, две
-> Python unit checks, discovery consistency, LSan capability, два toolkit contracts и контракты buffer conversion, router alignment и kernel storage. B29/B38/B66/B68
+> router_slot и перехода backup на локальный guard. В обычной конфигурации с ASan
+> с поддержкой `--wrap` зарегистрировано 715 проверок ACE, в том числе 704 GTest. Остальные
+> проверяют обнаружение тестов, запуск с санитайзерами, анализ бенчмарков,
+> доступность LSan и контракты сборки. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
 > `io_uring` и не становятся fallback tests.
 
@@ -480,6 +482,15 @@ router до dequeue владельцем после публикации из д
 | RN30 | `wheel_relative_preserves_registration_phase` | Относительный срок после каскада попадает в интервал между двумя измерениями момента регистрации. | ✅ |
 | RN31 | `wheel_floor_preserves_negative_phase` | Округление вниз перед эпохой даёт неотрицательный остаток. | ✅ |
 | RN32 | `wheel_router_can_register_during_jump` | При продвижении сразу на несколько тиков деструктор роутера регистрирует новый таймер в нужном слоте. | ✅ |
+| RN33 | `external_queue_prevents_polling_backoff` | Остаток партии во внешней очереди исключает сон между раундами. | ✅ |
+| RN34 | `external_task_interrupts_clock_wait` | Публикация будит раннер, даже если уведомление пришло перед входом в ppoll. | ✅ |
+| RN35 | `clock_wake_survives_pending_publication` | Второй отправитель будит часы, когда первый ещё освобождает роутер. | ✅ |
+| RN36 | `external_activity_epoch_observes_both_transitions` | Внешний epoch получает уведомления об активации и переходе в простой. | ✅ |
+| RN37 | `wheel_cancellation_withdraws_poll_deadline` | Последняя отмена снимает подсказку о сроке сна при следующем опросе. | ✅ |
+| RN38 | `wheel_mixed_phases_keep_ties_and_cancellation` | Сортировка сохраняет адрес записи для отмены и порядок равных сроков. | ✅ |
+| RN39 | `wheel_mixed_phases_survive_release_limit` | Смешанные фазы, отмена и повторная выдача с тем же временем при лимите 1024. | ✅ |
+| RN40 | `wheel_detach_unlinks_before_router_retirement` | Деструктор роутера может продвинуть колесо, не выдавая снимаемый узел повторно. | ✅ |
+| RN41 | `wheel_expiry_accounts_before_router_retirement` | Первый деструктор видит соседний таймер, последний видит пустое колесо. Вложенное продвижение не забирает отобранные таймеры. | ✅ |
 
 ---
 
@@ -520,6 +531,10 @@ Dispatcher должен обработать освобождение всех �
 | D21 | `reload_busy_is_transactional` | busy reload отклоняется и сохраняет pending work | ✅ |
 | D22 | `partial_worker_start_failure_preserves_tasks_for_retry` | Отказ второго worker происходит до исполнения задач; retry завершает каждую один раз | ✅ |
 | D23 | `last_task_migration_completes_in_one_run` | Последняя regular/polling task завершает 400 migrations за один run | ✅ |
+| D24 | `remote_work_during_timer_waits` | Восемь последовательных ожиданий и 16 внешних публикаций завершаются однократно и без ранних срабатываний. | ✅ |
+| D25 | `zero_initial_count_keeps_main_runner` | В отдельном процессе при первом обращении с нулевой настройкой `reload()` отказывает, а основной раннер выполняет задачу ровно один раз. | ✅ |
+| D26 | `failed_start_allows_concurrent_retry` | В отдельном процессе после отказа конструктора из-за непредставимого размера вектора четыре отправителя одновременно повторяют инициализацию через `schedule()`. | ✅ |
+| D27 | `submissions_between_runs_wait_for_next_run` | В 4096 циклах рабочий раннер не исполняет сразу поставленную после возврата задачу до следующего `run()`. Каждая задача исполняется один раз. | ✅ |
 
 ---
 
@@ -764,6 +779,12 @@ Dispatcher должен обработать освобождение всех �
 | T13 | `service_allocation_failure_rethrows_at_await` | Ошибка запуска clock перехватывается внутри awaiting coroutine, retry успешен | ✅ |
 | T14 | `timer_allocation_failure_rolls_back_count_and_allows_retry` | Relative/absolute insertion failure не оставляет timer count и позволяет retry | ✅ |
 | T15 | `uncaught_registration_failure_cleans_up_task` | Uncaught registration exception приводит к failure/cleanup frame | ✅ |
+| T16 | `immediate_timeouts_yield_without_starting_clock` | Нулевой и отрицательный таймеры уступают ход при принудительном отказе запуска часов. | ✅ |
+| T17 | `eager_immediate_timeout_keeps_a_scheduling_turn` | При первом опросе вложенного promise сохраняется уступка после нулевого ожидания. | ✅ |
+| T18 | `started_immediate_timeout_keeps_a_scheduling_turn` | Та же уступка сохраняется после ручного awake() вложенной задачи. | ✅ |
+| T19 | `timeout_race_reports_each_position` | В гонке четырёх одинаковых типов каждый индекс может выиграть. Проигравшие отменяются. | ✅ |
+| T20 | `cancellation_batch_rejects_clock_start_failure` | Ошибка запуска часов отклоняет серию отмены с одним ожиданием, повтор без ошибки проходит. | ✅ |
+| T21 | `cancellation_batch_rejects_last_insertion_failure` | При отказе регистрации последнего из 128 таймеров серия отклоняется даже при совпадении всех счётчиков освобождения. | ✅ |
 
 #### `clock_initialization_fixture`
 
@@ -1110,7 +1131,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/arena_fixture.cpp` | `arena_fixture` | 30 |
 | `tests/backup_fixture.cpp` | `backup_fixture` | 22 |
 | `tests/base_fixture.cpp` | `base_fixture` | 26 |
-| `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 29 |
+| `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 30 |
 | `tests/channel_fixture.cpp` | `channel_fixture` | 5 |
 | `tests/clock_initialization_fixture.cpp` | `clock_initialization_fixture` | 2 |
 | `tests/compose_extra_fixture.cpp` | `compose_extra_fixture` | 29 |
@@ -1120,13 +1141,13 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 15 |
 | `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 23 |
 | `tests/cutex_fixture.cpp` | `cutex_fixture` | 5 |
-| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 26 |
+| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 30 |
 | `tests/fs_fixture.cpp` | `fs_fixture` | 20 |
 | `tests/future_traits_fixture.cpp` | `future_traits_fixture` | 8 |
 | `tests/get_runner_fixture.cpp` | `get_runner_fixture` | 1 |
 | `tests/id_alloc_fixture.cpp` | `id_alloc_fixture` | 4 |
 | `tests/io_any_fixture.cpp` | `io_any_fixture` | 8 |
-| `tests/io_buffer_fixture.cpp` | `io_buffer_fixture` | 40 |
+| `tests/io_buffer_fixture.cpp` | `io_buffer_fixture` | 41 |
 | `tests/io_entity_fixture.cpp` | `io_entity_fixture` | 51 |
 | `tests/frame_alignment_fixture.cpp` | `frame_alignment_fixture` | 7 |
 | `tests/io_submission_fixture.cpp` | `io_submission_fixture` | 29 |
@@ -1136,26 +1157,41 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 20 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 21 |
-| `tests/runner_fixture.cpp` | `runner_fixture` | 31 |
+| `tests/runner_fixture.cpp` | `runner_fixture` | 47 |
 | `tests/service_fixture.cpp` | `service_fixture` | 10 |
 | `tests/signal_fixture.cpp` | `signal_fixture` | 7 |
 | `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 14 |
 | `tests/spawn_extra_fixture.cpp` | `spawn_extra_fixture` | 13 |
 | `tests/spawn_fixture.cpp` | `spawn_fixture` | 15 |
-| `tests/timer_fixture.cpp` | `timer_fixture` | 30 |
+| `tests/timer_fixture.cpp` | `timer_fixture` | 36 |
 | `tests/yield_fixture.cpp` | `yield_fixture` | 11 |
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **676** |
+| **Итого: 40 файлов** | | **704** |
 
-Default Meson configuration (`ace_entry=false`) регистрирует **685 ACE** tests:
-676 GTests, `router.size_contract`, `kernel.storage_contract`, `discover_tests.unit`, `sanitized_test_runner.unit`,
-`ace_tests.discovery_consistency`, `testing_toolkit.debug`, `testing_toolkit.release`,
-`buffer.conversion_contract` и `ace_tests.lsan_capability`. Последний
-становится Meson SKIP при недоступном под ptrace LSan; остальные checks выполняются
-с `detect_leaks=0` только в auto mode. TSan profile не регистрирует LSan
-capability и содержит 684 tests. `ace_entry=true` добавляет семь проверок: fallback и успешный/ранний неуспешный/отложенный неуспешный entry для обоих вариантов `co_main`.
+С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **715 проверок ACE**.
+Помимо 704 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
+`kernel.storage_contract`, `buffer.conversion_contract`, `discover_tests.unit`,
+`sanitized_test_runner.unit`, `benchmarks.comparison`,
+`ace_tests.discovery_consistency`, `testing_toolkit.debug`,
+`testing_toolkit.release` и `ace_tests.lsan_capability`. Если под ptrace
+недоступен LSan, последняя проверка получает статус SKIP. В автоматическом
+режиме остальные проверки в таком окружении выполняются с `detect_leaks=0`.
+Профиль TSan содержит 714 проверок и не проверяет доступность LSan.
+Опция `ace_entry=true` добавляет семь проверок запуска приложения.
+
+`timer.wait_contract` собирается при поддержке линкером `--wrap`, иначе в
+каждом профиле на одну проверку меньше. Отдельная программа
+`tests/timer_wait_contract.cpp` перехватывает только свои вызовы
+`timerfd_create`, `timerfd_settime` и `ppoll`. Восемь прогонов проверяют
+обычный путь, отказ каждого вызова, `EINTR`, `POLLNVAL` и публикацию до
+регистрации ожидания и после последней проверки нагрузки. Во всех случаях
+таймеры должны отработать без досрочного завершения. При успешном создании
+проверяются повторное использование дескриптора, `FD_CLOEXEC` и закрытие
+после пересоздания раннера. Верхняя граница 1024 мкс проверяется по
+аргументу `ppoll`, поэтому вытеснение теста планировщиком не даёт ложного
+превышения.
 
 ### Проверка исправлений ревью (2026-09-21)
 
@@ -2275,5 +2311,91 @@ ace_tests --gtest_shuffle --gtest_random_seed=752 --gtest_repeat=5 \
 for mask in 3 2,3; do
   taskset -c "$mask" ace_tests --gtest_repeat=5 \
     '--gtest_filter=dispatcher_fixture.last_task_migration_completes_in_one_run:dispatcher_fixture.nested_migration_after_idle:runner_fixture.wake_epoch_survives_wait_registration:dispatcher_fixture.reattach_during_timeout'
+done
+```
+
+### Массовые таймеры и пробуждение раннера
+
+К исходному набору `39d10b0` добавлены 19 тестов GTest, из них девять в
+`runner_fixture`, четыре в `dispatcher_fixture` и шесть в `timer_fixture`.
+Дополнительно в Meson зарегистрирована отдельная проверка
+`timer.wait_contract`. Негативные проверки воспроизводились до исправлений.
+
+- При 129 готовых задачах во внешней очереди раннер сообщал, что остался
+  один сервис. После первой порции из 128 задач спать всё ещё рано.
+- Снятие последнего таймера оставляло подсказку для сна. При отмене
+  деструктор роутера видел свою запись в колесе, а при истечении двух
+  таймеров оба деструктора видели непустое колесо. После исправления
+  последняя запись снимается до вызова деструктора.
+- Раннее исключение нулевых ожиданий из маршрутизации в пробной реализации
+  нарушило порядок продолжений у eager и вручную начатой корутины.
+  Тесты требуют сохранения уступки без запуска часов.
+- На исходных заголовках проверка `timer.wait_contract` останавливается
+  в первом сценарии из-за отсутствия вызова системного таймера.
+  На новых заголовках обычное ожидание и семь контролируемых ситуаций
+  проходят в каждом профиле, в том числе при пяти повторениях отдельной цели.
+
+Тесты T20 и T21 используют код `cancel_batch` из `benchmarks/timers_ace.h`.
+Оба теста выявили, что прежняя реализация бенчмарка принимала ошибку
+регистрации за успешную отмену. Теперь перед массовой отменой маркер
+уступает очередь, и проверка замечает оба отказа. Повтор с тем же
+объектом проходит без инъекции ошибки.
+
+D27 на `ec30462` выявил преждевременное исполнение в 5 из 20 повторов с
+GCC ASan. После исправления прошли все 20 повторов. В обеих сериях
+LSan был выключен. Проверка утечек включена в полные прогоны ниже.
+В отдельной диагностической сборке рабочий поток останавливался
+между последним уменьшением нагрузки и завершением раунда. На `39d10b0`
+и `ec30462` задание, отправленное после возврата, выполнялось до второго
+`run()`. При проверке исправления поток продолжал исполнение при закрытии
+допуска. Проверены 4096 циклов без дополнительной публикации и 4096 с
+публикацией в момент закрытия на каждой из масок 0–11, 2,3 и 3. Все
+24 576 циклов сохранили границу вызовов. В библиотеке нет диагностических
+точек остановки.
+
+В отдельном процессе Meson два сценария запуска проверяют инициализацию
+диспетчера с нулевым числом раннеров и повторный вход четырёх отправителей
+после ошибки конструктора. При общем запуске с перемешиванием singleton
+мог быть создан ранее, поэтому для начальной инициализации нужны отдельные
+процессы. В каждом профиле прошли 12 из 12 запусков следующей команды.
+
+```bash
+meson test --no-rebuild -C build-asan dispatcher_fixture.zero_initial_count_keeps_main_runner \
+  dispatcher_fixture.failed_start_allows_concurrent_retry --repeat 6 -j 1
+```
+
+Выполнены `ninja -C <build>` и
+`meson test --no-rebuild -C <build> --suite ace --print-errorlogs -j 6`.
+На Linux с доступом к io_uring все профили прошли без пропусков.
+Каждый исполняемый файл также прошёл все 704 теста GTest в одном процессе с
+`--gtest_shuffle --gtest_random_seed=2612`.
+
+| Компилятор и конфигурация | Meson | Перемешанный запуск |
+|---|---:|---:|
+| GCC 16.2.1, ASan, UBSan, LSan, `ace_entry=true` | 722/722 | 704/704 |
+| Clang 23.1.7, ASan, UBSan, LSan | 715/715 | 704/704 |
+| GCC 16.2.1, TSan | 714/714 | 704/704 |
+
+В каждом профиле отдельно запущены два сценария завершения по 36 раз
+при четырёх параллельных процессах. Все 72 проверки в каждом из трёх
+профилей прошли.
+
+```bash
+meson test --no-rebuild -C build-asan --repeat 36 -j 4 \
+  dispatcher_fixture.shutdown_discards_queued_cleanup_before_runner_destruction \
+  dispatcher_fixture.submissions_between_runs_wait_for_next_run
+```
+
+Дополнительно с GCC ASan прошли пять прогонов по 177 перемешанных тестов и
+5 × 8 проверок на каждой маске CPU. Первая маска заставляет отправителя и
+получателя делить одно ядро. Вторая разрешает два физических ядра.
+
+```bash
+meson test -C build-asan --no-rebuild timer.wait_contract --repeat 5 -j 1
+ace_tests --gtest_shuffle --gtest_random_seed=1267 --gtest_repeat=5 \
+  '--gtest_filter=runner_fixture.*:dispatcher_fixture.*:timer_fixture.*:clock_initialization_fixture.*:service_fixture.*:queue_fixture.*:compose_extra_fixture.*:base_fixture.reattach*'
+for mask in 3 2,3; do
+  taskset -c "$mask" ace_tests --gtest_repeat=5 \
+    '--gtest_filter=dispatcher_fixture.last_task_migration_completes_in_one_run:dispatcher_fixture.nested_migration_after_idle:runner_fixture.wake_epoch_survives_wait_registration:dispatcher_fixture.reattach_during_timeout:dispatcher_fixture.remote_work_during_timer_waits:runner_fixture.clock_wake_survives_pending_publication:runner_fixture.external_task_interrupts_clock_wait:dispatcher_fixture.submissions_between_runs_wait_for_next_run'
 done
 ```

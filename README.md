@@ -42,11 +42,13 @@ The dispatcher owns one runner per configured thread. Runner 0 executes on the
 thread that calls `ace::run()`; additional runners use persistent worker threads.
 Automatic `schedule()` uses bounded load-aware sampling, while an explicit
 runner target bypasses balancing. `schedule()` is safe for concurrent external
-producers, including producers that exit before the queued task completes. Work
-published while an active `run()` still has runnable work is included in that run;
-publication after quiescence is processed by the next `run()`. Suspended
-coroutines are routed to a timer, synchronization primitive, another runner, or
-an I/O service and are reattached when they can continue.
+producers, including producers that exit before the queued task completes.
+Work submitted while `run()` still has runnable tasks is included in that
+call. Before returning, the dispatcher lets workers finish their current
+rounds and checks for newly arrived work. Tasks submitted after `run()`
+returns stay queued until the next `run()`. Suspended coroutines are routed
+to a timer, synchronization primitive, another runner, or an I/O service
+and are reattached when they can continue.
 
 ## Requirements
 
@@ -389,8 +391,9 @@ The promise stores its scheduling policy in `_flags`. Use `ace::roaming` and
 routing state during suspension and polling. It never keeps the previous
 caller's address or copies the child's terminal status into its parent.
 
-Rebuild all translation units and the entry library together after this layout
-change. Extensions that used `handle.promise()._locals._runner` should use
+Rebuild all translation units and the entry library together. Their headers
+must agree on the layouts of the promise, dispatcher, runner and timeout.
+Extensions that used `handle.promise()._locals._runner` should use
 `handle.promise()._runner` or access the inherited `promise_locals` base.
 
 ### Exceptions and direct awaits
@@ -503,17 +506,26 @@ On normal scope exit, a missing release after `isolate()` also unlocks the mutex
 and throws `std::logic_error`.
 
 The thread-local clock samples `std::chrono::steady_clock` when registering
-a timer. Positive relative durations round up to whole milliseconds. The
-registration timestamp retains its fractional millisecond, so a 1 ms timeout
-can finish exactly 1 ms after registration. The 1 ms wheel tick selects a
-bucket. A poll checks due timers within that bucket without waiting for its
-end. `expire` preserves its absolute steady-clock deadline.
+a timer. A zero or negative relative wait yields to the scheduler without
+starting the clock. Positive relative durations round up to
+whole milliseconds. The registration timestamp retains its fractional
+millisecond, so a 1 ms timeout can finish exactly 1 ms after registration.
+The 1 ms wheel tick selects a bucket. A poll checks due timers within that
+bucket without waiting for its end. `expire` preserves its absolute
+steady-clock deadline.
 
 A timer cannot complete early. The scheduler limits its polling sleep to
 the next wheel check, but operating system scheduling, other work and the
 per-poll delivery limit can still delay a wake. There is no hard upper bound
 on lateness. `clock::current_time()` returns the last processed millisecond
 snapshot.
+
+On Linux a runner lazily opens one monotonic `timerfd` for timed sleeps.
+It reuses the descriptor until the runner is destroyed. When the clock is
+the only service, submitting work can wake the runner before the next tick.
+If the kernel timer is unavailable, the dispatcher falls back to bounded
+sleeps. Neither path changes the application's timer slack.
+
 If clock startup or timer insertion fails, the exception is delivered by
 `co_await timeout(...)` or `co_await expire(...)` inside the waiting coroutine.
 It can be caught there; an uncaught exception follows normal coroutine failure
@@ -756,6 +768,10 @@ default `auto` mode records a skipped `ace_tests.lsan_capability` check under
 ptrace and still runs correctness tests with leak detection disabled; it never
 suppresses non-LSan sanitizer failures.
 
+When the linker supports `--wrap`, Meson includes `timer.wait_contract`.
+It checks wakeup races, descriptor cleanup and system-call failures in a
+separate executable. The wrappers are confined to that test.
+
 ## Benchmarks
 
 ```bash
@@ -772,16 +788,18 @@ For an existing build directory, use
 not correctness tests and should be compared across repeated runs in the same
 environment.
 
-With `-Dbenchmarks=true`, Meson also registers `ace_pairs` (portable workload
-definitions for ACE) and `ace_probes` (isolated clone, send and submit paths,
-warmed cross-runner handoffs and observed timer lateness).
-Neither requires Boost. To run the same workloads against Boost.Asio, install
-Boost headers with C++20 coroutine and experimental channel support, then run
+With `-Dbenchmarks=true`, Meson also registers `ace_pairs` (portable workloads),
+`ace_probes` (isolated operations, warmed handoffs and timer lateness) and
+`ace_timers` (up to 1,048,576 waits, cancellation and remote submissions).
+All ACE targets build without Boost. To run the same workloads against
+Boost.Asio, install Boost headers with C++20 coroutine and experimental
+channel support, then run
 
 ```bash
 meson setup build-compare -Dbenchmarks=true -Dasio_benchmarks=true
-meson compile -C build-compare ace_pairs asio_pairs
+meson compile -C build-compare ace_pairs asio_pairs ace_timers asio_timers
 python3 benchmarks/compare.py --ace build-compare/ace_pairs --asio build-compare/asio_pairs --out /tmp/ace-comparison
+python3 benchmarks/compare.py --ace build-compare/ace_timers --asio build-compare/asio_timers --out /tmp/ace-timers
 ```
 
 Local pipe and socket workloads require working Linux `io_uring` for ACE.

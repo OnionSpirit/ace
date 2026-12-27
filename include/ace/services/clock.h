@@ -97,12 +97,13 @@ namespace ace::services {
      *
      * @details The integral deadline selects the wheel slot. The fraction
      * preserves registration precision without narrowing the millisecond range.
-     * Both parts survive every cascade and a delayed service poll.
+     * Both parts survive every cascade and a delayed service poll. Keep
+     * the task next to the queue links so cancellation can skip both times.
      */
     struct timer_record {
+        omni_node _context {};   ///< Task node to wake on expiry.
         timepoint_t _expires {}; ///< Whole milliseconds of the monotonic deadline.
         std::chrono::nanoseconds _fraction {}; ///< Remainder used only in the open slot.
-        omni_node _context {};   ///< Task node to wake on expiry.
 
         /// @brief Create an unbound timer record for later deadline assignment.
         timer_record() = default;
@@ -124,13 +125,44 @@ namespace ace::services {
          * @param expires Absolute expiry time.
          */
         timer_record(const omni_node node, const timepoint_t expires)
-            : _expires(expires)
-            , _context(node) {}
+            : _context(node)
+            , _expires(expires) {}
 
         /// @brief Thread-local slab pool for timer records.
         static thread_local core::tools::slab_mempool<timer_record> _timer_mempool;
     };
 
+} // namespace ace::services
+
+namespace ace::core::tools {
+
+    /**
+     * @brief Link timers through their slot's anchor to avoid a queue pointer per wait.
+     * @details A queued timer always has two neighbours, including the anchor
+     * at either end. A null previous link identifies a detached timer even
+     * while its forward link is used for sorting or recycling. The anchor
+     * has no payload and the storage owner stays with the actual timer node.
+     */
+    template<>
+    struct q_links<services::timer_record> {
+        q_links* prev = nullptr; ///< Previous timer or the slot anchor while linked.
+        q_links* next = nullptr; ///< Following timer, slot anchor or temporary chain link.
+        static constexpr bool anchored = true; ///< Repair just the neighbours on cancellation.
+
+        /// @brief Detach a linked timer, including the only timer in a slot, without touching its payload.
+        void disconnect() noexcept {
+            auto* before = prev;
+            auto* after = next;
+            before->next = after;
+            after->prev = before;
+            prev = next = nullptr;
+        }
+    };
+} // namespace ace::core::tools
+
+namespace ace::services {
+
+    /// @brief Keep a stable cancellation handle while the timer moves through the wheel.
     using timer_node = core::tools::q_node<timer_record>;
 
     /**
@@ -497,8 +529,8 @@ namespace ace::services {
                 }
                 for (const auto& bin : bins) {
                     for (auto* node = bin.head; node; ) {
-                        // enqueue() clears the forward link. Save it before restoring ownership.
-                        auto* next = node->next;
+                        // Detached bins end in null. Save the link before enqueue() replaces it.
+                        auto* next = static_cast<timer_node*>(node->next);
                         timers.enqueue(std::move(*node));
                         node = next;
                     }
@@ -523,7 +555,7 @@ namespace ace::services {
             bool ordered = true;
             const timer_record* last = nullptr;
             for (auto* node = queue.first(); node; ) {
-                auto* next = node->next;
+                auto* next = queue.next(node);
                 const auto& timer = *node->data();
                 const bool current = timer._expires == _current_ts;
                 if (timer._expires < _current_ts or (current and timer._fraction <= phase)) {

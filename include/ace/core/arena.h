@@ -330,9 +330,19 @@ namespace ace::core {
                     return;
                 }
                 auto& cached = cache_slot(size);
-                // Keep recently unwound frames in allocation order for the next
-                // chain. The small router bins remain independent of this stack.
-                if (cached != nullptr and size > kSmallCacheLimit and cached->_size <= kFrameCacheLimit) {
+                if (size <= kSmallCacheLimit) {
+                    // Each small bin holds exactly one aligned size. A burst of
+                    // router returns can evict the previous chunk without reading
+                    // its header or touching the separate stack of larger frames.
+                    if (auto* previous = std::exchange(cached, chunk)) {
+                        _small_pool.deallocate(previous, size);
+                        ++_spare_pins;
+                    }
+                    maybe_drain(false);
+                    return;
+                }
+                // Keep recently unwound frames in allocation order for the next chain.
+                if (cached != nullptr and cached->_size <= kFrameCacheLimit) {
                     const auto slot = (_frame_start + _frame_count) % kFrameCacheDepth;
                     if (_frame_count == kFrameCacheDepth) {
                         // Evict the oldest entry so a previous workload cannot

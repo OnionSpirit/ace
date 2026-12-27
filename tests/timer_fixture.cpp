@@ -4,8 +4,10 @@
 #include <cstddef>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "environment.h"
@@ -197,6 +199,73 @@ struct timer_fixture : base_fixture {
 
     ace::bus<int> _int_channel {};
 };
+
+// Cancellation needs two neighbours and the storage owner, with no fourth pointer per wait.
+TEST_F(timer_fixture, timer_queue_keeps_compact_records) {
+    using namespace ace::services;
+    // The slot also stays small when a wheel has thousands of empty buckets.
+    EXPECT_LE(sizeof(timer_node), sizeof(timer_record) + 3 * sizeof(void*));
+    EXPECT_LE(sizeof(time_slot), 3 * sizeof(void*));
+}
+
+// Moving a timer queue repairs both ends even after the original queue has gone away.
+TEST_F(timer_fixture, timer_queue_move_preserves_cancellation) {
+    using namespace ace::services;
+    using queue_type = tool::queue<timer_record>;
+    tool::slab_mempool<timer_record> pool;
+    std::optional<queue_type> moved;
+    timer_node* nodes[4]{};
+    {
+        queue_type source(pool);
+        queue_type empty(std::move(source));
+        ASSERT_TRUE(empty.empty());
+        ASSERT_TRUE(source.empty());
+        for (auto& node : nodes) node = source.enqueue(timer_record{});
+        moved.emplace(std::move(source));
+        // Using the source again must not splice a new timer into the moved queue.
+        auto* other = source.enqueue(timer_record{});
+        EXPECT_TRUE(other->remove());
+        EXPECT_EQ(nullptr, source.first());
+    }
+    ASSERT_TRUE(nodes[1]->remove());
+    EXPECT_FALSE(nodes[1]->remove());
+    ASSERT_TRUE(nodes[3]->remove());
+    ASSERT_TRUE(nodes[0]->remove());
+    ASSERT_EQ(nodes[2], moved->first());
+    ASSERT_TRUE(nodes[2]->remove());
+    EXPECT_TRUE(moved->empty());
+    EXPECT_EQ(nullptr, moved->first());
+}
+
+// A moved timer returns to its own slab, while a caller-owned node never joins a free list.
+TEST_F(timer_fixture, timer_queue_returns_detached_storage_to_its_owner) {
+    using namespace ace::services;
+    tool::slab_mempool<timer_record> a, b;
+    timer_node external{};
+    tool::queue<timer_record> source(a), destination(b);
+    auto* held = source.enqueue(timer_record{});
+    auto* local = destination.enqueue(timer_record{});
+    auto&& detached = source.pop();
+    ASSERT_FALSE(detached.remove());
+    // A detached node still pins its slab until its new queue releases it.
+    ASSERT_NE(held, source.enqueue(timer_record{}));
+    destination.enqueue(std::move(detached));
+    external.construct(timer_record{});
+    destination.enqueue(std::move(external));
+    ASSERT_TRUE(held->remove());
+    EXPECT_EQ(held, source.enqueue(timer_record{}));
+    ASSERT_TRUE(external.remove());
+    EXPECT_FALSE(external.remove());
+    auto* next = destination.enqueue(timer_record{});
+    EXPECT_NE(local, next);
+    EXPECT_NE(&external, next);
+    EXPECT_EQ(local, destination.first());
+    // The caller can construct a fresh payload in the same storage and lend it to another queue.
+    external.construct(timer_record{});
+    EXPECT_EQ(&external, source.enqueue(std::move(external)));
+    EXPECT_TRUE(external.remove());
+    EXPECT_FALSE(external.remove());
+}
 
 // Verifies invalid tick durations fail before constructing an unusable hierarchy.
 TEST_F(timer_fixture, wheel_rejects_nonpositive_and_submillisecond_ticks) {

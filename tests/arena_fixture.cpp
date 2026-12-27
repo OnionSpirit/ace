@@ -717,6 +717,33 @@ TEST_F(arena_fixture, last_local_chunk_obeys_updated_limit) {
     });
 }
 
+// Each small bin keeps its last return even when adjacent size classes evict their own chunks.
+TEST_F(arena_fixture, small_bins_keep_exact_size_and_release_evictions) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    on_fresh_arena([] {
+        auto& owner = ace::core::arena::get_instance();
+        std::array<void*, 3> first{}, last{};
+        for (std::size_t i = 0; i < first.size(); ++i) {
+            // Both ends of the payload interval round to the same header-inclusive size.
+            first[i] = owner.allocate(16 * i + 1);
+            last[i] = owner.allocate(16 * (i + 1));
+        }
+        EXPECT_EQ(2u * (32 + 48 + 64), owner.stats().in_use_bytes);
+        for (auto* p : first) owner.deallocate(p, 0);
+        for (auto* p : last) owner.deallocate(p, 0);
+        EXPECT_EQ(0u, owner.stats().in_use_bytes);
+        for (std::size_t i = last.size(); i-- > 0;) {
+            auto* p = owner.allocate(16 * i + 1);
+            EXPECT_EQ(last[i], p);
+            EXPECT_EQ(32 + 16 * i, owner.stats().in_use_bytes);
+            owner.deallocate(p, 0);
+        }
+    });
+    // Both cached and evicted storage must release their lifetime references at thread exit.
+    EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+}
+
 // Reserving lifetime references in batches must not affect allocation accounting or retain an exited owner.
 TEST_F(arena_fixture, local_returns_reuse_lifetime_references) {
     ace::cfg::g_config._max_allocation_size = 0;

@@ -49,20 +49,32 @@ namespace ace::core::tools {
     template <typename T>
     class slab_mempool;
 
+    template<typename T>
+    struct q_node;
+
     /**
-     * @brief Doubly-linked node with in-place aligned storage for @c T.
-     *
-     * @details Each node can unlink itself from its owning queue via
-     * @c remove() — used by the time wheel for O(1) timer cancellation.
-     *
-     * @tparam T  The stored element type.
+     * @brief Keep queue membership independent of the pool that supplied a node.
+     * @details Ordinary queues have null ends and an explicit owner so a caller
+     * can check membership before unlinking, as deferred I/O cancellation does.
+     * Timer links instead join both ends to the slot's embedded anchor.
+     * @tparam T Payload whose users determine the required membership checks.
      */
     template<typename T>
-    struct q_node {
-        q_node* prev = nullptr;          ///< Previous node in the queue.
-        q_node* next = nullptr;          ///< Next node in the queue.
-        queue<T>* owning_queue = nullptr; ///< Queue this node currently belongs to.
+    struct q_links {
+        q_node<T>* prev = nullptr;        ///< Previous node, or null at the head.
+        q_node<T>* next = nullptr;        ///< Next node, or null at the tail.
+        queue<T>* owning_queue = nullptr; ///< Current queue, cleared on detachment.
+        static constexpr bool anchored = false; ///< Remove endpoints through their queue.
+    };
 
+    /**
+     * @brief Keep a payload at a stable address during transfers and O(1) removal.
+     * @details Links can change while a node is detached. Its storage owner
+     * remains the same until the payload is destroyed and the node returned.
+     * @tparam T Element constructed in the node's storage.
+     */
+    template<typename T>
+    struct q_node : q_links<T> {
         slab_mempool<T>* source = nullptr; ///< Original storage owner, independent of queue transfers.
         alignas(T) unsigned char storage[sizeof(T)]{}; ///< In-place aligned storage for @c T.
 
@@ -88,7 +100,7 @@ namespace ace::core::tools {
          * @brief Unlinks this node from its owning queue in O(1).
          * @return @c true if the node was removed, @c false if it is not queued.
          */
-        bool remove() noexcept ;
+        bool remove() noexcept;
     };
 
     /**
@@ -174,7 +186,8 @@ namespace ace::core::tools {
             q_node<T>* node;
             if (free_head) {
                 node = free_head;
-                free_head = node->next;
+                // Free lists contain only detached nodes and end in null.
+                free_head = static_cast<q_node<T>*>(node->next);
             } else {
                 if (cursor == CHUNK_SIZE) {
                     auto*& next = current ? current->next : first;
@@ -186,8 +199,7 @@ namespace ace::core::tools {
             }
             node->source = this;
             ++live;
-            node->prev = node->next = nullptr;
-            node->owning_queue = nullptr;
+            static_cast<q_links<T>&>(*node) = {};
             return node;
         }
 
@@ -197,9 +209,17 @@ namespace ace::core::tools {
          * @details Charge the return to the original pool. A caller-supplied
          * node has no slab storage for the queue to reclaim.
          */
-        void free(q_node<T>* node) noexcept {
-            node->prev = node->next = nullptr;
-            node->owning_queue = nullptr;
+        void free(q_node<T>* node) noexcept { recycle(node); }
+
+    private:
+        friend struct q_node<T>;
+
+        /**
+         * @brief Return storage even when the node can unlink without a queue pointer.
+         * @param node Unlinked node with no live payload. Caller-owned storage stays detached.
+         */
+        static void recycle(q_node<T>* node) noexcept {
+            static_cast<q_links<T>&>(*node) = {};
             auto* pool = node->source;
             if (not pool) return;
             if (pool->free_head) pool->free_tail->next = node;
@@ -227,16 +247,28 @@ namespace ace::core::tools {
     class queue {
         static_assert(std::is_nothrow_destructible_v<T>,
             "queue payload destructors must be noexcept");
-        q_node<T>* head = nullptr;          ///< First node of the queue.
-        q_node<T>* tail = nullptr;          ///< Last node of the queue.
-        slab_mempool<T>& mempool;           ///< Shared node allocator.
+        static constexpr bool anchored = q_links<T>::anchored; ///< Whether the root links back to itself.
+
+        /// @brief Hold the same two endpoints as an anchor without needing a third owner pointer.
+        struct ends {
+            q_node<T>* next = nullptr; ///< First queued node.
+            q_node<T>* prev = nullptr; ///< Last queued node.
+        };
+        std::conditional_t<anchored, q_links<T>, ends> root; ///< No payload is allocated for an empty queue.
+        slab_mempool<T>& mempool; ///< Source of new nodes. Transferred nodes retain their own source.
+
+        /// @brief Set up an empty queue during construction or after transferring all its nodes.
+        void reset_links() noexcept {
+            if constexpr (anchored) root = {&root, &root};
+            else root = {};
+        }
 
     public:
         /**
          * @brief Reuse a caller-owned slab pool so queues can share node capacity.
          * @param mp The slab pool to allocate nodes from.
          */
-        explicit queue(slab_mempool<T>& mp) : mempool(mp) {}
+        explicit queue(slab_mempool<T>& mp) : mempool(mp) { reset_links(); }
 
         /**
          * @brief Destroys remaining payloads and returns their nodes to the shared pool.
@@ -247,41 +279,48 @@ namespace ace::core::tools {
          * access, as do the other queue operations.
          */
         ~queue() noexcept {
-            while (head) remove_node(head);
+            while (auto* node = first()) remove_node(node);
         }
 
         /**
-         * @brief Move constructor — transfers the nodes and nulls the source.
+         * @brief Transfer nodes without moving payloads or allocating.
          * @param q Source queue to move from.
-         * @details Takes O(N) time to rebind each node to this queue, without
-         * moving payloads or allocating. Existing node pointers remain valid;
-         * q_node::remove() still takes O(1) and targets the new owner even after
-         * the source is destroyed. The source remains empty and reusable.
+         * @details Rebind the explicit owners in O(N), or repair the two
+         * endpoints of an anchored queue in O(1). Existing node pointers
+         * remain valid and support O(1) removal even after the source is
+         * destroyed. The source remains empty and reusable.
          * @warning The shared slab pool must outlive both queues and their nodes.
          * Like other queue operations, moving requires exclusive access.
          */
-        queue(queue&& q)  noexcept : mempool(q.mempool) {
-            this->head = q.head;
-            this->tail = q.tail;
-            q.head = nullptr;
-            q.tail = nullptr;
-            for (auto* node = head; node; node = node->next)
-                node->owning_queue = this;
+        queue(queue&& q) noexcept : mempool(q.mempool) {
+            if (q.empty()) {
+                reset_links();
+                return;
+            }
+            root = q.root;
+            q.reset_links();
+            if constexpr (anchored) {
+                root.prev->next = &root;
+                root.next->prev = &root;
+            } else {
+                for (auto* node = first(); node; node = node->next)
+                    node->owning_queue = this;
+            }
         }
 
         /**
-         * @brief Detaches a node without destroying its element.
-         * @param node Node to unlink.
+         * @brief Transfer a live node to the caller without returning its storage.
+         * @param node Node currently linked to this queue.
          */
         void unlink(q_node<T>* node) noexcept {
-            if (node->prev) node->prev->next = node->next;
-            else head = node->next;
-
-            if (node->next) node->next->prev = node->prev;
-            else tail = node->prev;
-
-            node->prev = node->next = nullptr;
-            node->owning_queue = nullptr;
+            if constexpr (anchored) node->disconnect();
+            else {
+                if (node->prev) node->prev->next = node->next;
+                else root.next = node->next;
+                if (node->next) node->next->prev = node->prev;
+                else root.prev = node->prev;
+                static_cast<q_links<T>&>(*node) = {};
+            }
         }
 
         /**
@@ -307,13 +346,7 @@ namespace ace::core::tools {
                 mempool.free(node);
                 throw;
             }
-            node->owning_queue = this;
-            node->prev = tail;
-            node->next = nullptr;
-            if (tail) tail->next = node;
-            else head = node;
-            tail = node;
-            return node;
+            return enqueue(std::move(*node));
         }
 
         /**
@@ -329,13 +362,7 @@ namespace ace::core::tools {
                 mempool.free(node);
                 throw;
             }
-            node->owning_queue = this;
-            node->prev = tail;
-            node->next = nullptr;
-            if (tail) tail->next = node;
-            else head = node;
-            tail = node;
-            return node;
+            return enqueue(std::move(*node));
         }
 
         /**
@@ -346,20 +373,45 @@ namespace ace::core::tools {
          * the node's use here. Removal returns storage to its original owner.
          */
         q_node<T>* enqueue(q_node<T>&& node) noexcept {
-            node.owning_queue = this;
-            node.prev = tail;
-            node.next = nullptr;
-            if (tail) tail->next = &node;
-            else head = &node;
-            tail = &node;
+            node.prev = root.prev;
+            if constexpr (anchored) {
+                node.next = &root;
+                root.prev->next = &node;
+            } else {
+                node.owning_queue = this;
+                node.next = nullptr;
+                if (root.prev) root.prev->next = &node;
+                else root.next = &node;
+            }
+            root.prev = &node;
             return &node;
         }
 
-        /// @brief Visit queued nodes for selective removal without transferring ownership.
-        [[nodiscard]] q_node<T>* first() noexcept { return head; }
+        /**
+         * @brief Save the next node before unlinking the current one in a selective scan.
+         * @param node Node currently linked to this queue.
+         * @return Its successor, or null at the end. The root has no live payload.
+         */
+        [[nodiscard]] q_node<T>* next(const q_node<T>* node) const noexcept {
+            if constexpr (anchored) {
+                if (node->next == &root) return nullptr;
+            }
+            return static_cast<q_node<T>*>(node->next);
+        }
 
-        /// @brief @c true when the queue holds no nodes.
-        [[nodiscard]] bool empty() const noexcept { return head == nullptr; }
+        /// @brief Borrow the first node for removal, returning null when the queue is empty.
+        [[nodiscard]] q_node<T>* first() noexcept {
+            if constexpr (anchored) {
+                if (empty()) return nullptr;
+            }
+            return static_cast<q_node<T>*>(root.next);
+        }
+
+        /// @brief Check for pending payloads without exposing an empty queue's anchor.
+        [[nodiscard]] bool empty() const noexcept {
+            if constexpr (anchored) return root.next == &root;
+            else return root.next == nullptr;
+        }
 
         /**
          * @brief Removes the head element and returns its value.
@@ -368,7 +420,7 @@ namespace ace::core::tools {
          */
         T dequeue() noexcept(std::is_nothrow_move_constructible_v<T>) {
             // NOTE: Assumes queue is not empty (for performance)
-            q_node<T>* node = head;
+            q_node<T>* node = static_cast<q_node<T>*>(root.next);
             T val = std::forward<T>(*node->data());
             remove_node(node);
             return val;
@@ -376,23 +428,31 @@ namespace ace::core::tools {
 
         /**
          * @brief Unlinks the head node without destroying its element.
-         * @return The unlinked node (moved-out).
+         * @return The original detached node. Requeue it or release its payload and storage.
+         * @warning The queue must be nonempty.
          */
         q_node<T>&& pop() noexcept {
-            q_node<T>* node = head;
+            q_node<T>* node = static_cast<q_node<T>*>(root.next);
             unlink(node);
             return std::move(*node);
         }
     };
 
-    template<typename T>
     /**
-     * @brief Unlinks this node from its owning queue.
-     * @return @c false when the node is not owned by any queue.
+     * @brief Retire a payload directly through its neighbours or its explicit queue owner.
+     * @return Whether this call removed a linked node.
      */
+    template<typename T>
     bool q_node<T>::remove() noexcept {
-        if (not owning_queue) [[unlikely]] return false;
-        owning_queue->remove_node(this);
+        if constexpr (q_links<T>::anchored) {
+            if (not this->prev) [[unlikely]] return false;
+            destruct();
+            this->disconnect();
+            slab_mempool<T>::recycle(this);
+        } else {
+            if (not this->owning_queue) [[unlikely]] return false;
+            this->owning_queue->remove_node(this);
+        }
         return true;
     }
 }

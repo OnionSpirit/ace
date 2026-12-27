@@ -525,6 +525,12 @@ per-poll delivery limit can still delay a wake. There is no hard upper bound
 on lateness. `clock::current_time()` returns the last processed millisecond
 snapshot.
 
+When many timers expire together, the runner can spend more of the current
+round on local continuations while still accepting external submissions.
+This helps due tasks catch up during a stream of new registrations. Each
+queue retains its own ordering rules. Tasks in different queues have no
+guaranteed order relative to one another.
+
 On Linux a runner lazily opens one monotonic `timerfd` for timed sleeps.
 It reuses the descriptor until the runner is destroyed. When the clock is
 the only service, submitting work can wake the runner before the next tick.

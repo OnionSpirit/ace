@@ -9,10 +9,10 @@
  *
  * ### Execution loop
  *
- * @c run() processes up to 128 tasks per call (the @c yank_limit). Every
- * 16 completed pulls it gives a non-empty alternate task source a turn and
- * processes service tasks, bounding starvation without switching after the
- * first item of a newly selected FIFO source.
+ * @c run() processes up to 128 successful pulls per call. Each group of 16
+ * gives services a poll and the other task source a turn if work is waiting.
+ * During a timer burst, repeat visits to a busy insertion queue can share
+ * their group with local continuations so expired waits can catch up.
  *
  * ### Task lifecycle inside a runner
  *
@@ -49,6 +49,9 @@ namespace ace::core {
 
         /// @brief A service can request a wake time for its runner's next idle wait.
         inline thread_local auto poll_until = std::chrono::steady_clock::time_point::max();
+
+        /// @brief Bound the work between service polls and opportunities to change task source.
+        inline constexpr int service_interval = 16;
 
         /**
          * @brief Keep the platform's blocking-wait machinery out of uncontended handoffs.
@@ -125,7 +128,7 @@ namespace ace::core {
         mutable insert_pool_t           _insert_pool        {}; ///< Pool for the interthread insertion
 
         /**
-         * @brief Registrations for worker and dispatcher epoch notifications.
+         * @brief Keep wake registrations and the owner's polling state with the runner.
          * @details Occupies the former padding marker's position so member
          * decomposition keeps the task pools and load in their original order.
          */
@@ -134,6 +137,8 @@ namespace ace::core {
             bool shared_epoch {}; ///< Only dispatcher epochs have a known waiter count.
             std::uint8_t spins { 80 }; ///< Active checks before parking, disabled on oversubscribed dispatchers.
             std::atomic_bool in_round {}; ///< Claim worker admission before checking the gate and until all pulls end.
+            bool timer_burst : 1 {}; ///< Owner saw a batch of expirations in this round.
+            bool external_backlog : 1 {}; ///< The last external turn left work in both queues.
             int timer = -1; ///< Owner-only monotonic timer, allocated lazily for deadline sleeps.
             std::atomic_int alarm {-1}; ///< Borrowed timer descriptor published only during an interruptible wait.
 
@@ -335,6 +340,11 @@ namespace ace::core {
          * @details Additional service polls are outside this budget. A round
          * may end earlier when the selected task source runs out of work or
          * the only remaining service has supplied a wake deadline.
+         * With both queues continuously busy, the first turns get 16 pulls each.
+         * After a timer burst, subsequent groups allow six external pulls and
+         * ten local pulls until the round ends or the runner observes an empty
+         * input. Due continuations can catch up without delaying service polls.
+         * The hint affects the local FIFO as a whole.
          * @return @c true if the runner made progress, @c false otherwise.
          */
         bool run() noexcept;
@@ -1037,22 +1047,35 @@ namespace ace::core {
 
 
     inline bool runner::run() noexcept {
+        constexpr int interval = detail::service_interval;
+        constexpr int external_turn = 6;
+        _waiting.timer_burst = false;
+        _waiting.external_backlog = false;
         int i = 0;
         current_runner_ptr = this;
         for (constexpr int yank_limit = 128; i < yank_limit and yank(); ++i) {
-            if (i % 16 == 15) {
+            if (i % interval == interval - 1) {
                 // Repeatedly resuming a lone clock here would spend the rest
                 // of the round sampling the same interval before backing off.
                 if (yank_service() and detail::poll_until != std::chrono::steady_clock::time_point::max()
                     and load() == 1) break;
-                // Bound starvation without abandoning the source after its
-                // first item. This lets an externally published FIFO group
-                // reach the local queue before a just-suspended task reruns.
-                if (_pull_source == pull_source::e_local_pool and not _insert_pool.empty())
-                    _pull_source = pull_source::e_interthread_pool;
-                else if (_pull_source == pull_source::e_interthread_pool and not _pool.empty())
-                    _pull_source = pull_source::e_local_pool;
+                if (_pull_source == pull_source::e_local_pool) {
+                    const bool incoming = not _insert_pool.empty();
+                    if (incoming) _pull_source = pull_source::e_interthread_pool;
+                    // The last local continuation can finish exactly at a poll.
+                    if (not incoming or _pool.empty()) _waiting.external_backlog = false;
+                    continue;
+                }
+            } else if (i % interval != external_turn - 1 or not _waiting.external_backlog
+                       or not _waiting.timer_burst or _pull_source != pull_source::e_interthread_pool) {
+                continue;
             }
+            // Leave a fresh external group intact so a sender and receiver
+            // can both run before a suspended local task gets another turn.
+            if (not _pool.empty()) {
+                _pull_source = pull_source::e_local_pool;
+                _waiting.external_backlog = not _insert_pool.empty();
+            } else _waiting.external_backlog = false;
         }
         current_runner_ptr = nullptr;
         return i not_eq 0 or yank_service();
@@ -1064,16 +1087,22 @@ namespace ace::core {
         // NOTE: Trying to fetch from local pool
         if (_pull_source == pull_source::e_local_pool) {
             task_unit = _pool.pop_node();
-            // NOTE: In case when cannot fetch then switching to interthread pool
-            if (not task_unit)
+            // A new external task can immediately publish local work. Wait for
+            // the next regular boundary before considering an early return.
+            if (not task_unit) {
+                _waiting.external_backlog = false;
                 _pull_source = pull_source::e_interthread_pool;
+            }
         }
         // NOTE: Trying to fetch from interthread pool
         if (_pull_source == pull_source::e_interthread_pool) {
             task_unit = pop_insert_node();
-            // NOTE: In case when cannot fetch then switching to local pool
-            if (not task_unit)
+            // A service can refill this queue before the next regular poll.
+            // Its first turn must not inherit the previous batch's short turn.
+            if (not task_unit) {
+                _waiting.external_backlog = false;
                 _pull_source = pull_source::e_local_pool;
+            }
         }
         return task_unit;
     }

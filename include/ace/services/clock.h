@@ -630,6 +630,9 @@ namespace ace::services {
          * @return Number delivered by this call, excluding staged timers canceled by a peer.
          * @details Retire each registration before invoking its router. A nested
          * poll must still see staged neighbours as live until their own turn.
+         * A batch large enough to fill half a polling interval tells the active
+         * runner to favour local resumptions if both queues stay busy this round.
+         * No scheduling hint survives into another round or crosses threads.
          */
         std::size_t advance(const precise_timepoint_t timestamp) {
 
@@ -649,6 +652,10 @@ namespace ace::services {
             while (auto* node = ready._timers.first()) {
                 detach(node);
                 ++expired;
+            }
+            if (expired >= core::detail::service_interval / 2) {
+                if (auto* active = core::runner::get().as<core::runner>())
+                    active->_waiting.timer_burst = true;
             }
             return expired;
         }

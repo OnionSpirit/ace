@@ -1225,6 +1225,157 @@ struct wheel_tasks {
 };
 }
 
+// Due timers must catch up with fresh submissions without starving either FIFO or delaying service polls.
+TEST_F(runner_fixture, wheel_delivery_shares_a_busy_round_with_external_work) {
+    using namespace std::chrono_literals;
+    constexpr int batch = 128;
+    // Include both sides of the half-interval threshold, keeping total work fixed.
+    for (int timers : {0, 7, 8, batch}) {
+        SCOPED_TRACE(timers);
+        wheel_tasks tasks;
+        ace::services::hierarchical_time_wheel wheel(1ms, 256);
+        const auto due = wheel.current_time() + 1min;
+        std::vector<ace::omni_node> pending;
+        for (int i = 0; i < batch; ++i) {
+            auto node = tasks.park(i);
+            if (i < timers) {
+                ASSERT_NE(nullptr, wheel.subscribe_at(node, due));
+            } else {
+                pending.push_back(node);
+            }
+        }
+
+        // Publish the same local backlog at the first service poll in each case.
+        // Advancing explicitly makes the test independent of host timing.
+        std::vector<std::size_t> polls;
+        auto service = [&]() -> ace::task {
+            co_await ace::futures::polling(true);
+            for (int i = 0; i < batch / 16; ++i) {
+                co_await ace::suspend{};
+                polls.push_back(tasks.order.size());
+                if (i != 0) continue;
+                EXPECT_EQ(timers, wheel.advance(due));
+                for (auto& node : pending) ace::core::runner::reattach(node);
+            }
+        };
+        tasks.owner.attach(service());
+        ASSERT_TRUE(tasks.owner.yank());
+        ASSERT_TRUE(tasks.owner.is_polling());
+        for (int i = batch; i < 2 * batch; ++i) tasks.owner.attach(record_marker(tasks.order, i));
+        EXPECT_TRUE(tasks.owner.run());
+        EXPECT_EQ(batch, tasks.order.size());
+        tasks.drain();
+        EXPECT_TRUE(tasks.owner.empty());
+        EXPECT_TRUE(wheel.empty());
+        ASSERT_EQ(2 * batch, tasks.order.size());
+        EXPECT_EQ((std::vector<std::size_t>{16, 32, 48, 64, 80, 96, 112, 128}), polls);
+
+        int local = 0, external = batch, local_streak = 0;
+        for (int id : tasks.order) {
+            auto& next = id < batch ? local : external;
+            EXPECT_EQ(next, id);
+            ++next;
+            local_streak = id < batch ? local_streak + 1 : 0;
+            if (external < 2 * batch) {
+                EXPECT_LE(local_streak, 16);
+            }
+        }
+        EXPECT_EQ(batch, local);
+        EXPECT_EQ(2 * batch, external);
+        const auto outside = [&](int start) {
+            const auto first = tasks.order.begin() + start;
+            return std::count_if(first, first + 16, [](int id) { return id >= batch; });
+        };
+        // Preserve the first full turns and restore ordinary rotation in the next round.
+        for (int start : {0, batch}) {
+            EXPECT_EQ(16, outside(start));
+            EXPECT_EQ(0, outside(start + 16));
+        }
+        EXPECT_EQ(16, outside(batch + 32));
+        for (int start = 32; start < batch; start += 16) {
+            if (timers >= 8) {
+                EXPECT_EQ(6, outside(start));
+            } else {
+                EXPECT_EQ(start % 32 == 0 ? 16 : 0, outside(start));
+            }
+        }
+    }
+}
+
+// A producer that refills a drained FIFO must get a full first turn even during a timer burst.
+TEST_F(runner_fixture, wheel_delivery_preserves_first_turn_after_external_refill) {
+    using namespace std::chrono_literals;
+    // Exhaust the queue both before and exactly at the end of a short turn.
+    for (int tail : {1, 6}) {
+        SCOPED_TRACE(tail);
+        wheel_tasks tasks;
+        ace::services::hierarchical_time_wheel wheel(1ms, 256);
+        const auto due = wheel.current_time() + 1min;
+        for (int i = 0; i < 128; ++i) {
+            ASSERT_NE(nullptr, wheel.subscribe_at(tasks.park(i), due));
+        }
+        std::vector<ace::omni_node> refill;
+        for (int i = 0; i < 16; ++i) refill.push_back(tasks.park(200 + i));
+        auto service = [&]() -> ace::task {
+            co_await ace::futures::polling(true);
+            co_await ace::suspend{};
+            EXPECT_EQ(128u, wheel.advance(due));
+            co_await ace::suspend{};
+            co_await ace::suspend{};
+            // An empty external pop can poll the service before the next regular
+            // boundary. A null publisher selects the external path without a race.
+            for (auto& node : refill) ace::core::runner::reattach(node, {});
+        };
+        tasks.owner.attach(service());
+        ASSERT_TRUE(tasks.owner.yank());
+        for (int i = 0; i < 16 + tail; ++i) tasks.owner.attach(record_marker(tasks.order, 300 + i));
+        tasks.drain();
+        ASSERT_EQ(128 + 16 + 16 + tail, tasks.order.size());
+        const auto first = std::find(tasks.order.begin(), tasks.order.end(), 200);
+        ASSERT_GE(tasks.order.end() - first, 16);
+        for (int i = 0; i < 16; ++i) EXPECT_EQ(200 + i, first[i]);
+    }
+}
+
+// Losing the local backlog must also cancel an early return from the external FIFO.
+TEST_F(runner_fixture, wheel_delivery_restores_rotation_after_local_drain) {
+    using namespace std::chrono_literals;
+    for (int timers : {8, 16}) {
+        SCOPED_TRACE(timers);
+        wheel_tasks tasks;
+        ace::services::hierarchical_time_wheel wheel(1ms, 256);
+        const auto due = wheel.current_time() + 1min;
+        for (int i = 0; i < timers; ++i) {
+            ASSERT_NE(nullptr, wheel.subscribe_at(tasks.park(i), due));
+        }
+        auto service = [&]() -> ace::task {
+            co_await ace::futures::polling(true);
+            co_await ace::suspend{};
+            EXPECT_EQ(timers, wheel.advance(due));
+        };
+        auto publish = [&](int id, int count) -> ace::task {
+            tasks.order.push_back(id);
+            for (int i = 0; i < count; ++i) tasks.owner.attach(record_marker(tasks.order, id + 100 + i));
+            co_return;
+        };
+        tasks.owner.attach(service());
+        ASSERT_TRUE(tasks.owner.yank());
+        for (int i = 0; i < 16; ++i) tasks.owner.attach(record_marker(tasks.order, 100 + i));
+        // Sixteen expirations exhaust the local queue at the second boundary.
+        // Eight leave room for a publisher whose four children drain mid-group.
+        if (timers == 8) {
+            tasks.owner.attach(publish(200, 4));
+            for (int i = 1; i < 8; ++i) tasks.owner.attach(record_marker(tasks.order, 200 + i));
+        }
+        tasks.owner.attach(publish(400, 1));
+        for (int i = 1; i < 16; ++i) tasks.owner.attach(record_marker(tasks.order, 400 + i));
+        tasks.drain();
+        ASSERT_EQ(timers == 8 ? 53u : 49u, tasks.order.size());
+        // The fresh continuation waits for the next regular boundary in both cases.
+        EXPECT_EQ(500, tasks.order[48]);
+    }
+}
+
 // Mixed expiry must not dictate the task and timer storage order of the next cancel batch.
 TEST_F(runner_fixture, wheel_mixed_expiry_restores_batch_locality) {
     using namespace std::chrono_literals;

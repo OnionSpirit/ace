@@ -5,7 +5,7 @@
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения
 > router_slot и перехода backup на локальный guard. В обычной конфигурации с ASan
-> с поддержкой `--wrap` зарегистрировано 730 проверок ACE, в том числе 719 GTest. Остальные
+> с поддержкой `--wrap` зарегистрированы 739 проверок ACE, в том числе 728 GTest. Остальные
 > проверяют обнаружение тестов, запуск с санитайзерами, анализ бенчмарков,
 > доступность LSan и контракты сборки. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
@@ -455,8 +455,8 @@ router до dequeue владельцем после публикации из д
 | RN3 | `runner_fixture.reattach_local_front_and_back` | Локальный reattach_front запускает задачу раньше двух уже готовых локальных задач и внешней публикации. | ✅ |
 | RN4 | `runner_fixture.reattach_foreign_front_and_back` | Вызов reattach_front из потока другого runner сохраняет порядок внешней FIFO и не опережает локальную очередь владельца. | ✅ |
 | RN5 | `runner_fixture.reattach_idle_context` | Обе версии reattach и reattach_front отклоняют пустой указатель и узел без корутины через runtime_error. Неудачная публикация сохраняет узел у вызывающей стороны. | ✅ |
-| RN6 | `runner_fixture.attach_and_attach_front_publish_each_task` | Вместо удалённого счётчика _tasks_amount проверен load(). Обычный attach резервирует один слот, каждый терминальный yank снимает один слот. | ✅ |
-| RN7 | `runner_fixture.attach_and_attach_front_publish_each_task` | Вызов attach_front поверх уже ожидающей задачи повышает load с 1 до 2. Два последовательных yank оставляют 1 и 0. | ✅ |
+| RN6 | `runner_fixture.attach_and_attach_front_publish_each_task` | Извне `attach` и `attach_front` сохраняют FIFO. Каждый вызов добавляет единицу к `load()`, каждый завершающий `yank` снимает одну. | ✅ |
+| RN7 | `runner_fixture.attach_and_attach_front_publish_each_task` | При локальной постановке два вызова `attach_front` переключают источник на локальную очередь. Маркеры выполняются в порядке 3, 2, 1, затем внешний 4. Счётчик учитывает и выполняющуюся задачу. | ✅ |
 | RN8 | `runner_fixture.yank_non_resumable` | Проверено терминальное состояние e_canceled вместо удалённого e_detached. После cancel и yank тело не исполняется, weak_ptr подтверждает освобождение кадра, load обнуляется. | ✅ |
 | RN9 | `runner_fixture.yank_with_router` | Принимающий router получает узел через redirect, runner становится свободным. Явное возвращение узла через reattach возобновляет задачу один раз. | ✅ |
 | RN10 | `runner_fixture.yank_polling_and_yank_service` | После polling(true) и приостановки обычный yank переводит задачу в режим is_polling. Следующий шаг доступен через yank_service. | ✅ |
@@ -491,6 +491,9 @@ router до dequeue владельцем после публикации из д
 | RN39 | `wheel_mixed_phases_survive_release_limit` | Смешанные фазы, отмена и повторная выдача с тем же временем при лимите 1024. | ✅ |
 | RN40 | `wheel_detach_unlinks_before_router_retirement` | Деструктор роутера может продвинуть колесо, не выдавая снимаемый узел повторно. | ✅ |
 | RN41 | `wheel_expiry_accounts_before_router_retirement` | Первый деструктор видит соседний таймер, последний видит пустое колесо. Вложенное продвижение не забирает отобранные таймеры. | ✅ |
+| RN42 | `wheel_delivery_shares_a_busy_round_with_external_work` | Для 0, 7, 8 и 128 выдач проверяются порядок двух FIFO, интервалы опроса, первые полные ходы и сброс ускорения в новом раунде. | ✅ |
+| RN43 | `wheel_delivery_preserves_first_turn_after_external_refill` | Внешняя очередь опустела внутри короткого хода или на его границе. После повторного заполнения первая группа получает полный ход. | ✅ |
+| RN44 | `wheel_delivery_restores_rotation_after_local_drain` | Если локальная очередь опустела внутри группы или на границе опроса, новая локальная задача ждёт следующего обычного переключения. | ✅ |
 
 ---
 
@@ -754,7 +757,10 @@ Dispatcher должен обработать освобождение всех �
 | CL2 | `timeout_while_release_budget_is_exhausted` | Отстающий release cursor не сокращает новый timeout | ✅ |
 | CL3 | `timeout_positive_submillisecond_never_completes_early` | Positive sub-ms округляется вверх | ✅ |
 | CL4 | `expire_past_deadline_beats_new_relative_timeout` | Absolute deadline сохраняется до routing | ✅ |
-| RN26–RN32 | Прямые проверки колеса с управляемым временем и реальными узлами задач приведены в разделе `runner_fixture`. | ✅ |
+| CL5 | `timer_queue_keeps_compact_records` | Служебные ссылки занимают до трёх указателей на таймер и до трёх указателей на слот | ✅ |
+| CL6 | `timer_queue_move_preserves_cancellation` | Перенос пустой и заполненной очереди, повторное использование источника и отмена после его уничтожения | ✅ |
+| CL7 | `timer_queue_returns_detached_storage_to_its_owner` | Узел удерживает исходный пул при переносе. Внешнее хранилище можно снова передать очереди после снятия | ✅ |
+| RN26–RN32, RN37–RN44 | `runner_fixture` | Колесо с управляемым временем, реальными узлами задач, повторным входом и очередями раннера | ✅ |
 
 ---
 
@@ -1035,6 +1041,9 @@ its thread-local protocol.
 | AR19 | `is_debug_matches_build_configuration` | `is_debug` соответствует наличию `NDEBUG` | ✅ |
 | AR20 | `nukes_node_allocator_uses_durable_arena_and_preserves_overalignment` | Nukes node storage remains valid through teardown and preserves 256-byte alignment | ✅ |
 | AR21 | `owner_storage_outlives_departed_thread` | pooled/transient chunks удерживают arena после завершения owner thread | ✅ |
+| AR22 | `local_returns_reuse_lifetime_references` | При 63, 64, 65 и 129 одновременно занятых блоках локальный возврат обнуляет занятость, а после выхода владельца число системных блоков совпадает с исходным | ✅ |
+| AR23 | `failed_pool_allocation_preserves_accounting` | Отказ системного выделения для PMR сохраняет счётчики памяти. Повторный запрос того же размера проходит, а после завершения потока не остаётся лишнего блока | ✅ |
+| AR24 | `small_bins_keep_exact_size_and_release_evictions` | Классы 32, 48 и 64 байта независимо сохраняют последний блок, точно учитывают занятость и освобождают память при выходе потока | ✅ |
 
 > 📝 Замечания по реализации:
 > - Счётчик операций инкрементируется только в ветке формулы утилизации (ветки
@@ -1128,7 +1137,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 
 | Fixture source | Fixture | GTests |
 |----------------|---------|-------:|
-| `tests/arena_fixture.cpp` | `arena_fixture` | 30 |
+| `tests/arena_fixture.cpp` | `arena_fixture` | 33 |
 | `tests/backup_fixture.cpp` | `backup_fixture` | 22 |
 | `tests/base_fixture.cpp` | `base_fixture` | 26 |
 | `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 30 |
@@ -1157,18 +1166,18 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 25 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 21 |
-| `tests/runner_fixture.cpp` | `runner_fixture` | 57 |
+| `tests/runner_fixture.cpp` | `runner_fixture` | 60 |
 | `tests/service_fixture.cpp` | `service_fixture` | 10 |
 | `tests/signal_fixture.cpp` | `signal_fixture` | 7 |
 | `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 14 |
 | `tests/spawn_extra_fixture.cpp` | `spawn_extra_fixture` | 13 |
 | `tests/spawn_fixture.cpp` | `spawn_fixture` | 15 |
-| `tests/timer_fixture.cpp` | `timer_fixture` | 36 |
+| `tests/timer_fixture.cpp` | `timer_fixture` | 39 |
 | `tests/yield_fixture.cpp` | `yield_fixture` | 11 |
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **719** |
+| **Итого: 40 файлов** | | **728** |
 
 Порядок выдачи памяти после смешанной нагрузки проверяется без порога
 по времени. В `runner_fixture.wheel_mixed_expiry_restores_batch_locality`
@@ -1186,15 +1195,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 отказ выделения третьего, удержание отсоединённого узла, перенос между
 пулами, хранение у вызывающей стороны и выделение из деструктора.
 
-С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **730 проверок ACE**.
-Помимо 719 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
+С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **739 проверок ACE**.
+Помимо 728 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
 `kernel.storage_contract`, `buffer.conversion_contract`, `discover_tests.unit`,
 `sanitized_test_runner.unit`, `benchmarks.comparison`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`,
 `testing_toolkit.release` и `ace_tests.lsan_capability`. Если под ptrace
 недоступен LSan, последняя проверка получает статус SKIP. В автоматическом
 режиме остальные проверки в таком окружении выполняются с `detect_leaks=0`.
-Профиль TSan содержит 729 проверок и не проверяет доступность LSan.
+Профиль TSan содержит 738 проверок. Проверка доступности LSan в него не входит.
 Опция `ace_entry=true` добавляет семь проверок запуска приложения.
 
 `timer.wait_contract` собирается при поддержке линкером `--wrap`, иначе в
@@ -1306,7 +1315,7 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 | Файл | Назначение |
 |------|-----------|
 | `discover_tests.py` | Lexer-based `discover` и source/runtime `verify`; источник Meson registration names |
-| `tests/testing_toolkit_contract.cpp` | Отдельные debug/release executable contracts: API absence (включая accounting helpers, B83), selected bases, runtime smoke |
+| `tests/testing_toolkit_contract.cpp` | В debug и release проверяются доступность диагностических методов (B83), выбор базовых классов, запрет копирования и перемещения `slab_mempool`, основные операции с объектами. |
 | `tests/environment.h` | Общий `base_fixture` и shared test utilities; конкретные fixtures находятся рядом с тестами в split sources |
 | `tests/allocation_failure.h` | RAII current-thread slab allocation/registration и service-start failure injection |
 | `tests/main.cpp` | GTest entry point для `ace_tests` |
@@ -2415,3 +2424,134 @@ for mask in 3 2,3; do
     '--gtest_filter=dispatcher_fixture.last_task_migration_completes_in_one_run:dispatcher_fixture.nested_migration_after_idle:runner_fixture.wake_epoch_survives_wait_registration:dispatcher_fixture.reattach_during_timeout:dispatcher_fixture.remote_work_during_timer_waits:runner_fixture.clock_wake_survives_pending_publication:runner_fixture.external_task_interrupts_clock_wait:dispatcher_fixture.submissions_between_runs_wait_for_next_run'
 done
 ```
+
+## Повторное использование узлов после перемешанных сроков
+
+В `5e76a27` добавлены 10 проверок в `runner_fixture` и 5 в
+`queue_fixture`. В `c99c6aa` воспроизводились четыре нарушения порядка
+или принадлежности узлов. Их можно проверить одним фильтром.
+
+```bash
+ace_tests --gtest_filter='queue_fixture.full_drain_restores_slab_order:queue_fixture.detached_node_holds_slab_until_returned:queue_fixture.transferred_node_returns_to_original_slab:runner_fixture.wheel_mixed_expiry_restores_batch_locality'
+```
+
+Проверка колеса управляет временем через `advance()`. Она выдаёт 2 048
+задач за 16 шагов, проверяет повторную выдачу адресов и порядок возврата
+всех задач второй партии. На замедленной машине критерии остаются теми же.
+Влияние порядка на время измеряется отдельно в `bm_pair_timer_churn`.
+
+В `c444e69` проверка `local_returns_reuse_lifetime_references` трижды
+чередует блоки на 112 и 5 000 байт по обе стороны границы пополнения
+резерва. В `cached_chunk_and_concurrent_foreign_releases` владелец
+возвращает 151 блок локально, два других потока могут вернуть по одному
+блоку одновременно с его завершением, а третий блок удерживает арену до
+завершения потока. В `late_tls_return_does_not_repopulate_retired_cache`
+проверяются 12 сочетаний размера исходного блока, дополнительного
+выделения в деструкторе TLS и наличия внешнего держателя. Если арена
+в этот момент снова резервирует 64 ссылки, тест обнаруживает оставшиеся
+системные блоки после возврата последнего выделения.
+
+Проверки сборки `c444e69` до отдельного исправления отладочных счётчиков PMR
+
+| Профиль | Meson, `--suite ace -j 6` | GTest в одном процессе, seed 2712 |
+|---|---:|---:|
+| GCC 16.2.1, ASan, UBSan, LSan, `ace_entry=true` | 738/738 | 720/720 |
+| Clang 23.1.7, ASan, UBSan, LSan | 731/731 | 720/720 |
+| GCC 16.2.1, TSan | 730/730 | 720/720 |
+
+Для каждого профиля дополнительно прошли 72 проверки остановки и следующего
+запуска, 12 проверок запуска диспетчера и 5 запусков `timer.wait_contract`.
+Каждый профиль также прошёл 5 × 31 тест арены с перемешиванием от seed 2716.
+Те же проверки прошли с GCC и Clang в отдельных сборках без санитайзеров.
+С GCC ASan прошли 5 × 192 проверки с перемешиванием от seed 2713 и 5 × 8
+на каждой из масок CPU 3 и 2,3. Группы и фильтры для двух последних серий
+совпадают с командами выше. Каждый из пяти заголовков `async.h`,
+`task_nodes.h`, `runner.h`, `clock.h` и `ace.h` также проверен первым
+в отдельной единице трансляции с GCC и Clang.
+
+Восемь проверок постановки и повторного запуска задач прошли десять
+повторов с начальным seed 2715. Они охватывают локальный приоритет,
+внешний FIFO, проверку нагрузки, сохранение заранее установленного роутера
+и отказ постановки.
+
+Четыре проверки свойств `slab_mempool<int>` выявляли неявное копирование
+в `c99c6aa` и `a8cd27b`. Включая присваивание и создание из rvalue, каждый
+путь дублировал указатели на одни и те же блоки памяти. Запрет проверяется
+в `tests/testing_toolkit_contract.cpp` с `NDEBUG` и без него. Возможность
+перемещать очереди и сохранять привязку узлов к исходному пулу проверяют
+`queue_move_outlives_source` и `transferred_node_returns_to_original_slab`.
+
+## Отказ выделения памяти для пула арены
+
+В `19a2d25` добавлен `arena_fixture.failed_pool_allocation_preserves_accounting`.
+В свежем потоке он направляет следующий запрос пула в
+`std::pmr::null_memory_resource()`. Инъекция срабатывает на настоящем
+вызове `allocate()` родительского ресурса, поэтому тест различает учёт
+до и после получения памяти. Обычная проверка лимита срабатывает раньше
+этого вызова и не воспроизводит дефект.
+
+При прежнем порядке операций и той же инъекции оба компилятора показали
+рост `pool_held_bytes` с 528 до 2 456 и `live_system_chunks` с 1 до 2.
+После выхода потока оставался один фиктивный блок. Эти значения зависят
+от реализации PMR. Тест сравнивает счётчики с исходным снимком, проверяет
+повторное выделение 112 байт, освобождение и итог после завершения потока.
+`tests/testing_toolkit_contract.cpp` проверяет отсутствие метода инъекции
+в арене с `NDEBUG`.
+
+После исправления `meson test --no-rebuild --suite ace -j 6` завершился
+с результатами 739/739 в GCC с ASan, UBSan, LSan и `ace_entry=true`,
+732/732 в Clang с ASan, UBSan, LSan и 731/731 в GCC с TSan. В каждом
+профиле прошли 721 тест GTest в одном процессе с seed 2712 и 5 × 32
+теста арены с начальным seed 2716. Оба компилятора также прошли 5 × 32
+без санитайзеров. В восьми релизных программах по сравнению с `c444e69`
+все байты вне таблицы строк символов ELF совпали.
+
+## Готовые таймеры при непрерывной постановке задач
+
+В `1101de0` проверки RN42–RN44 используют настоящие приостановленные
+задачи и явное продвижение колеса. Момент выдачи задаёт сервисная
+корутина. Тесты сверяют порядок маркеров и позиции опросов, поэтому
+не зависят от скорости машины. На `19a2d25` RN42 обнаруживает прежнее
+чередование групп по 16 даже после массовой выдачи таймеров.
+
+Ранний вариант переключения сокращал первый ход после повторного
+заполнения внешней очереди. RN43 воспроизвёл это при остатке в одну
+и в шесть задач. После исправления RN44 выявил похожий эффект при
+исчерпании локальной очереди. В обоих вариантах RN44, с 8 и с 16
+таймерами, локальный маркер должен дождаться следующего обычного
+переключения после 48 извлечений. Три проверки и
+`channel_fixture.do_dynamic_channel_on_runner_test` вместе прошли
+100 повторов на CPU 3 с перемешиванием от seed 2718. Вместе с восемью
+проверками постановки и возврата задач прошли ещё десять повторов
+от seed 2715.
+
+## Компактные узлы таймеров и возврат малых блоков
+
+В `1101de0` отдельный указатель на исходный пул увеличивал узел с 48 до
+56 байт. CL5 воспроизвёл рост на GCC и Clang. В `9d7a85e` слот замыкает
+список таймеров на собственное служебное звено. Проверки CL5–CL7 и AR24
+прошли на обоих компиляторах. Они охватывают перенос пустой и заполненной
+очереди, снятие первого, среднего, последнего и единственного узла,
+повторную отмену, перенос между пулами, повторное конструирование во
+внешнем хранилище и вытеснение блоков трёх малых размеров.
+На x86-64 размер `timer_node` равен 48 байтам. После выделения общего
+обработчика снятия таймера в `5cbcb4c` проверены 12 вариантов порядка
+подключения заголовков, включая `ace/futures/timeout.h` первым на GCC и Clang.
+
+Во всех трёх сборках `meson test --no-rebuild --suite ace -j 6`
+завершился без ошибок и пропусков. Столбец последнего запуска показывает
+результат отдельного процесса `ace_tests --gtest_shuffle --gtest_random_seed=2712`.
+
+| Сборка для `9d7a85e` и `5cbcb4c` | Meson | Все GTest в одном процессе |
+|---|---:|---:|
+| GCC 16.2.1, ASan, UBSan, LSan, `ace_entry=true` | 746/746 | 728/728 |
+| Clang 23.1.7, ASan, UBSan, LSan | 739/739 | 728/728 |
+| GCC 16.2.1, TSan | 738/738 | 728/728 |
+
+В каждом профиле повторены 33 теста арены по пять раз, 72 запуска
+на завершение диспетчера, 12 на повторный старт и пять запусков
+`timer.wait_contract`. С GCC и ASan также прошли пять перемешанных
+запусков 198 связанных проверок и по пять запусков восьми тестов миграции
+и пробуждения на CPU 3 и на паре CPU 2, 3. Четыре проверки порядка
+возврата и повторной выдачи узлов воспроизвели дефект на `c99c6aa`
+и прошли на `9d7a85e`.

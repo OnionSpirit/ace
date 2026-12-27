@@ -702,8 +702,9 @@ simplest choice when closure lifetime would otherwise be difficult to see.
   owner.
 - Do not access a network entity after a consuming transition.
 - Self-move assignment of `ace::fs::file` preserves its path and descriptor state.
-- Moving `ace::core::tools::queue<T>` takes O(N), preserves node addresses and
-  keeps node self-removal O(1). The source remains empty and reusable. The
+- Moving `ace::core::tools::queue<T>` preserves node addresses and keeps
+  self-removal O(1). Rebinding ordinary nodes takes O(N). Timer queues
+  rebind just the two ends in O(1). The source remains empty and reusable. The
   allocator must outlive both queues and their nodes. The internal
   `slab_mempool<T>` cannot be copied or moved because nodes refer to it by address.
 - Destroying a queue destroys its remaining payloads and returns their nodes to
@@ -711,6 +712,12 @@ simplest choice when closure lifetime would otherwise be difficult to see.
   `unlink()` or `pop()` to another queue or explicitly release them. The
   allocating pool must outlive the node even after a transfer. For a node
   supplied directly by the caller, the caller retains the storage.
+- Rebuild all translation units together after updating ACE. If you use
+  internal queue nodes directly, replace positional initialization and
+  structured bindings with named access. For caller-owned storage, use
+  `q_node<T> node{}` and `node.construct(value)` so the source pool stays
+  null. Traverse a queue using `first()` and `next(node)`. A timer slot
+  links its endpoints to a private anchor and omits `owning_queue`.
 - Await eager operations such as `recv_buf()` even though they start before the
   await.
 - Cancellation is part of coroutine and router lifetime management; do not let

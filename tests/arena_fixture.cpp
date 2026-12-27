@@ -95,6 +95,40 @@ TEST_F(arena_fixture, small_alloc_served_from_pool) {
     });
 }
 
+// A rejected PMR request must leave no phantom pool bytes or system blocks, even after retry.
+TEST_F(arena_fixture, failed_pool_allocation_preserves_accounting) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    on_fresh_arena([] {
+        auto& owner = ace::core::arena::get_instance();
+        // The pool may already own bookkeeping storage. Count only the failed request.
+        const auto before = owner.stats();
+        owner.fail_next_pool_for_testing();
+        void* block = nullptr;
+        EXPECT_THROW(block = owner.allocate(112), std::bad_alloc);
+        if (block) {
+            owner.deallocate(block, 112);
+            return;
+        }
+        const auto rejected = owner.stats();
+        EXPECT_EQ(before.in_use_bytes, rejected.in_use_bytes);
+        EXPECT_EQ(before.pool_held_bytes, rejected.pool_held_bytes);
+        EXPECT_EQ(before.live_system_chunks, rejected.live_system_chunks);
+
+        // Retry the same class. The successful request must be charged exactly once.
+        ASSERT_NO_THROW(block = owner.allocate(112));
+        ASSERT_NE(nullptr, block);
+        const auto allocated = owner.stats();
+        EXPECT_EQ(before.in_use_bytes + 128, allocated.in_use_bytes);
+        EXPECT_GT(allocated.pool_held_bytes, before.pool_held_bytes);
+        EXPECT_GT(allocated.live_system_chunks, before.live_system_chunks);
+        owner.deallocate(block, 112);
+        EXPECT_EQ(before.in_use_bytes, owner.stats().in_use_bytes);
+    });
+    // Thread exit releases all upstream blocks, including the pool's bookkeeping.
+    EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+}
+
 // Verifies that an allocation above 4096 bytes uses and releases transient storage.
 TEST_F(arena_fixture, big_alloc_goes_to_malloc) {
     ace::cfg::g_config._max_allocation_size = 0;

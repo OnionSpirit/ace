@@ -117,6 +117,13 @@ namespace ace::core {
         std::size_t drain_count = 0; ///< Completed incoming release drains.
         static inline std::atomic<std::size_t> live_system_chunks { 0 }; ///< Process-wide upstream blocks including PMR bookkeeping and live transient chunks.
 
+        /**
+         * @brief Reject one upstream PMR request without exhausting system memory.
+         * @warning Only the owner may arm this debug hook. Cache hits and transient
+         * allocations do not consume it because they bypass the pool's upstream.
+         */
+        void fail_next_pool_for_testing() noexcept { _reject_pool = true; }
+
         /// @brief Adds system bytes acquired by the owner-thread PMR resource.
         void note_pool_allocate(std::size_t bytes) noexcept { pool_held_bytes += bytes; }
         /// @brief Subtracts system bytes returned by the owner-thread PMR resource.
@@ -150,6 +157,9 @@ namespace ace::core {
             return {owner._occupied, pool_held(), owner._extern_release.malloc_count(),
                     owner._op_counter, drains(), live_system_chunks.load(std::memory_order_relaxed)};
         }
+
+    protected:
+        bool _reject_pool = false; ///< Route only the next upstream allocation to the throwing resource.
     };
 
     /**
@@ -549,9 +559,11 @@ namespace ace::core {
             }
         }
 
-        /// @brief PMR resource backing the pool: allocates from the system, and
-        ///        actually deallocates so that the arena destructor returns all
-        ///        pool blocks to the system.
+        /**
+         * @brief Return retained PMR storage to the system when the arena is destroyed.
+         * @details Count each successful upstream allocation, including pool
+         * bookkeeping. A rejected request has no matching deallocation.
+         */
         struct memory_controller : std::pmr::memory_resource {
 
             arena* _arena { nullptr };
@@ -559,14 +571,29 @@ namespace ace::core {
             explicit memory_controller(arena* arena)
                 : _arena(arena) {}
 
+            /**
+             * @brief Charge the pool only after the upstream resource supplies storage.
+             * @param bytes Size requested by the pool, including internal allocations.
+             * @param alignment Alignment required by the pool.
+             * @return Storage owned by the pool until its matching deallocation.
+             * @throws std::bad_alloc If the upstream request fails. Neither counter changes.
+             */
             void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+                auto* upstream = [](auto* owner) noexcept {
+                    if constexpr (is_debug) {
+                        if (std::exchange(owner->_reject_pool, false))
+                            return std::pmr::null_memory_resource();
+                    }
+                    return std::pmr::new_delete_resource();
+                }(_arena);
+                auto* block = upstream->allocate(bytes, alignment);
                 [bytes](auto* owner) {
                     if constexpr (is_debug) {
                         owner->note_pool_allocate(bytes);
                         owner->live_system_chunks.fetch_add(1, std::memory_order_relaxed);
                     }
                 }(_arena);
-                return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+                return block;
             }
 
             void do_deallocate(void* p, std::size_t bytes, std::size_t alignment) override {

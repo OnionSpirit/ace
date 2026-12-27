@@ -47,6 +47,11 @@ static_assert(worker_hook<core::dispatcher> == is_debug);
 static_assert(service_hook<services::clock> == is_debug);
 static_assert(service_hook<services::kernel_controller> == is_debug);
 static_assert(slab_hook<tools::slab_mempool<int>> == is_debug);
+// Queues borrow the pool by reference and detached nodes still point to its address.
+static_assert(not std::is_copy_constructible_v<tools::slab_mempool<int>>);
+static_assert(not std::is_copy_assignable_v<tools::slab_mempool<int>>);
+static_assert(not std::is_move_constructible_v<tools::slab_mempool<int>>);
+static_assert(not std::is_move_assignable_v<tools::slab_mempool<int>>);
 static_assert(wheel_hook<services::hierarchical_time_wheel> == is_debug);
 static_assert(ring_hook<services::kernel_controller> == is_debug);
 static_assert(submit_hook<services::kernel_controller> == is_debug);

@@ -683,6 +683,32 @@ TEST_F(arena_fixture, last_local_chunk_obeys_updated_limit) {
     });
 }
 
+// Reserving lifetime references in batches must not affect allocation accounting or retain an exited owner.
+TEST_F(arena_fixture, local_returns_reuse_lifetime_references) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    // A fresh owner starts immediately below, at or above the 64-reference refill boundary.
+    for (const auto count : {63u, 64u, 65u, 129u}) {
+        on_fresh_arena([count] {
+            auto& owner = ace::core::arena::get_instance();
+            std::vector<void*> blocks(count);
+            for (int pass = 0; pass < 3; ++pass) {
+                for (std::size_t i = 0; i < count; ++i)
+                    blocks[i] = owner.allocate(i % 2 ? 5000 : 112);
+                // Cached chunks keep their references. A local transient return frees
+                // the allocation immediately and leaves its reference for the next request.
+                EXPECT_EQ(count / 2, owner.stats().malloc_count);
+                for (std::size_t i = 0; i < count; ++i)
+                    owner.deallocate(blocks[i], i % 2 ? 5000 : 112);
+                EXPECT_EQ(0u, owner.stats().in_use_bytes);
+                EXPECT_EQ(0u, owner.stats().malloc_count);
+            }
+        });
+        // Even a partially consumed reservation must disappear on thread exit.
+        EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+    }
+}
+
 // A cached block must neither retain an exited owner nor consume foreign references.
 TEST_F(arena_fixture, cached_chunk_and_concurrent_foreign_releases) {
     ace::cfg::g_config._max_allocation_size = 0;
@@ -698,8 +724,9 @@ TEST_F(arena_fixture, cached_chunk_and_concurrent_foreign_releases) {
             auto* transferred = arena.allocate(112);
             auto* transient = arena.allocate(5000);
             auto* retained = arena.allocate(256);
-            // Exceed the frame cache capacity before racing owner retirement.
-            std::array<void*, 40> cached {};
+            // Return enough frames to leave more than one batch of unused references
+            // alongside the three live references when retirement races the consumers.
+            std::array<void*, 151> cached {};
             for (auto& frame : cached) frame = arena.allocate(304);
             for (auto* frame : cached) arena.deallocate(frame, 304);
             ready.set_value({transferred, transient, retained});
@@ -718,31 +745,41 @@ TEST_F(arena_fixture, cached_chunk_and_concurrent_foreign_releases) {
 }
 
 namespace {
-// A TLS holder created before the arena may release its chunk after owner retirement.
+// A TLS holder may use a still-pinned arena after retirement without leaving spare references.
 TEST_F(arena_fixture, late_tls_return_does_not_repopulate_retired_cache) {
     ace::cfg::g_config._max_allocation_size = 0;
     auto& local = ace::core::arena::get_instance();
     const auto baseline = ace::core::arena::live_system_chunks.load();
     for (const auto size : {112u, 5000u}) {
         for (const bool keep_foreign : {false, true}) {
-            void* remaining = nullptr;
-            std::thread owner([&] {
-                struct holder {
-                    ace::core::arena* storage {};
-                    void* payload {};
-                    ~holder() { storage->deallocate(payload, 0); }
-                };
-                // Register this destructor first. The live chunk pins storage
-                // without calling get_instance() after its TLS owner is gone.
-                static thread_local holder late;
-                auto& earlier = late;
-                earlier.storage = &ace::core::arena::get_instance();
-                earlier.payload = earlier.storage->allocate(size);
-                if (keep_foreign) remaining = earlier.storage->allocate(256);
-            });
-            owner.join();
-            if (remaining) local.deallocate(remaining, 256);
-            EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+            for (const auto extra_size : {0u, 112u, 5000u}) {
+                void* remaining = nullptr;
+                std::thread owner([&] {
+                    struct holder {
+                        ace::core::arena* storage {};
+                        void* payload {};
+                        std::size_t extra_size {};
+                        ~holder() {
+                            // The old payload pins storage during this allocation. Drop it
+                            // first so only the new chunk or a foreign holder can keep it alive.
+                            void* extra = extra_size ? storage->allocate(extra_size) : nullptr;
+                            storage->deallocate(payload, 0);
+                            if (extra) storage->deallocate(extra, extra_size);
+                        }
+                    };
+                    // Register this destructor first. The live chunk pins storage
+                    // without calling get_instance() after its TLS owner is gone.
+                    static thread_local holder late;
+                    auto& earlier = late;
+                    earlier.storage = &ace::core::arena::get_instance();
+                    earlier.payload = earlier.storage->allocate(size);
+                    earlier.extra_size = extra_size;
+                    if (keep_foreign) remaining = earlier.storage->allocate(256);
+                });
+                owner.join();
+                if (remaining) local.deallocate(remaining, 256);
+                EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+            }
         }
     }
 }

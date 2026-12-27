@@ -697,8 +697,9 @@ simplest choice when closure lifetime would otherwise be difficult to see.
 - Do not access a network entity after a consuming transition.
 - Self-move assignment of `ace::fs::file` preserves its path and descriptor state.
 - Moving `ace::core::tools::queue<T>` takes O(N), preserves node addresses and
-  keeps node self-removal O(1). The source remains empty and reusable; the shared
-  slab pool must outlive both queues and their nodes.
+  keeps node self-removal O(1). The source remains empty and reusable. The
+  allocator must outlive both queues and their nodes. The internal
+  `slab_mempool<T>` cannot be copied or moved because nodes refer to it by address.
 - Destroying a queue destroys its remaining payloads and returns their nodes to
   their original pools in O(N). The caller must transfer nodes detached by
   `unlink()` or `pop()` to another queue or explicitly release them. The

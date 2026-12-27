@@ -98,8 +98,9 @@ namespace ace::core::tools {
      * order. The last return restarts sequential allocation across the existing
      * slabs in O(1), so a batch of mixed deadlines cannot scramble later scans.
      * A detached node still counts as live until explicitly returned.
-     * @warning Single-threaded. The pool must outlive all its nodes, including
-     * those transferred to a queue that normally allocates from a different pool.
+     * @warning Single-threaded. Queues borrow the pool by reference and each
+     * node stores its address. Keep the pool in place until all its queues and
+     * nodes are gone, including nodes transferred to a different queue.
      *
      * @tparam T  The element type stored in the nodes.
      */
@@ -145,6 +146,15 @@ namespace ace::core::tools {
     public:
         /// @brief Constructs an empty pool; allocation errors occur at alloc(), not TLS initialization.
         slab_mempool() noexcept = default;
+
+        /// @brief Each slab chain must have a single owner.
+        slab_mempool(const slab_mempool&) = delete;
+        /// @brief Preserve the storage backing outstanding nodes of both pools.
+        slab_mempool& operator=(const slab_mempool&) = delete;
+        /// @brief Keep the address recorded by queues and detached nodes stable.
+        slab_mempool(slab_mempool&&) = delete;
+        /// @brief Moving a queue must leave its original pool in place.
+        slab_mempool& operator=(slab_mempool&&) = delete;
 
         /// @brief Return all slab storage after queues and detached nodes stop using it.
         ~slab_mempool() {

@@ -24,6 +24,9 @@
 /// owner subtracts all reported bytes while processing the release context.
 /// Every chunk also holds one lifetime reference to that context, so queued
 /// coroutine frames remain valid after their producer thread exits.
+/// The owner reserves references in batches and reuses locally returned
+/// references. Each foreign return drops exactly one reference after publishing
+/// the chunk or its size. Retirement drops the unused balance and the owner pin.
 /// One locally returned chunk per small size class (up to 64 bytes total)
 /// and one larger pool chunk retain their references until reuse, replacement
 /// or thread exit. Up to 16 displaced chunks of at most 512 bytes each can
@@ -85,9 +88,9 @@ namespace ace::core {
         std::atomic<chunk_header*> _single {}; ///< One return needs no stack or mask update.
         std::atomic<unsigned> _pending {}; ///< One bit per stack that may need draining.
         std::atomic<std::size_t> _released_bytes { 0 }; ///< Foreign transient frees awaiting occupancy correction.
-        // Every returning thread drops a pin. Keep those writes off the line
+        // Every foreign return drops a pin. Keep those writes off the line
         // all producers read to choose a single slot or a return lane.
-        alignas(ACE_CACHE_LINE_SIZE) std::atomic<std::size_t> _references { 1 }; ///< Thread-owner pin plus one pin per live or cached chunk.
+        alignas(ACE_CACHE_LINE_SIZE) std::atomic<std::size_t> _references { 1 }; ///< Owner pin, issued chunk pins and the owner's unused reserve.
         arena* _owner { nullptr }; ///< Storage destroyed by the final releaser after retirement.
         lane _released_chunks[kLanes];
     };
@@ -200,6 +203,9 @@ namespace ace::core {
 
         /**
          * @brief Allocates @p size bytes from the current thread's arena.
+         * @warning Only the owning thread may allocate. After retirement a TLS
+         * destructor may use a saved arena pointer only while it holds a live
+         * chunk from that arena. The last return can destroy the arena.
          * @param size Requested payload size.
          * @return Pointer immediately after the chunk header, aligned to
          *         @c kAlignment; stronger alignment is not guaranteed.
@@ -273,11 +279,11 @@ namespace ace::core {
                     }
                 }(release);
                 std::free(chunk);
-                if (release == &_extern_release and _retired) {
-                    unpin(*release, false);
+                if (release != &_extern_release) unpin(*release);
+                else if (_retired) {
+                    unpin(*release);
                     return;
-                }
-                unpin(*release, release == &_extern_release);
+                } else ++_spare_pins;
             } else if (release != &_extern_release) {
                 // A lone return between drains needs just one publication. Under
                 // contention, avoid writing the shared pointer while it is full.
@@ -301,7 +307,7 @@ namespace ace::core {
                     if ((release->_pending.load(std::memory_order_relaxed) & bit) == 0)
                         release->_pending.fetch_or(bit, std::memory_order_relaxed);
                 }
-                unpin(*release, false);
+                unpin(*release);
             } else {
                 // Small routers and their coroutine frames alternate at suspension.
                 // Keep them from evicting each other on every local return.
@@ -310,7 +316,7 @@ namespace ace::core {
                 // The last release can delete this arena, so do no further work.
                 if (_retired) [[unlikely]] {
                     _small_pool.deallocate(chunk, size);
-                    unpin(*release, false);
+                    unpin(*release);
                     return;
                 }
                 auto& cached = cache_slot(size);
@@ -323,7 +329,7 @@ namespace ace::core {
                         // permanently occupy the entire stack with another size.
                         auto* oldest = _frames[slot];
                         _small_pool.deallocate(oldest, oldest->_size);
-                        unpin(*release, true);
+                        ++_spare_pins;
                         _frame_start = (_frame_start + 1) % kFrameCacheDepth;
                     } else {
                         ++_frame_count;
@@ -331,7 +337,7 @@ namespace ace::core {
                     _frames[slot] = cached;
                 } else if (cached) {
                     _small_pool.deallocate(cached, cached->_size);
-                    unpin(*release, true);
+                    ++_spare_pins;
                 }
                 cached = chunk;
             }
@@ -356,34 +362,36 @@ namespace ace::core {
             return _frames[(_frame_start + _frame_count) % kFrameCacheDepth];
         }
 
-        /// @brief Releases the thread owner's lifetime reference at thread exit.
+        /**
+         * @brief Release cache entries before dropping the owner's remaining references.
+         * @details A foreign return may destroy the arena immediately after
+         * the subtraction. Outstanding chunks retain exactly one pin each.
+         */
         void retire() noexcept {
             _retired = true;
             while (_frame_count != 0) {
                 auto* frame = pop_frame();
                 _small_pool.deallocate(frame, frame->_size);
-                unpin(_extern_release, true);
+                ++_spare_pins;
             }
             for (auto& cached : _cached) {
                 if (not cached) continue;
                 _small_pool.deallocate(cached, cached->_size);
                 cached = nullptr;
-                unpin(_extern_release, true);
+                ++_spare_pins;
             }
-            unpin(_extern_release, false);
+            unpin(_extern_release, std::exchange(_spare_pins, 0) + 1);
         }
 
         /**
-         * @brief Drops a chunk or thread pin, destroying storage after its final release.
+         * @brief Drop references that cannot be reused by an active owner.
          * @param release Owner storage pinned by the chunk or thread.
-         * @param local True only for a local return with an active owner reference.
-         * @details Foreign and post-retirement releases can drop the last
-         * reference. Acquire-release ordering makes all queued chunks visible
-         * before the final releaser drains and destroys the pool.
+         * @param count One for a foreign or late return, or all remaining owner pins at retirement.
+         * @details Acquire-release ordering makes queued chunks visible before
+         * the final releaser drains and destroys the pool.
          */
-        static void unpin(extern_release& release, const bool local) noexcept {
-            const auto order = local ? std::memory_order_relaxed : std::memory_order_acq_rel;
-            if (release._references.fetch_sub(1, order) == 1)
+        static void unpin(extern_release& release, std::size_t count = 1) noexcept {
+            if (release._references.fetch_sub(count, std::memory_order_acq_rel) == count)
                 delete release._owner;
         }
 
@@ -435,7 +443,10 @@ namespace ace::core {
          * @brief Allocate a fresh chunk and pin its owner on a cache miss.
          * @param total Aligned size including the chunk header.
          * @param transient Use malloc instead of the local pool.
-         * @return Initialised header with one new owner reference.
+         * @return Initialised header holding one lifetime reference.
+         * @details Take a pin only after allocation succeeds. The active owner
+         * amortizes the atomic update across a batch. A late TLS allocation
+         * takes exactly one pin because retirement will not run a second time.
          * @throws std::bad_alloc if the allocation fails.
          */
         [[nodiscard]] ACE_NOINLINE chunk_header* new_chunk(std::size_t total, bool transient) {
@@ -456,7 +467,11 @@ namespace ace::core {
             auto* chunk = static_cast<chunk_header*>(mem);
             chunk->_release = &_extern_release;
             chunk->_size = transient ? (total | kTransientFlag) : total;
-            _extern_release._references.fetch_add(1, std::memory_order_relaxed);
+            if (_spare_pins == 0) [[unlikely]] {
+                _spare_pins = _retired ? 1 : kPinBatch;
+                _extern_release._references.fetch_add(_spare_pins, std::memory_order_relaxed);
+            }
+            --_spare_pins;
             return chunk;
         }
 
@@ -590,6 +605,8 @@ namespace ace::core {
         std::size_t _frame_count {}; ///< Number of cached predecessors of entry zero.
         chunk_header* _frames[kFrameCacheDepth] {}; ///< Owner-only stack, at most 8 KiB of pooled storage.
 
+        static constexpr std::size_t kPinBatch = 64;                    ///< Amortize atomic increments without reserving any memory.
+        std::size_t _spare_pins {};                                     ///< Owner-only references available for reuse, including local evictions.
         std::size_t _occupied { 0 };                                    ///< Bytes in use (pool + transient).
         std::size_t _op_counter { 0 };                                  ///< Allocation/deallocation cadence for draining foreign returns.
         bool _retired { false };                                       ///< Late TLS releases must bypass the cache.

@@ -41,6 +41,7 @@
 #include <ace/services/clock.h>
 #include <ace/core/traits/future.h>
 #include <ace/core/async.h>
+#include <ace/core/tools/macro.h>
 
 using namespace std::chrono_literals;
 
@@ -215,10 +216,12 @@ struct ACE_FUTURE_TIMEOUT_SPACE timeout_router : runner_router {
 
     /**
      * @brief Cancels the pending timer and returns the node to its runner.
+     * @details Share one copy of the wheel removal and reattachment path
+     * across promise types to keep their cancellation handlers small.
+     * @warning Reattachment can destroy this router before detach() returns.
      */
-    void cancel() override {
+    ACE_NOINLINE void cancel() override {
         if (auto* timer = std::exchange(_injected_node, nullptr)) {
-            // detach() reattaches the task and destroys this router.
             services::clock::detach(timer);
         }
     }

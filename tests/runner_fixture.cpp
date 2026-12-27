@@ -507,12 +507,13 @@ TEST_F(runner_fixture, reattach_idle_context) {
     EXPECT_EQ(&idle, node.as<ace::task::runner_pool_t::node_t>());
 }
 
-// Each attach variant reserves one runnable slot, released by its own terminal yank.
+// Both priorities reserve one runnable slot. Only local front submissions may jump the queue.
 TEST_F(runner_fixture, attach_and_attach_front_publish_each_task) {
+    std::vector<int> order;
     ace::core::runner owner;
-    owner.attach(dummy_task());
+    owner.attach(record_marker(order, 1));
     EXPECT_EQ(1u, owner.load());
-    owner.attach_front(dummy_task());
+    owner.attach_front(record_marker(order, 2));
     EXPECT_EQ(2u, owner.load());
     // Step separately to catch a double release hidden by a final empty check.
     ASSERT_TRUE(owner.yank());
@@ -520,6 +521,23 @@ TEST_F(runner_fixture, attach_and_attach_front_publish_each_task) {
     ASSERT_TRUE(owner.yank());
     EXPECT_EQ(0u, owner.load());
     EXPECT_TRUE(owner.empty());
+    EXPECT_EQ((std::vector<int>{1, 2}), order);
+
+    order.clear();
+    auto publish = [&]() -> ace::task {
+        owner.attach(record_marker(order, 1));
+        owner.attach_front(record_marker(order, 2));
+        owner.attach_front(record_marker(order, 3));
+        // The publisher and the external marker still count alongside the three new tasks.
+        EXPECT_EQ(5u, owner.load());
+        co_return;
+    };
+    owner.attach(publish());
+    owner.attach(record_marker(order, 4));
+    // A front submission must also switch the next pull away from the external queue.
+    ASSERT_TRUE(owner.run());
+    EXPECT_EQ((std::vector<int>{3, 2, 1, 4}), order);
+    EXPECT_TRUE(owner.quiescent());
 }
 
 // A canceled node is retired without entering its body and frees its frame.

@@ -343,7 +343,9 @@ namespace ace::core {
          * @brief Attach a spawnable task or automaton to the runner.
          * @details Valued coroutines use a carrier that forwards their suspension.
          * Initial publication preserves a router installed before attachment.
-         * @param new_task Task to be pushed into the runner
+         * @tparam async_return_t Result type of the incoming coroutine.
+         * @tparam promise_rule_t Spawnable promise policy of the coroutine.
+         * @param new_task Task to transfer to the runner.
          * @throws std::invalid_argument if the task is empty or complete.
          * @throws std::bad_alloc if task storage cannot be allocated.
          * @throws std::runtime_error if insertion into the destination queue fails.
@@ -353,11 +355,16 @@ namespace ace::core {
         void attach(async<async_return_t, promise_rule_t> &&new_task);
 
         /**
-         * @brief Attach a spawnable task or automaton at the front of the runner.
-         * @details Valued coroutines use a carrier that forwards their suspension.
-         * @param new_task Task to be pushed into the runner
+         * @brief Give a newly attached task priority on its own runner.
+         * @details Local calls push to the front. External calls preserve FIFO
+         * order in the insertion queue. As with @c attach(), a preinstalled
+         * router must survive until the first dispatch.
+         * @tparam async_return_t Result type of the incoming coroutine.
+         * @tparam promise_rule_t Spawnable promise policy of the coroutine.
+         * @param new_task Task to transfer to the runner.
          * @throws std::invalid_argument if the task is empty or complete.
          * @throws std::bad_alloc if task storage cannot be allocated.
+         * @throws std::runtime_error if insertion into the destination queue fails.
          */
         template <typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
@@ -412,6 +419,22 @@ namespace ace::core {
 
     private:
 
+        /**
+         * @brief Bind and publish a new task without treating its first dispatch as a wakeup.
+         * @details Both priorities validate the task once, preserve its router
+         * and release the captured node if carrier construction or publication fails.
+         * @tparam Front Give the task priority when called by this runner.
+         * @tparam async_return_t Result type used to select the carrier path.
+         * @tparam promise_rule_t Spawnable promise policy of the coroutine.
+         * @param new_task Task to transfer to the runner.
+         * @throws std::invalid_argument if the task is empty or complete.
+         * @throws std::bad_alloc if node or carrier allocation fails.
+         * @throws std::runtime_error if publication fails.
+         */
+        template <bool Front, typename async_return_t, template <typename> typename promise_rule_t>
+        requires is_spawnable_rule<promise_rule_t>
+        void enqueue(async<async_return_t, promise_rule_t> &&new_task);
+
         friend class dispatcher; // Drain queues before the runner vector starts destruction.
 
         /// @brief Return queued tasks to their original pools before shutdown destroys the runners.
@@ -462,14 +485,22 @@ namespace ace::core {
 
         /**
          * @brief Publish a runnable node already counted by this runner.
+         * @tparam Front Prioritize local continuations without reordering external submissions.
          * @param node Node owned by the caller until successful publication.
          * @param local Runner executing the handoff, or null outside a runner.
          * @throws std::runtime_error If insertion fails, after rolling back the count.
          * @warning The receiver may destroy the node immediately after publication.
          */
+        template <bool Front = false>
         void publish_counted(omni_node node, omni_runner local) {
             if (local.as<runner>() == this) {
-                _pool.push_node(node);
+                if constexpr (Front) {
+                    node->_data.prefetch();
+                    _pool.push_node_front(node);
+                    _pull_source = pull_source::e_local_pool;
+                } else {
+                    _pool.push_node(node);
+                }
             } else if (not push_insert_node(node)) {
                 publication_failed();
             }
@@ -641,12 +672,13 @@ namespace ace::core {
         static void reattach_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router = false);
 
         /**
-         * @brief Returns task node into source @c runner
-         * @param node Task node to be reattached into a front of the @c runner pool
-         * @param local_runner_ptr Runner that requests reattach operation
-         * @param keep_router Preserve a new task’s preinstalled router for first dispatch.
+         * @brief Release the completed wait's router before prioritizing the continuation.
+         * @param node Suspended task whose ownership transfers on successful publication.
+         * @param local_runner_ptr Calling runner, or null on an external thread.
+         * @throws std::runtime_error if the task is idle or publication fails.
+         * @throws std::logic_error if the task has no owning runner.
          */
-        static void reattach_front_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router = false);
+        static void reattach_front_impl(omni_node& node, const omni_runner local_runner_ptr);
 
     };
 
@@ -765,7 +797,7 @@ namespace ace::core {
     }
 
 
-    inline void runner::reattach_front_impl(omni_node& node, const omni_runner local_runner_ptr, bool keep_router) {
+    inline void runner::reattach_front_impl(omni_node& node, const omni_runner local_runner_ptr) {
         using namespace nukes::detail::nodes;
         if (not node or not node->_data.is_exist()) [[unlikely]]
             throw std::runtime_error { "trying to 'reattach_front' idle context" };
@@ -775,15 +807,10 @@ namespace ace::core {
                 "'reattach_front' operation can't be applied to 'ace::core::async<...>'s "
                 "which are not running at the 'ace::core::runner'"
             };
-        target_runner_ptr.as<runner>()->acquire_runnable();
-        if (not keep_router) node->_data.release_router();
-        if (local_runner_ptr == target_runner_ptr) {
-            node->_data.prefetch();
-            local_runner_ptr->_pool.push_node_front(node);
-            local_runner_ptr->_pull_source = pull_source::e_local_pool;
-        } else if (not target_runner_ptr->push_insert_node(node)) {
-            target_runner_ptr.as<runner>()->publication_failed();
-        }
+        auto* target = target_runner_ptr.as<runner>();
+        target->acquire_runnable();
+        node->_data.release_router();
+        target->publish_counted<true>(node, local_runner_ptr);
     }
 
 
@@ -837,15 +864,15 @@ namespace ace::core {
     }
 
 
-    template <typename async_return_t, template <typename> typename promise_rule_t>
+    template <bool Front, typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
-    void runner::attach(async<async_return_t, promise_rule_t> &&new_task) {
+    void runner::enqueue(async<async_return_t, promise_rule_t> &&new_task) {
         if (not new_task.is_exist()) throw std::invalid_argument("cannot attach an idle task");
         new_task._coroutine.promise()._runner = this;
         if (insert_node_ptr new_node = capture_insert_node()) {
             try {
                 if constexpr (std::is_void_v<async_return_t>) {
-                    // The pool reconstructs a fresh empty task on release. Transfer
+                    // A freshly captured node contains an empty task. Transfer
                     // its only owning field without retiring an empty destination.
                     std::swap(new_node->_data._coroutine, new_task._coroutine);
                 } else {
@@ -855,7 +882,7 @@ namespace ace::core {
                 // The task was validated on entry and its destination is known.
                 // A manually started task may already own a router.
                 acquire_runnable();
-                publish_counted(omni_node(new_node), current_runner_ptr);
+                publish_counted<Front>(omni_node(new_node), current_runner_ptr);
             } catch (...) {
                 release_insert_node(new_node);
                 throw;
@@ -865,32 +892,16 @@ namespace ace::core {
         throw std::bad_alloc {};
     }
 
+    template <typename async_return_t, template <typename> typename promise_rule_t>
+        requires is_spawnable_rule<promise_rule_t>
+    void runner::attach(async<async_return_t, promise_rule_t> &&new_task) {
+        enqueue<false>(std::move(new_task));
+    }
 
     template <typename async_return_t, template <typename> typename promise_rule_t>
         requires is_spawnable_rule<promise_rule_t>
     void runner::attach_front(async<async_return_t, promise_rule_t> &&new_task) {
-        if (not new_task.is_exist()) throw std::invalid_argument("cannot attach an idle task");
-        new_task._coroutine.promise()._runner = this;
-        if (insert_node_ptr new_node = capture_insert_node()) {
-            try {
-                if constexpr (std::is_void_v<async_return_t>) {
-                    // The pool reconstructs a fresh empty task on release. Transfer
-                    // its only owning field without retiring an empty destination.
-                    std::swap(new_node->_data._coroutine, new_task._coroutine);
-                } else {
-                    new_node->_data = carrier(std::move(new_task));
-                    new_node->_data._coroutine.promise()._runner = this;
-                }
-                // Initial publication is not a wakeup. A manually started task may already be waiting.
-                omni_node node(new_node);
-                reattach_front_impl(node, current_runner_ptr, true);
-            } catch (...) {
-                release_insert_node(new_node);
-                throw;
-            }
-            return;
-        }
-        throw std::bad_alloc {};
+        enqueue<true>(std::move(new_task));
     }
 
 

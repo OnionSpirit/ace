@@ -16,10 +16,11 @@
 #ifndef ACE_COMMON_QUEUE_H
 #define ACE_COMMON_QUEUE_H
 
+#include <cstddef>
 #include <memory>
+#include <new>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "ace/core/tools/macro.h"
 #include "ace/core/tools/testing_toolkit.h"
@@ -45,6 +46,9 @@ namespace ace::core::tools {
     template <typename T>
     class queue;
 
+    template <typename T>
+    class slab_mempool;
+
     /**
      * @brief Doubly-linked node with in-place aligned storage for @c T.
      *
@@ -59,12 +63,13 @@ namespace ace::core::tools {
         q_node* next = nullptr;          ///< Next node in the queue.
         queue<T>* owning_queue = nullptr; ///< Queue this node currently belongs to.
 
+        slab_mempool<T>* source = nullptr; ///< Original storage owner, independent of queue transfers.
         alignas(T) unsigned char storage[sizeof(T)]{}; ///< In-place aligned storage for @c T.
 
         /// @brief Access a live payload in node storage without moving it.
-        T* data() noexcept { return reinterpret_cast<T*>(storage); }
+        T* data() noexcept { return std::launder(reinterpret_cast<T*>(storage)); }
         /// @brief Inspect a live payload without changing queue membership.
-        [[nodiscard]] const T* data() const noexcept { return reinterpret_cast<const T*>(storage); }
+        [[nodiscard]] const T* data() const noexcept { return std::launder(reinterpret_cast<const T*>(storage)); }
 
         /// @brief Begin payload lifetime in a reserved node by copying the source.
         /// @param val Value to copy into storage.
@@ -89,53 +94,52 @@ namespace ace::core::tools {
     /**
      * @brief Slab-allocated memory pool for @c q_node<T>.
      *
-     * @details Allocates memory in chunks of 1024 nodes.  Freed nodes are
-     * returned to a free list for reuse.  Not thread-safe — intended for
-     * single-runner use.
+     * @details While any node is in use, recycle individual returns in FIFO
+     * order. The last return restarts sequential allocation across the existing
+     * slabs in O(1), so a batch of mixed deadlines cannot scramble later scans.
+     * A detached node still counts as live until explicitly returned.
+     * @warning Single-threaded. The pool must outlive all its nodes, including
+     * those transferred to a queue that normally allocates from a different pool.
      *
      * @tparam T  The element type stored in the nodes.
      */
     template<typename T>
     class slab_mempool : public slab_mempool_testing::debug_tools {
-        q_node<T>* free_head = nullptr;          ///< Head of the free-node list.
-        q_node<T>* free_tail = nullptr;          ///< Tail of the free-node list.
-        std::vector<q_node<T>*> slabs;           ///< All allocated slabs (for destruction).
-        static constexpr size_t CHUNK_SIZE = 1024; ///< Nodes per slab allocation.
+        static constexpr std::size_t CHUNK_SIZE = 1024; ///< Nodes per slab allocation.
+
+        /// @brief Keep the order of allocations independent of the order of releases.
+        struct slab {
+            slab* next = nullptr;
+            q_node<T> nodes[CHUNK_SIZE];
+        };
+        q_node<T>* free_head = nullptr; ///< First reusable node in a partially occupied pool.
+        q_node<T>* free_tail = nullptr; ///< Last return, meaningful only while free_head is set.
+        std::size_t cursor = CHUNK_SIZE; ///< Next unused slot in the current slab.
+        std::size_t live = 0; ///< Includes nodes held by callers outside a queue.
+        slab* first = nullptr;
+        slab* current = nullptr;
 
         /**
          * @brief Publish a whole slab only after allocation and registration succeed.
+         * @return A new unlinked slab, ready for publication.
+         * @throws std::bad_alloc if storage cannot be acquired.
          * @details Keep the once-per-slab allocation path out of timer and I/O enqueue sites.
          */
-        ACE_NOINLINE void grow() {
+        static ACE_NOINLINE slab* grow() {
             []<typename toolkit_t = slab_mempool_testing::debug_tools> {
                 if constexpr (is_debug) {
                     if (toolkit_t::_slab_growth_hook)
                         toolkit_t::_slab_growth_hook(false);
                 }
             }();
-            auto slab_owner = std::make_unique<q_node<T>[]>(CHUNK_SIZE);
-            q_node<T>* slab = slab_owner.get();
+            auto storage = std::make_unique<slab>();
             []<typename toolkit_t = slab_mempool_testing::debug_tools> {
                 if constexpr (is_debug) {
                     if (toolkit_t::_slab_growth_hook)
                         toolkit_t::_slab_growth_hook(true);
                 }
             }();
-            slabs.push_back(slab);
-
-            for (size_t i = 0; i < CHUNK_SIZE - 1; ++i) {
-                slab[i].next = &slab[i + 1];
-            }
-            slab[CHUNK_SIZE - 1].next = nullptr;
-
-            if (!free_head) {
-                free_head = slab;
-                free_tail = &slab[CHUNK_SIZE - 1];
-            } else {
-                free_tail->next = slab;
-                free_tail = &slab[CHUNK_SIZE - 1];
-            }
-            (void)slab_owner.release();
+            return storage.release();
         }
 
     public:
@@ -144,20 +148,34 @@ namespace ace::core::tools {
 
         /// @brief Return all slab storage after queues and detached nodes stop using it.
         ~slab_mempool() {
-            for (auto* s : slabs) delete[] s;
+            while (first) {
+                auto* old = std::exchange(first, first->next);
+                delete old;
+            }
         }
 
         /**
          * @brief Reuse a free node, allocating a slab only when existing capacity is exhausted.
          * @return A cleared node ready for use.
-         * @throws std::bad_alloc if slab allocation or ownership registration fails.
+         * @throws std::bad_alloc if slab allocation fails.
          * The pool remains usable after failure.
          */
         q_node<T>* alloc() {
-            if (!free_head) grow();
-            q_node<T>* node = free_head;
-            free_head = node->next;
-            if (!free_head) free_tail = nullptr;
+            q_node<T>* node;
+            if (free_head) {
+                node = free_head;
+                free_head = node->next;
+            } else {
+                if (cursor == CHUNK_SIZE) {
+                    auto*& next = current ? current->next : first;
+                    if (not next) next = grow();
+                    current = next;
+                    cursor = 0;
+                }
+                node = &current->nodes[cursor++];
+            }
+            node->source = this;
+            ++live;
             node->prev = node->next = nullptr;
             node->owning_queue = nullptr;
             return node;
@@ -165,16 +183,22 @@ namespace ace::core::tools {
 
         /**
          * @brief Make an unused node available to later enqueues without another allocation.
-         * @param node Node to release.
+         * @param node Detached node whose payload has already been destroyed.
+         * @details Charge the return to the original pool. A caller-supplied
+         * node has no slab storage for the queue to reclaim.
          */
         void free(q_node<T>* node) noexcept {
             node->prev = node->next = nullptr;
             node->owning_queue = nullptr;
-            if (!free_head) {
-                free_head = free_tail = node;
-            } else {
-                free_tail->next = node;
-                free_tail = node;
+            auto* pool = node->source;
+            if (not pool) return;
+            if (pool->free_head) pool->free_tail->next = node;
+            else pool->free_head = node;
+            pool->free_tail = node;
+            if (--pool->live == 0) {
+                pool->current = pool->first;
+                pool->cursor = 0;
+                pool->free_head = nullptr;
             }
         }
     };
@@ -306,8 +330,10 @@ namespace ace::core::tools {
 
         /**
          * @brief Appends an already-constructed node.
-         * @param node Node to take ownership of.
+         * @param node Detached node whose payload ownership is transferred.
          * @return Pointer to the enqueued node.
+         * @warning The original pool or caller-provided storage must outlive
+         * the node's use here. Removal returns storage to its original owner.
          */
         q_node<T>* enqueue(q_node<T>&& node) noexcept {
             node.owning_queue = this;

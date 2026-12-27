@@ -65,10 +65,15 @@ Programs still need the ACE and Nukes include paths and must link `liburing`.
 Meson's `ace_dep` supplies those requirements. Enabling `ace_entry` also builds a
 small static library that provides the optional weak `main()` entry point.
 
-Dynamic Nukes queue nodes used by ACE use a thread-safe, process-wide new/delete
-backend. Nodes can be released after the allocating thread exits, including
-during static queue teardown. This storage is separate from ACE's thread-local
-coroutine and I/O arenas.
+ACE uses a thread-safe, process-wide new/delete resource for dynamic Nukes
+queues. Task queues allocate reusable pages from this resource. A task may
+move to another runner and finish after the allocating thread exits. Once
+all tasks on the pages have returned, the next batch reuses the slots in
+page order regardless of the previous completion order. This storage is
+separate from ACE's thread-local coroutine and I/O arenas.
+
+Rebuild all translation units together when upgrading. The internal layouts
+of task queues, runners and slab nodes have changed.
 
 ### `io_uring` Availability
 
@@ -695,8 +700,10 @@ simplest choice when closure lifetime would otherwise be difficult to see.
   keeps node self-removal O(1). The source remains empty and reusable; the shared
   slab pool must outlive both queues and their nodes.
 - Destroying a queue destroys its remaining payloads and returns their nodes to
-  the shared pool in O(N). Nodes detached by `unlink()` or `pop()` belong to the
-  caller and must be transferred to another queue or explicitly released.
+  their original pools in O(N). The caller must transfer nodes detached by
+  `unlink()` or `pop()` to another queue or explicitly release them. The
+  allocating pool must outlive the node even after a transfer. For a node
+  supplied directly by the caller, the caller retains the storage.
 - Await eager operations such as `recv_buf()` even though they start before the
   await.
 - Cancellation is part of coroutine and router lifetime management; do not let

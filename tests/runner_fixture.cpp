@@ -1,9 +1,13 @@
+#include <algorithm>
+#include <array>
+#include <barrier>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <poll.h>
 #include <sys/timerfd.h>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -13,7 +17,16 @@
 #include <ace/core/runner.h>
 #include <ace/futures/channel.h>
 #include <ace/futures/get_runner.h>
+#include <ace/futures/reattach.h>
 #include <ace/futures/timeout.h>
+#include <nukes/dynamic/mpmc_freelist.h>
+#include <nukes/dynamic/roaming_mpsc_queue.h>
+
+// Naming the underlying nodes early must preserve the types accepted by existing routers.
+static_assert(std::is_same_v<ace::omni_node, ace::core::tools::omniptr<
+    ace::runner_pool_t::node_t, ace::insert_pool_t::node_t>>);
+static_assert(std::is_same_v<ace::runner_pool_t, nukes::dynamic::reg_queue<ace::task>>);
+static_assert(std::is_same_v<ace::insert_pool_t, nukes::dynamic::mpsc_queue<ace::task>>);
 
 struct runner_fixture : ::testing::Test {
     static ace::task dummy_task() {
@@ -810,6 +823,285 @@ TEST_F(runner_fixture, destruction_releases_all_queued_tasks) {
     }
 }
 
+// The destination may complete a whole batch after the allocating runner and thread have exited.
+TEST_F(runner_fixture, migrated_nodes_outlive_source_runner) {
+    const auto baseline = ace::core::nukes_node_arena::outstanding_bytes();
+    {
+        ace::core::runner target;
+        std::vector<int> completed(1025);
+        auto migrate = [](ace::core::runner* destination, int& count) -> ace::task {
+            co_await ace::reattach(destination);
+            ++count;
+        };
+        std::thread producer([&] {
+            ace::core::runner source;
+            for (auto& count : completed) source.attach(migrate(&target, count));
+            while (source.run()) {}
+            EXPECT_TRUE(source.quiescent());
+        });
+        producer.join();
+        ASSERT_EQ(completed.size(), target.load());
+        // Submitting new work must not recycle a transferred node that has yet to run.
+        target.attach(dummy_task());
+        while (target.run()) {}
+        EXPECT_TRUE(target.quiescent());
+        for (auto count : completed) ASSERT_EQ(1, count);
+    }
+    EXPECT_EQ(baseline, ace::core::nukes_node_arena::outstanding_bytes());
+}
+
+// Each release runs arbitrary frame cleanup outside the pool gate, before reusing its slot.
+TEST_F(runner_fixture, frame_destruction_can_attach_another_task) {
+    struct callback {
+        ace::core::runner& owner;
+        std::vector<int>& order;
+        ~callback() { owner.attach(record_marker(order, 2)); }
+    };
+    auto hold = [](std::unique_ptr<callback> value) -> ace::task {
+        value->order.push_back(1);
+        co_return;
+    };
+    std::vector<int> order;
+    ace::core::runner owner;
+    owner.attach(hold(std::make_unique<callback>(owner, order)));
+    while (owner.run()) {}
+    EXPECT_EQ((std::vector<int>{1, 2}), order);
+    EXPECT_TRUE(owner.quiescent());
+}
+
+// A failed first page leaves the insertion dummy, task ownership and runner load intact.
+TEST_F(runner_fixture, failed_task_page_allocation_can_retry) {
+    for (bool front : {false, true}) {
+        ace::core::runner owner;
+        std::vector<int> order;
+        auto task = record_marker(order, 1);
+        ace::core::nukes_node_arena::fail_next_node_for_testing();
+        if (front) EXPECT_THROW(owner.attach_front(std::move(task)), std::bad_alloc);
+        else EXPECT_THROW(owner.attach(std::move(task)), std::bad_alloc);
+        ASSERT_TRUE(task.is_exist());
+        EXPECT_TRUE(owner.quiescent());
+        owner.attach(std::move(task));
+        while (owner.run()) {}
+        EXPECT_EQ((std::vector<int>{1}), order);
+    }
+}
+
+// Parking and moving a queue must keep the original allocation alive until its last task retires.
+TEST_F(runner_fixture, roaming_queue_releases_foreign_task_storage) {
+    const auto baseline = ace::core::nukes_node_arena::outstanding_bytes();
+    int destroyed = 0;
+    struct token { int& total; ~token() { ++total; } };
+    auto hold = [](std::unique_ptr<token>) -> ace::task { co_return; };
+    {
+        nukes::dynamic::roaming_mpsc_queue<ace::task> waiters;
+        {
+            ace::insert_pool_t source;
+            for (int i = 0; i < 513; ++i) {
+                ASSERT_TRUE(source.push(hold(std::make_unique<token>(destroyed))));
+                auto* node = source.pop_node();
+                ASSERT_NE(nullptr, node);
+                waiters.push_node(node);
+            }
+        }
+        EXPECT_EQ(0, destroyed);
+        nukes::dynamic::roaming_mpsc_queue<ace::task> moved(std::move(waiters));
+        ace::task next;
+        ASSERT_TRUE(moved.pop(next));
+        // Popping transfers the coroutine to the caller, even after its source pool retires.
+        EXPECT_EQ(0, destroyed);
+    }
+    EXPECT_EQ(513, destroyed);
+    EXPECT_EQ(baseline, ace::core::nukes_node_arena::outstanding_bytes());
+}
+
+// Ordinary, concurrent and roaming queues may return task nodes on each other's behalf.
+TEST_F(runner_fixture, task_freelists_share_ownership_and_preserve_raw_payload) {
+    using node = ace::insert_pool_t::node_t;
+    using pool = ace::insert_pool_t::mempool_t;
+    const auto baseline = ace::core::nukes_node_arena::outstanding_bytes();
+    {
+        pool source;
+        EXPECT_TRUE(source.empty());
+        node* first = nullptr;
+        ASSERT_TRUE(source.capture(first));
+        std::vector<int> order;
+        first->_data = record_marker(order, 7);
+        node* saved = nullptr;
+        ASSERT_TRUE(source.capture(saved));
+        first->_next.store(saved);
+        ASSERT_TRUE(source.raw_release(first));
+        EXPECT_FALSE(source.empty());
+        pool target(std::move(source));
+        node* restored = nullptr;
+        ASSERT_TRUE(target.capture(restored));
+        EXPECT_EQ(first, restored);
+        EXPECT_EQ(saved, restored->_next.load());
+        ASSERT_TRUE(restored->_data.is_exist());
+        restored->_data.awake();
+        EXPECT_EQ((std::vector<int>{7}), order);
+        EXPECT_TRUE(target.empty());
+        // Returning the first slot while a page is live must not rewind the latter.
+        ASSERT_TRUE(target.release(restored));
+        ASSERT_TRUE(target.capture(restored));
+        EXPECT_NE(saved, restored);
+        EXPECT_FALSE(restored->_data.is_exist());
+        ASSERT_TRUE(target.release(restored));
+        ASSERT_TRUE(target.release(saved));
+        EXPECT_EQ(nullptr, saved);
+        EXPECT_FALSE(target.release(saved));
+        EXPECT_FALSE(target.raw_release(nullptr));
+        ASSERT_TRUE(source.capture(restored));
+        ASSERT_TRUE(source.release(restored));
+        source = std::move(target);
+        ASSERT_TRUE(source.capture(restored));
+        restored->_data = dummy_task();
+        ace::runner_pool_t local{};
+        local.push_node(ace::omni_node(restored));
+        ace::task value;
+        ASSERT_TRUE(local.pop(value));
+        EXPECT_TRUE(value.is_exist());
+        ASSERT_TRUE(local.push(std::move(value)));
+        node* returned = ace::omni_node(local.pop_node());
+        nukes::dynamic::mpmc_freelist<node> receiver;
+        ASSERT_TRUE(receiver.release(returned));
+        EXPECT_EQ(nullptr, returned);
+    }
+    EXPECT_EQ(baseline, ace::core::nukes_node_arena::outstanding_bytes());
+}
+
+// A raw return keeps its live task and allocation even if the original pool disappears first.
+TEST_F(runner_fixture, foreign_raw_task_survives_source_retirement) {
+    using node = ace::insert_pool_t::node_t;
+    using pool = ace::insert_pool_t::mempool_t;
+    const auto baseline = ace::core::nukes_node_arena::outstanding_bytes();
+    int destroyed = 0;
+    struct token { int& total; ~token() { ++total; } };
+    auto hold = [](std::unique_ptr<token>) -> ace::task { co_return; };
+    {
+        pool receiver;
+        node* first = nullptr;
+        node* second = nullptr;
+        {
+            pool source;
+            ASSERT_TRUE(source.capture(first));
+            ASSERT_TRUE(source.capture(second));
+            first->_data = hold(std::make_unique<token>(destroyed));
+            second->_data = hold(std::make_unique<token>(destroyed));
+            second->_next.store(first);
+            ASSERT_TRUE(receiver.raw_release(first));
+            ASSERT_TRUE(receiver.raw_release(second));
+        }
+        EXPECT_EQ(0, destroyed);
+        node* live = nullptr;
+        ASSERT_TRUE(receiver.capture(live));
+        ASSERT_EQ(second, live);
+        EXPECT_EQ(first, live->_next.load());
+        ASSERT_TRUE(receiver.release(live));
+        EXPECT_EQ(1, destroyed);
+        // The other task is still resident in receiver and must retire with it.
+    }
+    EXPECT_EQ(2, destroyed);
+    EXPECT_EQ(baseline, ace::core::nukes_node_arena::outstanding_bytes());
+}
+
+// Local raw returns preserve the regular link and coroutine across the original pool's teardown.
+TEST_F(runner_fixture, regular_raw_task_retains_original_node) {
+    using node = ace::runner_pool_t::node_t;
+    using pool = ace::runner_pool_t::mempool_t;
+    const auto baseline = ace::core::nukes_node_arena::outstanding_bytes();
+    {
+        std::vector<int> order;
+        pool destination;
+        node* first = nullptr;
+        node* second = nullptr;
+        {
+            pool source;
+            ASSERT_TRUE(source.capture(first));
+            ASSERT_TRUE(source.capture(second));
+            second->_data = record_marker(order, 9);
+            second->_next = first;
+            ASSERT_TRUE(destination.raw_release(second));
+        }
+        node* live = nullptr;
+        ASSERT_TRUE(destination.capture(live));
+        ASSERT_EQ(second, live);
+        // The raw list needs its own link so the original regular node stays intact.
+        EXPECT_EQ(first, live->_next);
+        live->_data.awake();
+        EXPECT_EQ((std::vector<int>{9}), order);
+        EXPECT_TRUE(destination.release(first));
+        EXPECT_TRUE(destination.release(live));
+    }
+    EXPECT_EQ(baseline, ace::core::nukes_node_arena::outstanding_bytes());
+}
+
+// Concurrent first captures and page growth cannot issue the same slot to two producers.
+TEST_F(runner_fixture, concurrent_task_pages_preserve_exclusive_leases) {
+    using node = ace::insert_pool_t::node_t;
+    constexpr std::size_t participants = 4;
+    const auto baseline = ace::core::nukes_node_arena::outstanding_bytes();
+    {
+        ace::insert_pool_t::mempool_t pool;
+        std::array<std::array<node*, 513>, participants> leases{};
+        std::barrier sync(participants);
+        std::array<std::thread, participants> producers;
+        for (std::size_t i = 0; i < participants; ++i) {
+            producers[i] = std::thread([&, i] {
+                sync.arrive_and_wait();
+                for (auto& ptr : leases[i]) EXPECT_TRUE(pool.capture(ptr));
+                sync.arrive_and_wait();
+                if (i == 0) {
+                    std::vector<node*> addresses;
+                    for (auto& batch : leases)
+                        addresses.insert(addresses.end(), batch.begin(), batch.end());
+                    std::sort(addresses.begin(), addresses.end(), std::less<node*>{});
+                    EXPECT_EQ(addresses.end(), std::adjacent_find(addresses.begin(), addresses.end()));
+                }
+                // Let a different thread return each batch after the exclusive-lease check.
+                sync.arrive_and_wait();
+                for (auto& ptr : leases[(i + 1) % participants]) EXPECT_TRUE(pool.release(ptr));
+            });
+        }
+        for (auto& thread : producers) thread.join();
+        EXPECT_FALSE(pool.empty());
+    }
+    EXPECT_EQ(baseline, ace::core::nukes_node_arena::outstanding_bytes());
+}
+
+// Returning an entire batch may overlap another producer's first page allocation.
+TEST_F(runner_fixture, last_returns_overlap_new_task_captures) {
+    using node = ace::insert_pool_t::node_t;
+    using pool = ace::insert_pool_t::mempool_t;
+    const auto baseline = ace::core::nukes_node_arena::outstanding_bytes();
+    {
+        std::barrier phase(2);
+        pool origin;
+        std::array<node*, 257> outgoing{};
+        std::array<node*, 513> incoming{};
+        std::thread consumer([&] {
+            pool foreign;
+            for (int round = 0; round < 32; ++round) {
+                phase.arrive_and_wait();
+                for (auto*& ptr : outgoing) EXPECT_TRUE(foreign.release(ptr));
+                phase.arrive_and_wait();
+            }
+        });
+        for (int round = 0; round < 32; ++round) {
+            origin = pool{};
+            for (auto*& ptr : outgoing) EXPECT_TRUE(origin.capture(ptr));
+            phase.arrive_and_wait();
+            for (auto*& ptr : incoming) EXPECT_TRUE(origin.capture(ptr));
+            phase.arrive_and_wait();
+            // Partial reuse and new pages must produce one distinct lease for each capture.
+            std::sort(incoming.begin(), incoming.end(), std::less<node*>{});
+            EXPECT_EQ(incoming.end(), std::adjacent_find(incoming.begin(), incoming.end()));
+            for (auto*& ptr : incoming) EXPECT_TRUE(origin.release(ptr));
+        }
+        consumer.join();
+    }
+    EXPECT_EQ(baseline, ace::core::nukes_node_arena::outstanding_bytes());
+}
+
 // Invalid task objects fail before their empty coroutine handles are dereferenced.
 TEST_F(runner_fixture, idle_attachment_is_rejected) {
     ace::core::runner runner;
@@ -913,6 +1205,44 @@ struct wheel_tasks {
         while (not owner.quiescent()) owner.run();
     }
 };
+}
+
+// Mixed expiry must not dictate the task and timer storage order of the next cancel batch.
+TEST_F(runner_fixture, wheel_mixed_expiry_restores_batch_locality) {
+    using namespace std::chrono_literals;
+    wheel_tasks tasks;
+    ace::services::hierarchical_time_wheel wheel(1ms, 16);
+    const auto start = wheel.current_time() + 1min;
+    constexpr int count = 2048;
+    std::vector<void*> first_tasks, next_tasks;
+    std::vector<ace::services::timer_node*> first_timers, next_timers;
+    for (int i = 0; i < count; ++i) {
+        auto node = tasks.park(i);
+        first_tasks.push_back(node.operator->());
+        first_timers.push_back(wheel.subscribe_at(node, start + (i * 13 % 16) * 1ms));
+    }
+    // Completing a deadline group at a time forces a known non-sequential return order.
+    for (int phase = 0; phase < 16; ++phase) {
+        EXPECT_EQ(count / 16, wheel.advance(start + phase * 1ms));
+        tasks.drain();
+    }
+    ASSERT_TRUE(wheel.empty());
+    ASSERT_EQ(count, tasks.order.size());
+    ASSERT_NE(1, tasks.order[1]);
+    tasks.order.clear();
+    for (int i = 0; i < count; ++i) {
+        auto node = tasks.park(i);
+        next_tasks.push_back(node.operator->());
+        next_timers.push_back(wheel.subscribe_at(node, start + 1min));
+    }
+    for (auto* timer : next_timers) wheel.detach(timer);
+    tasks.drain();
+    EXPECT_TRUE(wheel.empty());
+    ASSERT_EQ(count, tasks.order.size());
+    for (int i = 0; i < count; ++i) ASSERT_EQ(i, tasks.order[i]);
+    // Address order is deterministic. A latency threshold would instead measure host load.
+    EXPECT_EQ(first_tasks, next_tasks);
+    EXPECT_EQ(first_timers, next_timers);
 }
 
 // A single jump over a wheel wrap must use the hand at the cascade, not the old hand.

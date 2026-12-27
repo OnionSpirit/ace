@@ -5,7 +5,7 @@
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения
 > router_slot и перехода backup на локальный guard. В обычной конфигурации с ASan
-> с поддержкой `--wrap` зарегистрировано 715 проверок ACE, в том числе 704 GTest. Остальные
+> с поддержкой `--wrap` зарегистрировано 730 проверок ACE, в том числе 719 GTest. Остальные
 > проверяют обнаружение тестов, запуск с санитайзерами, анализ бенчмарков,
 > доступность LSan и контракты сборки. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
@@ -1155,9 +1155,9 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/io_hanged_fixture.cpp` | `io_hanged_fixture` | 5 |
 | `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 14 |
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
-| `tests/queue_fixture.cpp` | `queue_fixture` | 20 |
+| `tests/queue_fixture.cpp` | `queue_fixture` | 25 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 21 |
-| `tests/runner_fixture.cpp` | `runner_fixture` | 47 |
+| `tests/runner_fixture.cpp` | `runner_fixture` | 57 |
 | `tests/service_fixture.cpp` | `service_fixture` | 10 |
 | `tests/signal_fixture.cpp` | `signal_fixture` | 7 |
 | `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 14 |
@@ -1168,17 +1168,33 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **704** |
+| **Итого: 40 файлов** | | **719** |
 
-С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **715 проверок ACE**.
-Помимо 704 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
+Порядок выдачи памяти после смешанной нагрузки проверяется без порога
+по времени. В `runner_fixture.wheel_mixed_expiry_restores_batch_locality`
+2048 задач завершаются группами по 16 разным срокам. Следующая партия
+должна получить те же адреса узлов задач и таймеров в исходном порядке.
+После снятия всех регистраций проверяются однократная доставка и порядок.
+Скорость этой операции измеряет `bm_pair_timer_churn`.
+
+Остальные проверки пула задач покрывают выход потока и уничтожение
+первого раннера до завершения миграции, повторную постановку из деструктора,
+отказ выделения страницы и повторную попытку, перенос очереди ожидающих,
+живое значение при `raw_release` для обоих представлений узла. Параллельные
+захваты и возвраты проверяют уникальность выданных адресов. В
+`queue_fixture` проверяются возврат двух блоков в перемешанном порядке,
+отказ выделения третьего, удержание отсоединённого узла, перенос между
+пулами, хранение у вызывающей стороны и выделение из деструктора.
+
+С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **730 проверок ACE**.
+Помимо 719 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
 `kernel.storage_contract`, `buffer.conversion_contract`, `discover_tests.unit`,
 `sanitized_test_runner.unit`, `benchmarks.comparison`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`,
 `testing_toolkit.release` и `ace_tests.lsan_capability`. Если под ptrace
 недоступен LSan, последняя проверка получает статус SKIP. В автоматическом
 режиме остальные проверки в таком окружении выполняются с `detect_leaks=0`.
-Профиль TSan содержит 714 проверок и не проверяет доступность LSan.
+Профиль TSan содержит 729 проверок и не проверяет доступность LSan.
 Опция `ace_entry=true` добавляет семь проверок запуска приложения.
 
 `timer.wait_contract` собирается при поддержке линкером `--wrap`, иначе в

@@ -432,11 +432,20 @@ namespace ace::services {
          * @details Level k is indexed by the corresponding group of bits in
          * the absolute tick number. This accounts for every lower wheel's
          * phase, including when one poll crosses several round boundaries.
+         * A deadline in the current revolution needs only the base hand and
+         * slot mask. The default millisecond tick also needs no unit conversion.
          */
         time_slot& bucket(duration_t remaining) noexcept {
-            const auto ticks = static_cast<std::size_t>(std::max(remaining, duration_t::zero()) / _tick_duration);
-            const auto bits = std::countr_zero(_slot_count);
-            const auto level = (std::bit_width(ticks | std::size_t{1}) - 1) / bits;
+            const auto delay = std::max(remaining, duration_t::zero());
+            const auto ticks = static_cast<std::size_t>(
+                _tick_duration == duration_t{1} ? delay.count() : delay / _tick_duration);
+            if (ticks < _slot_count) {
+                auto& base = _time_wheels[0];
+                return base._slots[(base._hand + ticks) & (_slot_count - 1)];
+            }
+            const auto bits = static_cast<unsigned>(std::countr_zero(_slot_count));
+            const auto top = static_cast<unsigned>(std::bit_width(ticks) - 1);
+            const auto level = top / bits;
             const auto index = (_time_wheels[0]._hand + ticks) >> (level * bits);
             return _time_wheels[level]._slots[index & (_slot_count - 1)];
         }

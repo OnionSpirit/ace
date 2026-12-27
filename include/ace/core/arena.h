@@ -654,8 +654,9 @@ namespace ace::core {
      * @brief Thread-safe storage backend for Nukes queue nodes.
      *
      * @details Dynamic Nukes queues can be static and therefore outlive a
-     * thread-local @c arena. Each node uses the process new/delete resource,
-     * so storage remains independent of thread and static destruction order.
+     * thread-local @c arena. Individual nodes and the reusable pages of
+     * task queues use the process new/delete resource so they can be released
+     * even after the allocating thread has exited.
      */
     class nukes_node_arena : public nukes_node_arena_testing::debug_tools {
     public:

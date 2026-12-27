@@ -14,6 +14,12 @@
 
 namespace tool = ace::core::tools;
 
+namespace {
+// A storage owner fits beside the three queue links, before an over-aligned payload.
+struct alignas(64) aligned_payload { std::byte bytes[64]; };
+static_assert(sizeof(tool::q_node<aligned_payload>) == 128);
+}
+
 struct queue_fixture : ::testing::Test {
     struct test_payload {
         int value;
@@ -63,6 +69,90 @@ TEST_F(queue_fixture, slab_mempool_alloc_free) {
     _mempool.free(again);
 }
 
+// A complete drain must restore slab order even when queues return nodes in a permutation.
+TEST_F(queue_fixture, full_drain_restores_slab_order) {
+    tool::queue<test_payload> other(_mempool);
+    std::vector<tool::q_node<test_payload>*> first;
+    for (int i = 0; i < 2048; ++i)
+        first.push_back((i % 2 ? other : _queue).enqueue(test_payload{i}));
+    // The odd stride visits every slot once and crosses both slab and queue boundaries.
+    for (unsigned i = 0; i < first.size(); ++i)
+        ASSERT_TRUE(first[(i * 197 + 31) % first.size()]->remove());
+    ASSERT_TRUE(other.empty());
+    ASSERT_TRUE(_queue.empty());
+
+    {
+        const slab_failure_scope no_growth{slab_failure_scope::allocation};
+        for (auto* node : first)
+            ASSERT_EQ(node, _queue.enqueue(test_payload{7}));
+        EXPECT_THROW(_queue.enqueue(test_payload{8}), std::bad_alloc);
+    }
+    // The failed third growth must not reset either existing slab.
+    auto* extra = other.enqueue(test_payload{9});
+    for (auto* node : first) ASSERT_NE(extra, node);
+    for (std::size_t i = 0; i < first.size(); ++i) ASSERT_EQ(7, _queue.dequeue().value);
+    EXPECT_EQ(9, other.dequeue().value);
+}
+
+// Detached nodes remain reserved across queue drains, partial reuse and failed growth.
+TEST_F(queue_fixture, detached_node_holds_slab_until_returned) {
+    auto* held = _queue.enqueue(test_payload{42});
+    auto&& detached = _queue.pop();
+    ASSERT_EQ(held, &detached);
+    tool::queue<test_payload> other(_mempool);
+    for (int i = 0; i < 1023; ++i) {
+        auto* next = other.enqueue(test_payload{i});
+        ASSERT_NE(held, next);
+        if (i % 3 == 0) {
+            ASSERT_TRUE(next->remove());
+            ASSERT_NE(held, _queue.enqueue(test_payload{i}));
+        }
+    }
+    {
+        const slab_failure_scope failure{slab_failure_scope::registration};
+        EXPECT_THROW(_queue.enqueue(test_payload{0}), std::bad_alloc);
+    }
+    while (not other.empty()) other.dequeue();
+    while (not _queue.empty()) _queue.dequeue();
+    // Neither another queue's last release nor the failed registration may free the lease.
+    ASSERT_NE(held, _queue.enqueue(test_payload{9}));
+    EXPECT_EQ(9, _queue.dequeue().value);
+    EXPECT_EQ(42, detached.data()->value);
+    other.enqueue(std::move(detached));
+    EXPECT_EQ(42, other.dequeue().value);
+    EXPECT_EQ(held, other.enqueue(test_payload{11}));
+}
+
+// Transferring a detached node cannot release the destination pool's still-live first slot.
+TEST_F(queue_fixture, transferred_node_returns_to_original_slab) {
+    tool::slab_mempool<test_payload> pool;
+    tool::queue<test_payload> destination(pool);
+    auto* live = destination.enqueue(test_payload{17});
+    auto* transferred = _queue.enqueue(test_payload{23});
+    destination.enqueue(_queue.pop());
+    ASSERT_TRUE(transferred->remove());
+    // Recover the source slot while the other pool still has its own live node.
+    EXPECT_EQ(transferred, _queue.enqueue(test_payload{29}));
+    auto* another = pool.alloc();
+    ASSERT_NE(live, another);
+    pool.free(another);
+    destination.enqueue(test_payload{31});
+    EXPECT_EQ(17, destination.dequeue().value);
+    EXPECT_EQ(31, destination.dequeue().value);
+    EXPECT_EQ(29, _queue.dequeue().value);
+}
+
+// An externally supplied node lends its storage without joining the receiver's slab.
+TEST_F(queue_fixture, supplied_node_keeps_caller_owned_storage) {
+    tool::q_node<test_payload> standalone;
+    standalone.construct(test_payload{19});
+    _queue.enqueue(std::move(standalone));
+    EXPECT_EQ(19, _queue.dequeue().value);
+    EXPECT_FALSE(standalone.remove());
+    // A caller can destroy this storage as soon as the queue has removed its payload.
+    EXPECT_NE(&standalone, _queue.enqueue(test_payload{23}));
+}
+
 // Verifies that allocation grows beyond the initial 1024-node slab.
 TEST_F(queue_fixture, slab_mempool_grow) {
     std::vector<tool::q_node<test_payload>*> nodes;
@@ -73,6 +163,31 @@ TEST_F(queue_fixture, slab_mempool_grow) {
     }
     for (auto* node : nodes)
         _mempool.free(node);
+}
+
+// A payload destructor can allocate from the same pool without reusing its own live node.
+TEST_F(queue_fixture, last_destructor_can_reserve_another_slot) {
+    struct reserve {
+        tool::slab_mempool<reserve>* pool;
+        tool::q_node<reserve>** acquired;
+
+        reserve(tool::slab_mempool<reserve>& source, tool::q_node<reserve>*& next)
+            : pool(&source), acquired(&next) {}
+        reserve(reserve&& other) noexcept
+            : pool(std::exchange(other.pool, nullptr)), acquired(other.acquired) {}
+        ~reserve() { if (pool) *acquired = pool->alloc(); }
+    };
+    tool::slab_mempool<reserve> pool;
+    tool::queue<reserve> active(pool);
+    tool::q_node<reserve>* acquired = nullptr;
+    auto* original = active.enqueue(reserve{pool, acquired});
+    ASSERT_TRUE(original->remove());
+    ASSERT_NE(nullptr, acquired);
+    EXPECT_NE(original, acquired);
+    pool.free(acquired);
+    auto* first = pool.alloc();
+    EXPECT_EQ(original, first);
+    pool.free(first);
 }
 
 // Verifies that destroying a used local pool completes safely.

@@ -146,8 +146,13 @@ namespace ace::core {
         typedef nukes::dynamic::reg_queue<async<>>                             runner_pool_t;
         /// @brief Queue type used for cross-thread task insertion from other runners.
         typedef nukes::dynamic::mpsc_queue<async<>>                            insert_pool_t;
-        /// @brief Transfers a node from either the local or cross-thread task queue.
-        typedef tools::omniptr<runner_pool_t::node_t, insert_pool_t::node_t>   omni_node;
+        /**
+         * @brief Transfer a node from either the local or cross-thread task queue.
+         * @details Name the node types directly so the queues need no storage
+         * policy until the task payload and its allocator are both complete.
+         */
+        using omni_node = tools::omniptr<nukes::detail::nodes::dyn_reg_node<async<>>,
+            nukes::detail::nodes::dyn_node<async<>>>;
         /// @brief Carries runner affinity before and after the task is bound to a queue.
         typedef tools::omniptr<runner, runner_pool_t>                          omni_runner;
         /// @brief Abstract router interface for this async type.
@@ -256,7 +261,9 @@ namespace ace::core {
         ACE_NOINLINE void release_owner() noexcept {
             auto& promise = _coroutine.promise();
             const auto state = promise.status();
-            if (state != e_finished) [[unlikely]]
+            // A cancellation request has already marked the frame. Its
+            // waiters, active router and owner reference still need retiring.
+            if (state != e_finished and state != e_canceled) [[unlikely]]
                 retire_unfinished(state);
             if constexpr (is_spawnable_rule<promise_rule_t>) {
                 if (promise._waiters) [[unlikely]]
@@ -762,8 +769,7 @@ namespace ace {
     typedef std::suspend_always suspend;
 }
 
-// NOTE: raider — an interface proxy for a task that enables multiple-wait,
-// pre-captures the future object's resource so it can be quickly returned
-// to the object on cancellation
+// A direct async.h include must see the same task node lifetime rules as a runner.
+#include "ace/core/task_nodes.h"
 
 #endif // ACE_ASYNC_H

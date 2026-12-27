@@ -90,8 +90,8 @@ namespace ace::core {
      *
      * @details Owns three task queues:
      *  - @c _pool — single-thread queue for local tasks (fast path).
-     *  - @c _insert_pool — MPSC queue for cross-thread inserts. Nukes owns the
-     *    queue-local reclamation protocol, so producers need no runner-wide gate.
+     *  - @c _insert_pool — MPSC queue for cross-thread inserts. Its task
+     *    storage has a separate gate so publishers never lock the whole runner.
      *  - @c _service_pool — queue for low-priority polling tasks (service routines).
      *
      * Publishes the number of runnable or currently executing nodes through
@@ -414,7 +414,7 @@ namespace ace::core {
 
         friend class dispatcher; // Drain queues before the runner vector starts destruction.
 
-        /// @brief Retire every runnable node through its insertion-node pool.
+        /// @brief Return queued tasks to their original pools before shutdown destroys the runners.
         void discard_queued_tasks() noexcept;
 
         /// @brief Invalidate a dispatcher idle snapshot when a runner becomes busy or idle.
@@ -478,10 +478,10 @@ namespace ace::core {
         /// @brief Removes one node after it leaves the runnable state.
         void release_runnable() noexcept;
 
-        /// @brief Captures one insertion node without racing the SPMC freelist consumer path.
+        /// @brief Reserve a task node that stays valid across runner and waiter queue transfers.
         [[nodiscard]] insert_node_ptr capture_insert_node() noexcept;
 
-        /// @brief Pops one insertion node while excluding concurrent freelist capture/release.
+        /// @brief Take the next published node without blocking concurrent storage reclamation.
         [[nodiscard]] insert_node_ptr pop_insert_node() noexcept;
 
         /**
@@ -494,7 +494,7 @@ namespace ace::core {
          */
         [[nodiscard]] bool push_insert_node(insert_node_ptr node) noexcept;
 
-        /// @brief Returns one completed node to the insertion freelist safely.
+        /// @brief Destroy the payload before returning its slot to the allocating pool.
         void release_insert_node(insert_node_ptr node) noexcept;
 
         /**

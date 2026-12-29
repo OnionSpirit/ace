@@ -34,6 +34,7 @@
 #include <thread>
 #include <poll.h>
 #include <sched.h>
+#include <sys/prctl.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -184,7 +185,9 @@ namespace ace::core {
          * @brief Shorten the requested sleep to the nearest service deadline.
          * @param rounds Consecutive polling rounds, updated in place.
          * @param local Current runner with at least one queued polling service.
-         * @details A lone clock can be interrupted by new work. Other polling
+         * @details A lone clock can be interrupted by new work. A private futex
+         * avoids programming the kernel timer for intermediate waits. Reserve
+         * the precise timer for the final approach to the deadline. Other polling
          * services retain their normal yield and exponential backoff policy.
          * A failed kernel timer falls back to the same bounded sleep. Actual
          * wakeup time also depends on operating system scheduling.
@@ -363,12 +366,30 @@ inline void ace::core::dispatcher::polling_backoff(std::uint32_t& rounds, runner
         return;
     }
 
-    const auto left = std::min<clock::duration>(delay, until - clock::now());
+    const auto remaining = until - clock::now();
+    const auto left = std::min<clock::duration>(delay, remaining);
     if (left <= clock::duration::zero()) return;
 
+    using state = runner::wait_state;
+    auto& wait = local._waiting;
+    // Leave half a backoff interval for the precise wait. Futex timeouts inherit
+    // thread slack, which user code may change between polls. Query the full
+    // kernel value and keep the descriptor path for errors or larger slack.
+    // Registration precedes the load check, just as on the descriptor path.
+    if (lone_clock and remaining >= delay + delay / 2
+        and static_cast<unsigned long>(::syscall(SYS_prctl, PR_GET_TIMERSLACK, 0, 0, 0, 0))
+            <= static_cast<unsigned long>(delay.count() * 500)) {
+        const timespec limit{0, static_cast<long>(delay.count() * 1000)};
+        wait.alarm.store(state::waiting, std::memory_order_seq_cst);
+        const bool idle = local._runnable_load.load(std::memory_order_seq_cst) == 1;
+        const auto result = idle ? ::syscall(SYS_futex, &wait.alarm, FUTEX_WAIT_PRIVATE,
+                                             state::waiting, &limit, nullptr, 0) : 0;
+        wait.alarm.store(state::idle, std::memory_order_seq_cst);
+        if (result == 0 or errno == EAGAIN or errno == EINTR or errno == ETIMEDOUT) return;
+        // A platform that rejects private waits can still use the descriptor.
+    }
     // A monotonic timerfd avoids coalescing short sleeps with unrelated
     // timers. Never change the caller's thread-wide timer slack.
-    auto& wait = local._waiting;
     if (wait.timer < 0)
         wait.timer = ::timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(left).count();
@@ -382,7 +403,7 @@ inline void ace::core::dispatcher::polling_backoff(std::uint32_t& rounds, runner
         // an external task and publishing its node to the insertion queue.
         const bool idle = not lone_clock or local._runnable_load.load(std::memory_order_seq_cst) == 1;
         const int result = idle ? ::ppoll(&event, 1, &request.it_value, nullptr) : 0;
-        if (lone_clock) wait.alarm.store(-1, std::memory_order_seq_cst);
+        if (lone_clock) wait.alarm.store(state::idle, std::memory_order_seq_cst);
         if (result == 0 or (result > 0 and (event.revents & POLLIN) != 0)
             or (result < 0 and errno == EINTR)) return;
     }

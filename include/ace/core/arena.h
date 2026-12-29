@@ -27,9 +27,10 @@
 /// The owner reserves references in batches and reuses locally returned
 /// references. Each foreign return drops exactly one reference after publishing
 /// the chunk or its size. Retirement drops the unused balance and the owner pin.
-/// One locally returned chunk per small size class (up to 64 bytes total)
-/// and one larger pool chunk retain their references until reuse, replacement
-/// or thread exit. Up to 16 displaced chunks of at most 512 bytes each can
+/// Each small size class (up to 64 bytes total) keeps up to 128 local
+/// returns for the next burst. The four lists retain at most 20 KiB per
+/// owner, including headers. Larger chunks share a separate entry.
+/// Up to 16 displaced chunks of at most 512 bytes each can
 /// be reused in LIFO order as nested frames. When full, the cache evicts the
 /// oldest predecessor. Reuse observes the same limit and drain cadence as a
 /// fresh allocation and never includes transient chunks.
@@ -66,8 +67,8 @@ namespace ace::core {
     /// @brief Prefix that routes deallocation to the allocating arena.
     struct chunk_header {
         union {
-            extern_release* _release { nullptr }; ///< Owner while allocated or cached.
-            chunk_header* _next; ///< Intrusive link after a foreign pooled return.
+            extern_release* _release { nullptr }; ///< Owner while allocated or cached as a larger frame.
+            chunk_header* _next; ///< Link in a local small bin or a foreign return stack.
         };
         std::size_t _size { 0 }; ///< Aligned total bytes, with kTransientFlag for malloc storage.
     };
@@ -195,8 +196,11 @@ namespace ace::core {
         /// @brief Bit 63 of the header size field marks a transient (malloc-served) chunk.
         static constexpr std::size_t kTransientFlag = std::size_t{1} << 63;
 
-        /// @brief Lazily creates owner-thread storage that outstanding chunks may pin past thread exit.
-        ACE_INLINE static arena& get_instance() {
+        /**
+         * @brief Share one TLS initialization check across frame, router and buffer allocations.
+         * @return The calling thread's arena, pinned past thread exit by outstanding chunks.
+         */
+        ACE_NOINLINE static arena& get_instance() {
             /** @brief Retires the arena at thread exit while outstanding chunks retain storage. */
             struct owner {
                 arena* _instance;
@@ -234,7 +238,12 @@ namespace ace::core {
                 auto& cached = cache_slot(total);
                 if (cached != nullptr and cached->_size == total) [[likely]] {
                     auto* chunk = cached;
-                    cached = total > kSmallCacheLimit and _frame_count != 0 ? pop_frame() : nullptr;
+                    if (total <= kSmallCacheLimit) {
+                        cached = chunk->_next;
+                        --_small_count[total / kAlignment];
+                        // A later foreign return needs the owner, even for the last entry.
+                        chunk->_release = &_extern_release;
+                    } else cached = _frame_count != 0 ? pop_frame() : nullptr;
                     // Restart the payload lifetime while keeping the header and its owner reference.
                     ::new (static_cast<void*>(chunk + 1)) std::byte[total - kHeaderSize];
                     _occupied += total;
@@ -331,11 +340,15 @@ namespace ace::core {
                 }
                 auto& cached = cache_slot(size);
                 if (size <= kSmallCacheLimit) {
-                    // Each small bin holds exactly one aligned size. A burst of
-                    // router returns can evict the previous chunk without reading
-                    // its header or touching the separate stack of larger frames.
-                    if (auto* previous = std::exchange(cached, chunk)) {
-                        _small_pool.deallocate(previous, size);
+                    // A burst of router cancellations reuses these pins on the next batch.
+                    // Overflow goes straight to PMR without touching the previous chunk.
+                    auto& count = _small_count[size / kAlignment];
+                    if (count < kSmallCacheDepth) {
+                        chunk->_next = cached;
+                        cached = chunk;
+                        ++count;
+                    } else {
+                        _small_pool.deallocate(chunk, size);
                         ++_spare_pins;
                     }
                     maybe_drain(false);
@@ -395,10 +408,12 @@ namespace ace::core {
                 ++_spare_pins;
             }
             for (auto& cached : _cached) {
-                if (not cached) continue;
-                _small_pool.deallocate(cached, cached->_size);
-                cached = nullptr;
-                ++_spare_pins;
+                while (cached) {
+                    auto* chunk = cached;
+                    cached = chunk->_size <= kSmallCacheLimit ? chunk->_next : nullptr;
+                    _small_pool.deallocate(chunk, chunk->_size);
+                    ++_spare_pins;
+                }
             }
             unpin(_extern_release, std::exchange(_spare_pins, 0) + 1);
         }
@@ -445,7 +460,7 @@ namespace ace::core {
          * @return @c true when the limit is reached and the fallback is enabled.
          * @throws std::bad_alloc when the limit is reached and the fallback is disabled.
          */
-        [[nodiscard]] ACE_NOINLINE bool breach_required(std::size_t requested) {
+        [[nodiscard]] ACE_INLINE bool breach_required(std::size_t requested) {
             const auto limit = arena_limit();
             if (requested <= limit and _occupied <= limit - requested) return false;
             if (cfg::g_config._breach_memory_limit) {
@@ -469,7 +484,7 @@ namespace ace::core {
          * takes exactly one pin because retirement will not run a second time.
          * @throws std::bad_alloc if the allocation fails.
          */
-        [[nodiscard]] ACE_NOINLINE chunk_header* new_chunk(std::size_t total, bool transient) {
+        [[nodiscard]] ACE_INLINE chunk_header* new_chunk(std::size_t total, bool transient) {
             void* mem = nullptr;
             if (transient) {
                 mem = std::malloc(total);
@@ -629,6 +644,8 @@ namespace ace::core {
 
         extern_release _extern_release;                                 ///< Cross-thread release state.
         static constexpr std::size_t kSmallCacheLimit = 64;
+        static constexpr std::size_t kSmallCacheDepth = 128; ///< Bound the largest bin to 8 KiB per owner.
+        unsigned char _small_count[kSmallCacheLimit / kAlignment + 1] {}; ///< Entry zero belongs to larger frames.
         chunk_header* _cached[kSmallCacheLimit / kAlignment + 1] {}; ///< Free chunks excluded from occupancy.
 
         /// @brief Select a local exact-size entry, sharing entry zero for larger frames.

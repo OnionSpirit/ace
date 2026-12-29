@@ -32,6 +32,8 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <utility>
@@ -140,7 +142,11 @@ namespace ace::core {
             bool timer_burst : 1 {}; ///< Owner saw a batch of expirations in this round.
             bool external_backlog : 1 {}; ///< The last external turn left work in both queues.
             int timer = -1; ///< Owner-only monotonic timer, allocated lazily for deadline sleeps.
-            std::atomic_int alarm {-1}; ///< Borrowed timer descriptor published only during an interruptible wait.
+            static constexpr int idle = -1; ///< No interruptible wait registered.
+            static constexpr int waiting = -2; ///< Expected futex word before a coarse wait.
+            static constexpr int notified = -3; ///< Publication arrived before or during a coarse wait.
+            std::atomic_int alarm {idle}; ///< Wait state or the borrowed timer descriptor for a precise sleep.
+            static_assert(sizeof(alarm) == 4 and alignof(std::atomic_int) >= 4 and std::atomic_int::is_always_lock_free);
 
             /// @brief Keep the timer with this runner object across queue moves and close it after all publishers stop.
             ~wait_state() { if (timer >= 0) ::close(timer); }
@@ -317,7 +323,7 @@ namespace ace::core {
          * @brief Consume one runnable task so another queue can be serviced between pulls.
          * @return @b true if task was processed, @b false otherwise
          */
-        bool yank() noexcept;
+        bool yank() noexcept { return pull() or yank_service(); }
 
         /**
          * @brief Poll one service task to make progress on outstanding operations.
@@ -430,6 +436,12 @@ namespace ace::core {
     private:
 
         /**
+         * @brief Try ordinary work separately so a round can stop after its first idle clock poll.
+         * @return True when a local or incoming task was processed.
+         */
+        bool pull() noexcept;
+
+        /**
          * @brief Bind and publish a new task without treating its first dispatch as a wakeup.
          * @details Both priorities validate the task once, preserve its router
          * and release the captured node if carrier construction or publication fails.
@@ -474,14 +486,22 @@ namespace ace::core {
 
         /**
          * @brief Interrupt a timed sleep only after the runner can consume the new task.
-         * @param fd Borrowed descriptor kept open until publishers have stopped.
+         * @param alarm Registered coarse wait or descriptor kept open until publishers stop.
          * @details A zero delay would disarm timerfd. A stale notice can only
          * prompt another poll, since the wheel checks every deadline. If the
          * syscall fails, the bounded poll still returns on its own.
          */
-        static ACE_COLD ACE_NOINLINE void wake_timer(int fd) noexcept {
+        ACE_COLD ACE_NOINLINE void wake_timer(int alarm) noexcept {
+            if (alarm < 0) {
+                // Retain a wake before FUTEX_WAIT. Always wake as well: another
+                // publisher may have changed the word but not yet made its syscall.
+                int waiting = wait_state::waiting;
+                _waiting.alarm.compare_exchange_strong(waiting, wait_state::notified);
+                (void)::syscall(SYS_futex, &_waiting.alarm, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+                return;
+            }
             const itimerspec now{{}, {0, 1}};
-            (void)::timerfd_settime(fd, 0, &now, nullptr);
+            (void)::timerfd_settime(alarm, 0, &now, nullptr);
         }
 
         /**
@@ -778,9 +798,9 @@ namespace ace::core {
 
 
     inline bool runner::push_insert_node(insert_node_ptr node) noexcept {
-        const int fd = _waiting.alarm.load(std::memory_order_seq_cst);
+        const int alarm = _waiting.alarm.load(std::memory_order_seq_cst);
         const bool published = _insert_pool.push_node(node);
-        if (fd >= 0 and published) [[unlikely]] wake_timer(fd);
+        if (alarm != wait_state::idle and published) [[unlikely]] wake_timer(alarm);
         return published;
     }
 
@@ -915,15 +935,13 @@ namespace ace::core {
     }
 
 
-    inline bool runner::yank() noexcept {
+    inline bool runner::pull() noexcept {
         using namespace nukes::detail::nodes;
 
         promise_lifecycle touch_result = e_executed;
         omni_node task_unit = fetch_task_node();
 
-        // NOTE: If can not pull task
-        if (not task_unit) [[unlikely]]
-            return yank_service();
+        if (not task_unit) [[unlikely]] return false;
 
         // NOTE: Prefetching next task frame
         if (const auto head = _pool.inspect_head()) [[likely]]
@@ -1053,7 +1071,14 @@ namespace ace::core {
         _waiting.external_backlog = false;
         int i = 0;
         current_runner_ptr = this;
-        for (constexpr int yank_limit = 128; i < yank_limit and yank(); ++i) {
+        for (constexpr int yank_limit = 128; i < yank_limit; ++i) {
+            if (not pull()) {
+                if (not yank_service()) break;
+                if (detail::poll_until != std::chrono::steady_clock::time_point::max() and load() == 1) {
+                    ++i; // Count the poll so the return path does not immediately repeat it.
+                    break;
+                }
+            }
             if (i % interval == interval - 1) {
                 // Repeatedly resuming a lone clock here would spend the rest
                 // of the round sampling the same interval before backing off.

@@ -11,8 +11,11 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <thread>
+#include <unistd.h>
 
 #include <ace/ace.h>
 #include <ace/futures/timeout.h>
@@ -41,7 +44,7 @@ observations* active = nullptr; ///< Borrowed until the run drains and every hel
 /** @brief Stop immediately with the case name so a failed contract remains useful outside GTest. */
 void require(bool condition, const char* message) {
     if (condition) return;
-    std::fprintf(stderr, "%s failed: %s\n", active->name, message);
+    std::fprintf(stderr, "%s failed: %s\n", active ? active->name : "timer slack", message);
     std::abort();
 }
 
@@ -181,4 +184,14 @@ int main() {
     check(scenario::before_wait, "publication before wait registration");
     check(scenario::after_check, "publication after final load check");
     check(scenario::invalid_event, "invalid poll event");
+    // A long inherited timer slack must not coalesce the entire 3 ms wait.
+    // Require the precise descriptor path without imposing a wall-time threshold.
+    // The libc prctl wrapper returns int, but the inherited value can be wider.
+    const long saved = ::syscall(SYS_prctl, PR_GET_TIMERSLACK, 0, 0, 0, 0);
+    require(saved >= 0, "could not read timer slack");
+    constexpr unsigned long slack = 50'000'000;
+    require(::prctl(PR_SET_TIMERSLACK, slack) == 0, "could not set timer slack");
+    check(scenario::normal, "large timer slack");
+    require(::prctl(PR_GET_TIMERSLACK) == slack, "dispatcher changed timer slack");
+    require(::prctl(PR_SET_TIMERSLACK, static_cast<unsigned long>(saved)) == 0, "could not restore timer slack");
 }

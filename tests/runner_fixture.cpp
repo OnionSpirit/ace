@@ -1,13 +1,17 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <cerrno>
 #include <chrono>
 #include <functional>
+#include <linux/futex.h>
 #include <memory>
 #include <poll.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -589,6 +593,52 @@ TEST_F(runner_fixture, yank_polling_and_yank_service) {
     EXPECT_TRUE(owner.quiescent());
 }
 
+// A lone service with a deadline needs one poll per round, even on an empty task queue.
+TEST_F(runner_fixture, run_yields_after_lone_deadline_poll) {
+    ace::core::runner owner;
+    int polls = 0;
+    auto service = [&]() -> ace::task {
+        co_await ace::futures::polling(true);
+        co_await ace::suspend{};
+        for (int i = 0; i < 2; ++i) {
+            ++polls;
+            ace::core::detail::poll_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            co_await ace::suspend{};
+        }
+    };
+    owner.attach(service());
+    ASSERT_TRUE(owner.yank());
+    const auto previous = ace::core::detail::poll_until;
+    EXPECT_TRUE(owner.run());
+    EXPECT_EQ(1, polls);
+    // An explicit step must still resume a service despite its earlier hint.
+    EXPECT_TRUE(owner.yank());
+    EXPECT_EQ(2, polls);
+    EXPECT_TRUE(owner.yank_service());
+    ace::core::detail::poll_until = previous;
+    EXPECT_TRUE(owner.quiescent());
+}
+
+// A service that publishes work must let the round consume it before using the deadline hint.
+TEST_F(runner_fixture, deadline_poll_preserves_ready_work) {
+    ace::core::runner owner;
+    std::vector<int> order;
+    const auto previous = ace::core::detail::poll_until;
+    auto service = [&]() -> ace::task {
+        co_await ace::futures::polling(true);
+        co_await ace::suspend{};
+        owner.attach(record_marker(order, 1));
+        ace::core::detail::poll_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        co_await ace::suspend{};
+        order.push_back(2);
+    };
+    owner.attach(service());
+    EXPECT_TRUE(owner.run());
+    ace::core::detail::poll_until = previous;
+    EXPECT_EQ((std::vector<int>{1, 2}), order);
+    EXPECT_TRUE(owner.quiescent());
+}
+
 // Empty probes return null both before and after consuming an external insertion.
 TEST_F(runner_fixture, fetch_task_node_empty) {
     ace::core::runner owner;
@@ -656,6 +706,46 @@ TEST_F(runner_fixture, external_task_interrupts_clock_wait) {
     wait.alarm.store(-1);
     stop = true;
     while (not owner.quiescent()) owner.run();
+}
+
+// Publication between the last idle check and a coarse wait must invalidate the expected value.
+TEST_F(runner_fixture, external_task_interrupts_coarse_wait) {
+    ace::core::runner owner;
+    std::vector<int> order;
+    auto& alarm = owner._waiting.alarm;
+    using state = ace::core::runner::wait_state;
+    alarm.store(state::waiting);
+    std::thread([&] { owner.attach(record_marker(order, 1)); }).join();
+    // The kernel must see a changed word even when no waiter existed at wake time.
+    EXPECT_EQ(state::notified, alarm.load());
+    std::thread([&] { owner.attach(record_marker(order, 2)); }).join();
+    EXPECT_EQ(state::notified, alarm.exchange(state::idle));
+    while (not owner.quiescent()) owner.run();
+    EXPECT_EQ((std::vector<int>{1, 2}), order);
+}
+
+// An external publication must also wake a thread already sleeping on the registered word.
+TEST_F(runner_fixture, coarse_wait_wakes_on_publication) {
+    using state = ace::core::runner::wait_state;
+    ace::core::runner owner;
+    auto& alarm = owner._waiting.alarm;
+    alarm.store(state::waiting);
+    std::thread sender([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        owner.attach(dummy_task());
+    });
+    const timespec watchdog{2, 0};
+    long result;
+    do {
+        result = ::syscall(SYS_futex, &alarm, FUTEX_WAIT_PRIVATE, state::waiting, &watchdog, nullptr, 0);
+    } while (result == -1 and errno == EINTR);
+    // A publisher that ran before the syscall leaves a retained wake instead.
+    const auto error = errno;
+    sender.join();
+    EXPECT_TRUE(result == 0 or (result == -1 and error == EAGAIN));
+    EXPECT_EQ(state::notified, alarm.exchange(state::idle));
+    EXPECT_TRUE(owner.yank());
+    EXPECT_TRUE(owner.quiescent());
 }
 
 // A stalled reattachment must not prevent a later publisher from waking the sleeping owner.

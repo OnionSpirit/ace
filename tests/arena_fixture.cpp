@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <array>
 #include <barrier>
@@ -717,8 +718,37 @@ TEST_F(arena_fixture, last_local_chunk_obeys_updated_limit) {
     });
 }
 
-// Each small bin keeps its last return even when adjacent size classes evict their own chunks.
-TEST_F(arena_fixture, small_bins_keep_exact_size_and_release_evictions) {
+// Small bursts reuse the exact-size stack and restore ownership before a foreign return.
+TEST_F(arena_fixture, small_burst_reuses_chunks_before_foreign_return) {
+    ace::cfg::g_config._max_allocation_size = 0;
+    const auto baseline = ace::core::arena::live_system_chunks.load();
+    on_fresh_arena([] {
+        auto& owner = ace::core::arena::get_instance();
+        std::array<void*, 129> blocks{};
+        for (auto& block : blocks) block = owner.allocate(48);
+        for (auto* block : blocks) owner.deallocate(block, 48);
+        EXPECT_EQ(0u, owner.stats().in_use_bytes);
+
+        // The extra return must go to PMR without displacing any of the 128 cached blocks.
+        std::array<void*, 128> reused{};
+        for (std::size_t i = 0; i < reused.size(); ++i)
+            reused[i] = owner.allocate(48);
+        EXPECT_TRUE(std::equal(reused.begin(), reused.end(), blocks.rbegin() + 1));
+        EXPECT_EQ(128u * 64, owner.stats().in_use_bytes);
+        std::thread([&] {
+            auto& other = ace::core::arena::get_instance();
+            for (auto* p : reused) other.deallocate(p, 48);
+        }).join();
+        // With no memory limit the next allocation drains every foreign return.
+        auto* p = owner.allocate(1);
+        EXPECT_EQ(32u, owner.stats().in_use_bytes);
+        owner.deallocate(p, 1);
+    });
+    EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
+}
+
+// Each small bin keeps its last return independently of adjacent size classes.
+TEST_F(arena_fixture, small_bins_keep_exact_size) {
     ace::cfg::g_config._max_allocation_size = 0;
     const auto baseline = ace::core::arena::live_system_chunks.load();
     on_fresh_arena([] {
@@ -740,7 +770,7 @@ TEST_F(arena_fixture, small_bins_keep_exact_size_and_release_evictions) {
             owner.deallocate(p, 0);
         }
     });
-    // Both cached and evicted storage must release their lifetime references at thread exit.
+    // Every bin must release its lifetime references at thread exit.
     EXPECT_EQ(baseline, ace::core::arena::live_system_chunks.load());
 }
 
@@ -790,6 +820,10 @@ TEST_F(arena_fixture, cached_chunk_and_concurrent_foreign_releases) {
             std::array<void*, 151> cached {};
             for (auto& frame : cached) frame = arena.allocate(304);
             for (auto* frame : cached) arena.deallocate(frame, 304);
+            // Retire a full small bin as well as the larger frame ring while
+            // foreign threads may still be returning outstanding allocations.
+            for (auto& block : cached) block = arena.allocate(48);
+            for (auto* block : cached) arena.deallocate(block, 48);
             ready.set_value({transferred, transient, retained});
         });
         auto chunks = incoming.get();

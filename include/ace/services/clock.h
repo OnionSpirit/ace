@@ -886,14 +886,20 @@ namespace ace::services {
                 return false;
             }
             auto next = wheel.current_time() + wheel._next_check;
-            // A single record in the following slot has no earlier neighbour.
-            // Sleep once to its phase instead of waking at the slot boundary
-            // just to discover the remaining fraction. A cascade can leave
-            // this slot empty, in which case the boundary is still required.
+            // A lone timer in the next slot can sleep straight to its phase.
+            // Otherwise look ahead at most two empty ticks to distinguish an
+            // intermediate wait from the final one. Never skip a wrap: a
+            // cascade can fill slot zero even if it is currently empty.
             if (wheel._next_check == duration_t{1} and wheel._timer_count == 1) {
                 auto& base = wheel._time_wheels.front();
-                auto& slot = base._slots[(base._hand + 1) & (base._slot_count - 1)];
+                const auto index = (base._hand + 1) & (base._slot_count - 1);
+                auto& slot = base._slots[index];
                 if (auto* timer = slot._timers.first()) next += timer->data()->_fraction;
+                else if (index != 0) {
+                    next += duration_t{1};
+                    if (index + 1 < base._slot_count and base._slots[index + 1]._timers.empty())
+                        next += duration_t{1};
+                }
             }
             core::detail::poll_until = next;
             return true;

@@ -531,11 +531,13 @@ This helps due tasks catch up during a stream of new registrations. Each
 queue retains its own ordering rules. Tasks in different queues have no
 guaranteed order relative to one another.
 
-On Linux a runner lazily opens one monotonic `timerfd` for timed sleeps.
-It reuses the descriptor until the runner is destroyed. When the clock is
-the only service, submitting work can wake the runner before the next tick.
+On Linux, when the clock is the only service, submitting work can wake
+the runner before the next tick. For intermediate waits it can sleep on
+a private futex if the thread's timer slack leaves time for a precise
+wake. Near the deadline, or when that check fails, the runner uses a
+monotonic `timerfd` opened on demand and reused until runner destruction.
 If the kernel timer is unavailable, the dispatcher falls back to bounded
-sleeps. Neither path changes the application's timer slack.
+sleeps. ACE leaves the application's timer slack unchanged.
 
 If clock startup or timer insertion fails, the exception is delivered by
 `co_await timeout(...)` or `co_await expire(...)` inside the waiting coroutine.

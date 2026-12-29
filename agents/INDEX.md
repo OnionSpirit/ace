@@ -1116,20 +1116,22 @@ TLS в `noexcept`-операциях I/O обходится без выделе�
 ## Тесты, сборка и coverage
 
 В сборке с `-Dbenchmarks=true` исходный набор `ace_benchmarks` дополнен
-тремя целями. В `ace_pairs` входят 20 конфигураций прикладных нагрузок.
+четырьмя целями. В `ace_pairs` входят 20 конфигураций прикладных нагрузок.
 В `ace_probes` ещё 10 конфигураций для копирования буфера, публикации в
 канал, постановки задач, переходов между прогретыми раннерами и опоздания
 таймеров. В `ace_timers` добавлены 20 конфигураций для партий до 1 048 576
 таймеров, их отмены и поступления внешних задач во время ожидания.
+В `ace_workloads` входят 22 конфигурации TCP, чтения файлов, обработки сообщений,
+агрегации ответов, переводов между счетами и ожидания с дедлайном.
 Все цели ACE работают без Boost. При `-Dasio_benchmarks=true` для
-`ace_pairs` и `ace_timers` собираются парные сценарии Asio.
+`ace_pairs`, `ace_workloads` и `ace_timers` собираются парные сценарии Asio.
 Команды, методика и ограничения сравнения приведены в
 [руководстве](../benchmarks/README.md).
 
 
 ### Текущая карта
 
-Test executable собирается из `tests/main.cpp`, `tests/environment.h` и **40
+Test executable собирается из `tests/main.cpp`, `tests/environment.h` и **41
 fixture source files**:
 
 ```text
@@ -1153,14 +1155,14 @@ runner_fixture.cpp             service_fixture.cpp
 signal_fixture.cpp
 socket_echo_fixture.cpp        spawn_extra_fixture.cpp
 spawn_fixture.cpp              timer_fixture.cpp
-testing_toolkit_fixture.cpp
+testing_toolkit_fixture.cpp    workload_fixture.cpp
 yield_fixture.cpp
 ```
 
 Fixture classes и helper coroutine functions объявляются в
 `tests/environment.h`; каждый fixture source содержит относящиеся к нему
 `TEST`/`TEST_F`. Общие fault-injection scopes находятся в
-`tests/allocation_failure.h`. Всего [666 тестов Google Test](TESTING.md#карта-fixture-классов-итоговая).
+`tests/allocation_failure.h`. Всего [737 тестов Google Test](TESTING.md#карта-fixture-классов-итоговая).
 Meson регистрирует каждый GTest отдельным процессом с точным `--gtest_filter`.
 
 Помимо source GTests, стандартная конфигурация регистрирует tooling tests:
@@ -1204,8 +1206,9 @@ dependencies дополнительно используются shuffle/repeate
 ### Benchmarks
 
 Опция `-Dbenchmarks=true` включает `ace_benchmarks`, `ace_pairs`,
-`ace_probes` и `ace_timers`. Установка `-Dasio_benchmarks=true` добавляет
-парные `asio_pairs` и `asio_timers`, а также явно собираемую цель `asio_uring_pairs`.
+`ace_probes`, `ace_workloads` и `ace_timers`. Установка `-Dasio_benchmarks=true` добавляет
+парные `asio_pairs`, `asio_workloads` и `asio_timers`. Явно собираемые цели
+`asio_uring_pairs` и `asio_uring_workloads` позволяют отдельно сравнивать I/O на io_uring.
 Актуальные scenarios, baseline protocol и inventory находятся в
 `BENCHMARKS.md`; benchmark не заменяет correctness test.
 

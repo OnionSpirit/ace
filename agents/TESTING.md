@@ -5,7 +5,7 @@
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения
 > router_slot и перехода backup на локальный guard. В обычной конфигурации с ASan
-> с поддержкой `--wrap` зарегистрированы 739 проверок ACE, в том числе 728 GTest. Остальные
+> с поддержкой `--wrap` зарегистрированы 748 проверок ACE, в том числе 737 GTest. Остальные
 > проверяют обнаружение тестов, запуск с санитайзерами, анализ бенчмарков,
 > доступность LSan и контракты сборки. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
@@ -1142,7 +1142,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 
 | Fixture source | Fixture | GTests |
 |----------------|---------|-------:|
-| `tests/arena_fixture.cpp` | `arena_fixture` | 33 |
+| `tests/arena_fixture.cpp` | `arena_fixture` | 34 |
 | `tests/backup_fixture.cpp` | `backup_fixture` | 22 |
 | `tests/base_fixture.cpp` | `base_fixture` | 26 |
 | `tests/channel_extra_fixture.cpp` | `channel_extra_fixture` | 30 |
@@ -1171,18 +1171,19 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
 | `tests/queue_fixture.cpp` | `queue_fixture` | 25 |
 | `tests/router_slot_fixture.cpp` | `router_slot_fixture` | 21 |
-| `tests/runner_fixture.cpp` | `runner_fixture` | 60 |
+| `tests/runner_fixture.cpp` | `runner_fixture` | 64 |
 | `tests/service_fixture.cpp` | `service_fixture` | 10 |
 | `tests/signal_fixture.cpp` | `signal_fixture` | 7 |
 | `tests/socket_echo_fixture.cpp` | `socket_echo_fixture` | 14 |
 | `tests/spawn_extra_fixture.cpp` | `spawn_extra_fixture` | 13 |
 | `tests/spawn_fixture.cpp` | `spawn_fixture` | 15 |
 | `tests/timer_fixture.cpp` | `timer_fixture` | 39 |
+| `tests/workload_fixture.cpp` | `workload_fixture` | 4 |
 | `tests/yield_fixture.cpp` | `yield_fixture` | 11 |
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 40 файлов** | | **728** |
+| **Итого: 41 файл** | | **737** |
 
 Порядок выдачи памяти после смешанной нагрузки проверяется без порога
 по времени. В `runner_fixture.wheel_mixed_expiry_restores_batch_locality`
@@ -1200,15 +1201,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 отказ выделения третьего, удержание отсоединённого узла, перенос между
 пулами, хранение у вызывающей стороны и выделение из деструктора.
 
-С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **739 проверок ACE**.
-Помимо 728 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
+С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **748 проверок ACE**.
+Помимо 737 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
 `kernel.storage_contract`, `buffer.conversion_contract`, `discover_tests.unit`,
 `sanitized_test_runner.unit`, `benchmarks.comparison`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`,
 `testing_toolkit.release` и `ace_tests.lsan_capability`. Если под ptrace
 недоступен LSan, последняя проверка получает статус SKIP. В автоматическом
 режиме остальные проверки в таком окружении выполняются с `detect_leaks=0`.
-Профиль TSan содержит 738 проверок. Проверка доступности LSan в него не входит.
+Профиль TSan содержит 747 проверок. Проверка доступности LSan в него не входит.
 Опция `ace_entry=true` добавляет семь проверок запуска приложения.
 
 `timer.wait_contract` собирается при поддержке линкером `--wrap`, иначе в
@@ -1334,14 +1335,14 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 
 ### Индексация split tests
 
-Тесты и fixture-specific helpers расположены в 40 файлах
+Тесты и fixture-specific helpers расположены в 41 файле
 `tests/*_fixture.cpp`; точные counts приведены в карте выше. Source discovery:
 
 ```bash
 python3 discover_tests.py discover tests/*_fixture.cpp
 ```
 
-Команда возвращает 614 уникальных имён GTest. Meson выполняет эту же
+Команда возвращает 737 уникальных имён GTest. Meson выполняет эту же
 команду при setup, регистрирует каждый name отдельным `--gtest_filter`, а
 `ace_tests.discovery_consistency` через `verify` подтверждает совпадение списка
 source declarations с `ace_tests --gtest_list_tests`.
@@ -2598,3 +2599,29 @@ ace_tests --gtest_filter='queue_fixture.full_drain_restores_slab_order:queue_fix
 `meson test --no-rebuild timer.wait_contract --repeat 5 -j1`.
 В `python3 -B benchmarks/test_compare.py`
 прошли все 13 тестов.
+
+## Проверка прикладных нагрузок, 2026-12-30
+
+Четыре проверки `tests/workload_fixture.cpp` не требуют Boost. Они проверяют
+работу протокола с фрагментами по 3 и 5 байт, переход через границу сегментов,
+короткие чтения файла, искажение заголовка и тела, преждевременный EOF,
+перестановку всех блоков при разных глубинах, точность гистограммы и отказ
+от неполного набора наблюдений. В `benchmarks/test_compare.py` добавлены
+проверки пропускной способности, перцентилей и счётчиков всех восьми сценариев.
+
+- `python3 -B benchmarks/test_compare.py` прошёл 15/15.
+- GCC 16.2.1 с ASan, UBSan, LSan и `ace_entry=true`, команда
+  `meson test --no-rebuild -C /tmp/ace-post75/gcc --suite ace --print-errorlogs -j6`
+  прошла 755/755. В том же каталоге `ace_tests --gtest_shuffle --gtest_random_seed=3012`
+  через `sanitized_test_runner.py` прошёл 737/737.
+- Три новые цели под GCC с ASan, UBSan и LSan прошли по два повтора
+  `--benchmark_min_time=1x` для 22, 22 и 14 конфигураций. В release-сборке
+  Clang 23.1.7 прошёл один повтор всех 58 конфигураций. JSON проверены
+  функцией `compare.observations`.
+- Отдельная проверка с заполненным каналом Asio ёмкости 1 воспроизвела
+  оставшуюся отправку после `close()`. С `cancel()` перед закрытием
+  обработчик получил ошибку и цикл завершился. В диагностических копиях
+  `transactions_asio.cpp` исключение до установки проигрывающего таймера
+  в каждом из режимов `deadline` привело к ожидаемому отказу от измерения.
+  Эти проверки с инъекцией ошибок проводились отдельно от основного набора.
+- Doxygen с выводом в отдельный каталог завершился без предупреждений.

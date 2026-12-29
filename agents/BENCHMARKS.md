@@ -18,7 +18,7 @@
 
 ```bash
 meson setup build-bench -Dbenchmarks=true
-ninja -C build-bench ace_benchmarks ace_pairs ace_probes ace_timers
+ninja -C build-bench ace_benchmarks ace_pairs ace_probes ace_timers ace_workloads
 meson test --benchmark --no-rebuild -C build-bench
 ```
 
@@ -26,13 +26,13 @@ meson test --benchmark --no-rebuild -C build-bench
 
 ```bash
 meson setup build-bench --reconfigure -Dbenchmarks=true
-ninja -C build-bench ace_benchmarks ace_pairs ace_probes ace_timers
+ninja -C build-bench ace_benchmarks ace_pairs ace_probes ace_timers ace_workloads
 meson test --benchmark --no-rebuild -C build-bench
 ```
 
 Бенчмарки используют Google Benchmark. Опция `-Dbenchmarks=true` добавляет
 wrap-зависимость `google-benchmark` и цели `ace_benchmarks`, `ace_pairs`,
-`ace_probes`, `ace_timers`. Каждая собирается как
+`ace_probes`, `ace_timers`, `ace_workloads`. Каждая собирается как
 release-путь: `debug=false`, `optimization=3` и `b_ndebug=true`; поэтому
 `is_debug == false`. `benchmarks/environment.h` содержит compile-time проверку
 этого контракта.
@@ -69,13 +69,17 @@ release-путь: `debug=false`, `optimization=3` и `b_ndebug=true`; поэто
 | `benchmarks/probes.cpp` | `bm_clone_prepared`, `bm_pending_send`, `bm_schedule_submit/1,4,8,16,64`, `bm_reattach_hops` и `bm_timer_lateness/1,128`. |
 | `benchmarks/timers.h`, `timers_{ace,asio}.cpp` | 7 партий с одинаковой задержкой, 6 с разбросом сроков и 6 с отменой всех таймеров. Верхняя граница составляет 1 048 576 ожиданий. Каждое ожидание проверяется по ID. |
 | `benchmarks/timer_post.h`, `timers_{ace,asio}.cpp` | Время от внешней публикации до входа в корутину при активном таймере. |
+| `benchmarks/io_{ace,asio}.cpp`, `rpc.h`, `storage.h`, `workloads.h` | 10 конфигураций TCP с проверкой каждой записи и 4 варианта чтения файла по смещению. |
+| `benchmarks/flow.h`, `flow_{ace,asio}.cpp` | 2 ёмкости конвейера и 2 варианта агрегации ответов. |
+| `benchmarks/transactions.h`, `transactions_{ace,asio}.cpp` | 2 степени конкуренции за счета и 2 исхода запроса с дедлайном. |
+| `benchmarks/latency.h` | Гистограмма времени каждой завершённой операции и проверка числа наблюдений. |
 | `benchmarks/compare.py`, `test_compare.py` | Парные процессы, проверка симметрии объёма работы, отчёт и тесты анализатора. |
 
 Полный список новых пар, команды и результаты приведены в
 [сопоставлении с Boost.Asio](../benchmarks/README.md). При включении
-`benchmarks` все три дополнительные цели ACE входят в обычный пул Meson.
-Он содержит 161 конфигурацию ACE. При `-Dasio_benchmarks=true` Meson
-также запускает 40 конфигураций Asio. Вариант Asio с io_uring проверяется
+`benchmarks` все четыре дополнительные цели ACE входят в обычный пул Meson.
+Он содержит 183 конфигурации ACE. При `-Dasio_benchmarks=true` Meson
+также запускает 62 конфигурации Asio. Вариант Asio с io_uring проверяется
 отдельно.
 Сравнивайте размер `ace_benchmarks` без изменения состава сценариев.
 
@@ -3352,3 +3356,40 @@ CPU 0–11, по 10 наблюдений на сторону. Таймеры н�
 сторону, все три глубины быстрее у ACE в обеих сериях. Все шесть
 программ Meson прошли 201 конфигурацию. Исходные JSON парных измерений
 проверены через `observations`, `combine` и повторное построение отчётов.
+
+## Прикладные пары ACE и Boost.Asio, 2026-12-30
+
+Набор `ace_workloads` выполняет 22 конфигурации восьми прикладных операций.
+Сборка библиотеки соответствует `0be2e04`. Исполнение на Ryzen 5 7500F,
+Linux 7.3.8, GCC 16.2.1, C++23, O3, NDEBUG, Google Benchmark 1.8.4,
+Boost 1.92.0 и Asio 1.38.2. Один runner либо один поток `io_context`.
+Для файлов в epoll добавлен один worker для последовательных `pread`.
+Временный файл размером 8 МиБ находится на tmpfs. Обе стороны TCP работают
+через localhost в одном процессе.
+
+```bash
+meson setup build-bench --reconfigure -Dbenchmarks=true -Dasio_benchmarks=true
+ninja -C build-bench ace_workloads asio_workloads asio_uring_workloads
+taskset -c 2,3 python3 -B benchmarks/compare.py --ace build-bench/ace_workloads \
+  --asio build-bench/asio_workloads --filter '^bm_pair_' \
+  --min-time 0.08 --repetitions 4 --rounds 2 --out /tmp/ace-usecases/results/epoll
+taskset -c 2,3 python3 -B benchmarks/compare.py --ace build-bench/ace_workloads \
+  --asio build-bench/asio_uring_workloads --filter '^bm_pair_(rpc|file_read)' \
+  --min-time 0.08 --repetitions 4 --rounds 2 --out /tmp/ace-usecases/results/uring
+```
+
+[Результаты всех 36 сравнений](../benchmarks/README.md#результаты-прикладных-нагрузок)
+содержат по 16 наблюдений на сторону из четырёх процессов. Скрипт повторно
+проверил исходные JSON, контрольные суммы исполняемых файлов и обе таблицы.
+Среди 22 конфигураций с Asio по умолчанию у ACE выше медианная пропускная
+способность в 14. Для 14 пар с Asio на io_uring таких результатов 7.
+Диапазоны пересекаются в двух строках каждой серии. У ACE p99 отдельного
+чтения 4 КиБ с глубиной 1 составил 1 098 мкс против 9–10 мкс у Asio. При
+глубине 16 p99 составил 31–34 мкс против 29 мкс у epoll с worker и 141 мкс
+у Asio с io_uring. В сериях TCP с двумя буферами отдельно проверяли
+завершение партии после последнего ответа. При переходе с 1 024 запросов
+на 8 192 задержка завершения ACE осталась около 41 мс.
+
+Контрольный запуск `meson test --benchmark --no-rebuild -C build-bench -j1`
+прошёл для всех 8 целей и 245 конфигураций без ошибок и пропусков. Его время
+не использовано в сравнении. Вариант Asio с io_uring запускается явно.

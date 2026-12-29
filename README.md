@@ -812,22 +812,27 @@ not correctness tests and should be compared across repeated runs in the same
 environment.
 
 With `-Dbenchmarks=true`, Meson also registers `ace_pairs` (portable workloads),
-`ace_probes` (isolated operations, warmed handoffs and timer lateness) and
-`ace_timers` (up to 1,048,576 waits, cancellation and remote submissions).
+`ace_probes` (isolated operations, warmed handoffs and timer lateness),
+`ace_timers` (up to 1,048,576 waits, cancellation and remote submissions)
+and `ace_workloads` (persistent TCP, cached file reads, pipelines, fan-out,
+serialized updates and deadlines). The workload report includes throughput
+and individual operation latency at p50, p95 and p99.
 All ACE targets build without Boost. To run the same workloads against
 Boost.Asio, install Boost headers with C++20 coroutine and experimental
-channel support, then run
+channel and awaitable operator support, then run
 
 ```bash
 meson setup build-compare -Dbenchmarks=true -Dasio_benchmarks=true
-meson compile -C build-compare ace_pairs asio_pairs ace_timers asio_timers
+meson compile -C build-compare ace_pairs asio_pairs ace_timers asio_timers ace_workloads asio_workloads
+python3 benchmarks/compare.py --ace build-compare/ace_workloads --asio build-compare/asio_workloads --out /tmp/ace-workloads
 python3 benchmarks/compare.py --ace build-compare/ace_pairs --asio build-compare/asio_pairs --out /tmp/ace-comparison
 python3 benchmarks/compare.py --ace build-compare/ace_timers --asio build-compare/asio_timers --out /tmp/ace-timers
 ```
 
-Local pipe and socket workloads require working Linux `io_uring` for ACE.
-The [workload guide](benchmarks/README.md) describes the separate Asio
-`io_uring` target, the measurement boundaries and the capability matrix.
+ACE file, pipe and socket workloads require working Linux `io_uring`.
+TCP workloads use IPv4 loopback. The default Asio file adapter runs
+POSIX `pread` on a dedicated pool thread. The [workload guide](benchmarks/README.md)
+also covers native Asio `io_uring`, the measurement boundaries and the capability matrix.
 
 ## API Documentation
 

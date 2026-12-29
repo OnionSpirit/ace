@@ -16,6 +16,9 @@ import sys
 import uuid
 
 SCALE_NS = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
+APPLICATIONS = {"bm_pair_" + key for key in
+                ("rpc", "rpc_scatter", "rpc_file", "pipeline", "fanout", "transaction", "deadline", "file_read")}
+PERCENTILES = ("p50_us", "p95_us", "p99_us")
 TIMER_METRICS = {
     "batch": ("mean_late_ns", "max_late_ns"),
     "spread": ("mean_late_ns", "max_late_ns"),
@@ -35,6 +38,22 @@ def timer_kind(name):
     if not match:
         raise ValueError(f"{name}: invalid timer population name")
     return match.group(1), int(match.group(2))
+
+
+def request_metrics(row, name, batch):
+    """Require one timed observation per completed logical request."""
+    iterations, requests = row.get("iterations"), row.get("requests")
+    if (type(iterations) is not int or iterations <= 0 or type(requests) not in (int, float)
+            or requests != iterations * batch):
+        raise ValueError(f"{name}: request count differs from measured work")
+    values = {}
+    previous = 0
+    for metric in PERCENTILES:
+        value = row.get(metric)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < previous:
+            raise ValueError(f"{name}: missing, invalid or unordered {metric}")
+        values[metric] = previous = value
+    return values
 
 
 def observations(document, repetitions):
@@ -60,6 +79,8 @@ def observations(document, repetitions):
             raise ValueError(f"{name}: invalid batch counter")
         timer = timer_kind(name)
         metrics = {}
+        if name.split("/", 1)[0] in APPLICATIONS:
+            metrics = request_metrics(row, name, batch)
         if timer:
             kind, population = timer
             if batch != population:
@@ -137,7 +158,7 @@ def combine(runs, repetitions, rounds):
 def report(data):
     """Format all raw repetition observations, normalized to one logical operation."""
     lines = ["# ACE / Boost.Asio comparison", "",
-             "Values are median [min..max] over all process repetitions, in ns.",
+             "Values are median [min..max] over process repetitions. Batch times are in ns.",
              "Batch = one Google Benchmark iteration. An op is one logical workload operation.",
              "Concurrent timers are reported only as a batch. Dividing by their count would hide the wait.",
              "Ratio = Asio median / ACE median (>1 means ACE has lower elapsed time).", "",
@@ -156,10 +177,25 @@ def report(data):
         timer = name.split("/", 1)[0] in {
             "bm_pair_timer", "bm_pair_timer_batch", "bm_pair_timer_spread", "bm_pair_timer_post"
         }
-        per_op = "— | —" if timer else f"{cell(ace, batch)} | {cell(asio, batch)}"
+        overlapping = timer or "p99_us" in group["metrics"]
+        per_op = "— | —" if overlapping else f"{cell(ace, batch)} | {cell(asio, batch)}"
         lines.append(f"| {escaped} | {batch} | {len(ace)} | {cell(ace)} | {cell(asio)} | {per_op} | {ratio:.3f} |")
     if not data:
         raise ValueError("Empty report")
+    apps = [(name, g) for name, g in ordered if "p99_us" in g["metrics"]]
+    if apps:
+        lines += ["", "## Application throughput and latency", "",
+                  "Each repetition reports its own request percentiles in microseconds. "
+                  "The table summarizes those percentiles across repetitions. "
+                  "Rates use completed logical operations per wall-clock second, including batch overhead. "
+                  "Overlapping requests have separate latency measurements.", "",
+                  "| Benchmark | Runtime | Operations/s | p50 µs | p95 µs | p99 µs |",
+                  "|---|---|---:|---:|---:|---:|"]
+        for name, group in apps:
+            for side in ("ACE", "Asio"):
+                rates = [1e9 * group["batch"] / elapsed for elapsed in group[side]]
+                values = [cell(group["metrics"][key][side]) for key in PERCENTILES]
+                lines.append(f"| {name} | {side} | {cell(rates)} | " + " | ".join(values) + " |")
     def metrics_table(keys, title, description, columns):
         first, second = keys
         rows = [(name, group["metrics"]) for name, group in ordered if first in group.get("metrics", {})]

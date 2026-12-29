@@ -28,6 +28,36 @@ def timer_document(kind="batch", count=8192):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_request_latency_and_throughput_have_different_units(self):
+        data = document(batch=8, name="bm_pair_rpc/1/64/real_time")
+        for i, row in enumerate(data["benchmarks"]):
+            row.update(iterations=10, requests=80, p50_us=1 + i, p95_us=3, p99_us=4 + i)
+        values = compare.observations(data, 2)
+        merged = compare.combine({s: [values, values] for s in ("ACE", "Asio")}, 2, 1)
+        report = compare.report(merged)
+        self.assertIn("p99", report)
+        self.assertIn("Operations/s", report)
+        self.assertIn("4.500 [4.000..5.000]", report)
+        # Median throughput is computed per repetition from wall time, not from latency.
+        self.assertIn("91666666.667", report)
+        self.assertIn("| — | — | 1.000 |", report)
+
+    def test_application_latency_requires_complete_ordered_samples(self):
+        for case in ("rpc", "rpc_file", "rpc_scatter", "pipeline", "fanout", "transaction", "deadline", "file_read"):
+            data = document(batch=8, name=f"bm_pair_{case}/1/real_time")
+            for row in data["benchmarks"]:
+                row.update(iterations=10, requests=80, p50_us=1, p95_us=3, p99_us=4)
+            for key, bad in (("p50_us", -1), ("p95_us", None), ("p99_us", 2),
+                             ("p95_us", True), ("p99_us", float("inf")), ("p50_us", 3.1),
+                             ("iterations", 0), ("requests", 79), ("requests", 81)):
+                broken = copy.deepcopy(data)
+                if bad is None:
+                    del broken["benchmarks"][0][key]
+                else:
+                    broken["benchmarks"][0][key] = bad
+                with self.subTest(case=case, key=key, bad=bad), self.assertRaises(ValueError):
+                    compare.observations(broken, 2)
+
     def test_normalization_and_aggregate_exclusion(self):
         data = document(unit="us")
         data["benchmarks"].append({"name": "aggregate", "run_type": "aggregate"})

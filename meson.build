@@ -119,6 +119,7 @@ if tests_enabled
         'tests/spawn_fixture.cpp',
         'tests/testing_toolkit_fixture.cpp',
         'tests/timer_fixture.cpp',
+        'tests/workload_fixture.cpp',
         'tests/yield_fixture.cpp',
     )
     test_sources = test_fixture_sources + files(
@@ -476,9 +477,12 @@ if benchmarks_enabled
                             'benchmarks/echo_ace.cpp'), [ace_dep]],
         ['ace_probes', files('benchmarks/probes.cpp'), [ace_dep]],
         ['ace_timers', files('benchmarks/timers_ace.cpp'), [ace_dep]],
+        ['ace_workloads', files('benchmarks/io_ace.cpp',
+                                'benchmarks/flow_ace.cpp', 'benchmarks/transactions_ace.cpp'), [ace_dep]],
     ]
     if get_option('asio_benchmarks')
-        foreach header : ['boost/asio.hpp', 'boost/asio/experimental/channel.hpp']
+        foreach header : ['boost/asio.hpp', 'boost/asio/experimental/channel.hpp',
+                          'boost/asio/experimental/awaitable_operators.hpp']
             if not compiler.has_header(header)
                 error('The optional Asio benchmarks require ' + header)
             endif
@@ -487,11 +491,24 @@ if benchmarks_enabled
                              'benchmarks/echo_asio.cpp')
         workloads += [['asio_pairs', asio_sources, []]]
         workloads += [['asio_timers', files('benchmarks/timers_asio.cpp'), []]]
+        asio_io = files('benchmarks/io_asio.cpp')
+        workloads += [['asio_workloads', asio_io + files('benchmarks/flow_asio.cpp',
+                                                        'benchmarks/transactions_asio.cpp'), []]]
         # Optional second Linux backend, using exactly the same Asio source.
         # Keep the normal build independent of io_uring support in Boost headers.
         executable(
             'asio_uring_pairs',
             sources: asio_sources + files('benchmarks/main.cpp'),
+            cpp_args: benchmark_compile_args + ['-DBOOST_ASIO_HAS_IO_URING', '-DBOOST_ASIO_DISABLE_EPOLL'],
+            dependencies: [benchmark_dep, threads, liburing],
+            override_options: ['debug=false', 'optimization=3', 'b_ndebug=true'],
+            build_by_default: false,
+        )
+        # Only RPC and file reads need a second backend. The remaining
+        # application workloads use the same executor and channel APIs.
+        executable(
+            'asio_uring_workloads',
+            sources: asio_io + files('benchmarks/main.cpp'),
             cpp_args: benchmark_compile_args + ['-DBOOST_ASIO_HAS_IO_URING', '-DBOOST_ASIO_DISABLE_EPOLL'],
             dependencies: [benchmark_dep, threads, liburing],
             override_options: ['debug=false', 'optimization=3', 'b_ndebug=true'],
@@ -508,7 +525,7 @@ if benchmarks_enabled
         )
         benchmark(workload[0], target,
             # Leave room for cold allocation and warmup of the million-timer batches.
-            timeout: workload[0].endswith('_timers') ? 180 : 30,
+            timeout: workload[0].endswith('_timers') or workload[0].endswith('_workloads') ? 180 : 30,
             args: ['--benchmark_min_time=0.1s', '--benchmark_color=false'])
     endforeach
 endif

@@ -18,7 +18,9 @@
 #include <unistd.h>
 
 #include <ace/ace.h>
+#include <ace/io.h>
 #include <ace/futures/timeout.h>
+#include "kernel_ring_fixture.h"
 
 namespace {
 using namespace std::chrono_literals;
@@ -40,6 +42,7 @@ struct observations {
 };
 
 observations* active = nullptr; ///< Borrowed until the run drains and every helper has joined.
+int pending = -1; ///< Index of the synthetic read whose completion the sleep wrapper controls.
 
 /** @brief Stop immediately with the case name so a failed contract remains useful outside GTest. */
 void require(bool condition, const char* message) {
@@ -53,6 +56,32 @@ ace::task delivery() {
     require(not active->delivered, "external task delivered twice");
     active->delivered = true;
     co_return;
+}
+
+/// @brief Reissue a read in the completion round so only the kernel service remains runnable.
+ace::task consecutive_reads() {
+    char byte{};
+    for (int i = 0; i != 2; ++i) {
+        const auto result = co_await ace::io::read_query(42, &byte, 1, i);
+        require(result == 1, "read did not receive its completion");
+    }
+    active->completed = true;
+}
+
+/// @brief A real completion must interrupt the sequence of idle polls even at queue depth one.
+void check_read_backoff() {
+    observations result{scenario::normal, "consecutive reads"};
+    active = &result;
+    ace::cfg::g_config._runners_amount = 1;
+    require(ace::reload(), "single-runner configuration rejected");
+    ace::reset_signal();
+    kernel_ring_fixture ring;
+    pending = 0;
+    ace::schedule(consecutive_reads());
+    ace::run();
+    require(pending == 2 and result.completed and ace::empty(), "read chain did not drain");
+    pending = -1;
+    active = nullptr;
 }
 
 /// @brief Finish publication before returning to the controlled wait-registration window.
@@ -116,6 +145,20 @@ void check(scenario mode, const char* name) {
 extern "C" int __real_timerfd_create(int, int);
 extern "C" int __real_timerfd_settime(int, int, const itimerspec*, itimerspec*);
 extern "C" int __real_ppoll(pollfd*, nfds_t, const timespec*, const sigset_t*);
+extern "C" int __real_nanosleep(const timespec*, timespec*);
+
+/// @brief Complete the first read at maximum idle delay and inspect the next delay without sleeping.
+extern "C" int __wrap_nanosleep(const timespec* delay, timespec* remaining) {
+    if (pending < 0) return __real_nanosleep(delay, remaining);
+    if (pending == 0 and delay->tv_nsec < 1024000) return 0;
+    require(pending < 2, "sleep after final completion");
+    require(delay->tv_nsec == (pending == 0 ? 1024000 : 1000), "idle delay carried across a completed read");
+    const auto request = kernel_ring_fixture::submitted(pending++);
+    require(request.opcode == IORING_OP_READ, "expected a pending read");
+    kernel_ring_fixture::consume();
+    kernel_ring_fixture::complete(request, 1);
+    return 0;
+}
 
 /// @brief Force descriptor exhaustion while leaving the dispatcher's sleep fallback available.
 extern "C" int __wrap_timerfd_create(int clock, int flags) {
@@ -176,6 +219,7 @@ extern "C" int __wrap_ppoll(pollfd* events, nfds_t count, const timespec* limit,
 
 /// @brief Exercise every fallback and both publication windows in independent runner lifetimes.
 int main() {
+    check_read_backoff();
     check(scenario::normal, "normal timed wait");
     check(scenario::create_failure, "timer descriptor exhaustion");
     check(scenario::arm_failure, "timer arming failure");

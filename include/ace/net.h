@@ -744,6 +744,9 @@ namespace ace::net {
 
         /**
          * @brief Awaitable query for scatter-gather send.
+         * @details A regular send returns once the kernel releases the segments.
+         * With @c MSG_ZEROCOPY the query waits for any separate buffer release
+         * notification before returning the original byte count or error.
          */
         struct sendmsg_query : io::query<sendmsg_query> {
 
@@ -756,7 +759,7 @@ namespace ace::net {
              * @brief Borrow scatter-gather payload and message metadata until send completion.
              * @param fd     Socket descriptor.
              * @param msg    Scatter-gather message header.
-             * @param flags  Send flags (default 0).
+             * @param flags  Socket flags. Use @c MSG_ZEROCOPY to opt into zero-copy transmission.
              */
             explicit sendmsg_query(const int fd, msghdr* msg, const int flags = 0)
                 : io_query_t(fd)

@@ -141,6 +141,7 @@ namespace ace::core {
             std::atomic_bool in_round {}; ///< Claim worker admission before checking the gate and until all pulls end.
             bool timer_burst : 1 {}; ///< Owner saw a batch of expirations in this round.
             bool external_backlog : 1 {}; ///< The last external turn left work in both queues.
+            bool io_progress : 1 {}; ///< The owner drained kernel completions during this round.
             int timer = -1; ///< Owner-only monotonic timer, allocated lazily for deadline sleeps.
             static constexpr int idle = -1; ///< No interruptible wait registered.
             static constexpr int waiting = -2; ///< Expected futex word before a coarse wait.
@@ -1069,6 +1070,7 @@ namespace ace::core {
         constexpr int external_turn = 6;
         _waiting.timer_burst = false;
         _waiting.external_backlog = false;
+        _waiting.io_progress = false;
         int i = 0;
         current_runner_ptr = this;
         for (constexpr int yank_limit = 128; i < yank_limit; ++i) {

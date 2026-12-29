@@ -107,6 +107,10 @@ destruction; unsupported signatures are rejected at compile time. Moving a queue
 request preserves typed parameter lifetime. Pointer arguments remain non-owning
 and their pointees must remain valid until the operation completes.
 
+Scatter-gather sends with `send(msghdr*)` or `send(io::buffer&)` use a
+single ordinary `SENDMSG` by default. Keep the header, segments and bytes
+valid until completion. Pass `MSG_ZEROCOPY` to request `SENDMSG_ZC` when
+you can leave the payload in use beyond the peer's receipt of the data.
 For zero-copy sends, keep the observer and any borrowed payload alive and
 the payload unchanged through the release notification. ACE then reports
 the original send result. Handle short writes by sending the remaining bytes.
@@ -792,8 +796,9 @@ ptrace and still runs correctness tests with leak detection disabled; it never
 suppresses non-LSan sanitizer failures.
 
 When the linker supports `--wrap`, Meson includes `timer.wait_contract`.
-It checks wakeup races, descriptor cleanup and system-call failures in a
-separate executable. The wrappers are confined to that test.
+It checks wakeup races, descriptor cleanup, system-call failures and the
+idle delay between consecutive reads in a separate executable. The wrappers
+are confined to that test.
 
 ## Benchmarks
 

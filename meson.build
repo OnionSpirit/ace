@@ -251,6 +251,7 @@ if tests_enabled
         '-Wl,--wrap=timerfd_create',
         '-Wl,--wrap=timerfd_settime',
         '-Wl,--wrap=ppoll',
+        '-Wl,--wrap=nanosleep',
     ]
     if cpp_compiler.has_multi_link_arguments(timer_wrap_args)
         timer_wait_contract = executable(
@@ -258,7 +259,8 @@ if tests_enabled
             'tests/timer_wait_contract.cpp',
             link_args: timer_wrap_args,
             dependencies: [ace_dep, dependency('threads')],
-            override_options: test_sanitizer_options,
+            # The in-memory ring is supplied by the debug-only controller fixture.
+            override_options: ['b_ndebug=false'] + test_sanitizer_options,
         )
         test(
             'timer.wait_contract',

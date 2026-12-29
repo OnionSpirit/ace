@@ -188,7 +188,7 @@ namespace ace::core {
          * @details A lone clock can be interrupted by new work. A private futex
          * avoids programming the kernel timer for intermediate waits. Reserve
          * the precise timer for the final approach to the deadline. Other polling
-         * services retain their normal yield and exponential backoff policy.
+         * services back off only across rounds without I/O completions.
          * A failed kernel timer falls back to the same bounded sleep. Actual
          * wakeup time also depends on operating system scheduling.
          */
@@ -350,6 +350,12 @@ inline void ace::core::dispatcher::polling_backoff(std::uint32_t& rounds, runner
     // between is_polling() and this point without changing the service queue.
     const bool lone_clock = until != clock::time_point::max()
         and local._service_pool.inspect_head()->_next == nullptr;
+    // A continuation can finish one read and submit the next in the same
+    // round. Empty task queues at that point do not imply an idle device.
+    if (local._waiting.io_progress and not lone_clock) {
+        rounds = 0;
+        return;
+    }
     if (not lone_clock and rounds < 16) {
         ++rounds;
         std::this_thread::yield();

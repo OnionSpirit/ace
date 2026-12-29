@@ -5,7 +5,7 @@
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения
 > router_slot и перехода backup на локальный guard. В обычной конфигурации с ASan
-> с поддержкой `--wrap` зарегистрированы 748 проверок ACE, в том числе 737 GTest. Остальные
+> с поддержкой `--wrap` зарегистрированы 749 проверок ACE, в том числе 738 GTest. Остальные
 > проверяют обнаружение тестов, запуск с санитайзерами, анализ бенчмарков,
 > доступность LSan и контракты сборки. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
@@ -1165,7 +1165,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/io_entity_fixture.cpp` | `io_entity_fixture` | 51 |
 | `tests/frame_alignment_fixture.cpp` | `frame_alignment_fixture` | 7 |
 | `tests/io_submission_fixture.cpp` | `io_submission_fixture` | 29 |
-| `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 9 |
+| `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 10 |
 | `tests/io_hanged_fixture.cpp` | `io_hanged_fixture` | 5 |
 | `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 14 |
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
@@ -1183,7 +1183,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 41 файл** | | **737** |
+| **Итого: 41 файл** | | **738** |
 
 Порядок выдачи памяти после смешанной нагрузки проверяется без порога
 по времени. В `runner_fixture.wheel_mixed_expiry_restores_batch_locality`
@@ -1201,21 +1201,23 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 отказ выделения третьего, удержание отсоединённого узла, перенос между
 пулами, хранение у вызывающей стороны и выделение из деструктора.
 
-С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **748 проверок ACE**.
-Помимо 737 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
+С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **749 проверок ACE**.
+Помимо 738 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
 `kernel.storage_contract`, `buffer.conversion_contract`, `discover_tests.unit`,
 `sanitized_test_runner.unit`, `benchmarks.comparison`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`,
 `testing_toolkit.release` и `ace_tests.lsan_capability`. Если под ptrace
 недоступен LSan, последняя проверка получает статус SKIP. В автоматическом
 режиме остальные проверки в таком окружении выполняются с `detect_leaks=0`.
-Профиль TSan содержит 747 проверок. Проверка доступности LSan в него не входит.
+Профиль TSan содержит 748 проверок. Проверка доступности LSan в него не входит.
 Опция `ace_entry=true` добавляет семь проверок запуска приложения.
 
 `timer.wait_contract` собирается при поддержке линкером `--wrap`, иначе в
 каждом профиле на одну проверку меньше. Отдельная программа
 `tests/timer_wait_contract.cpp` перехватывает только свои вызовы
-`timerfd_create`, `timerfd_settime` и `ppoll`. Первые восемь прогонов проверяют
+`timerfd_create`, `timerfd_settime`, `ppoll` и `nanosleep`. Отдельная цепочка
+из двух чтений на тестовом кольце проверяет сброс паузы после первого
+завершения. Восемь сценариев с таймером проверяют
 обычный путь, отказ каждого вызова, `EINTR`, `POLLNVAL` и публикацию до
 регистрации ожидания и после последней проверки нагрузки. Во всех случаях
 таймеры должны отработать без досрочного завершения. При успешном создании
@@ -1342,7 +1344,7 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 python3 discover_tests.py discover tests/*_fixture.cpp
 ```
 
-Команда возвращает 737 уникальных имён GTest. Meson выполняет эту же
+Команда возвращает 738 уникальных имён GTest. Meson выполняет эту же
 команду при setup, регистрирует каждый name отдельным `--gtest_filter`, а
 `ace_tests.discovery_consistency` через `verify` подтверждает совпадение списка
 source declarations с `ace_tests --gtest_list_tests`.
@@ -2625,3 +2627,37 @@ ace_tests --gtest_filter='queue_fixture.full_drain_restores_slab_order:queue_fix
   в каждом из режимов `deadline` привело к ожидаемому отказу от измерения.
   Эти проверки с инъекцией ошибок проводились отдельно от основного набора.
 - Doxygen с выводом в отдельный каталог завершился без предупреждений.
+
+## Ожидание последовательных чтений и отправка сегментов, 2026-12-30
+
+- В `timer.wait_contract` два вызова `read_query` работают на управляемом
+  кольце. Обёртка `nanosleep` выдаёт первый CQE при достижении 1 024 мкс
+  простоя. Следующее чтение начинается в том же раунде. Проверяется
+  запрошенная пауза после новых пустых опросов, без порога на реальное
+  время. На `a26b940` она оставалась 1 024 мкс, после исправления 1 мкс.
+  Использованная libstdc++ реализует `sleep_for` через `nanosleep`.
+  Цель собирается с `b_ndebug=false` для доступа к тестовому кольцу.
+- `kernel_storage_fixture.scatter_send_respects_zero_copy_request`
+  проверяет два iovec, код операции, адрес сообщения, флаг `MSG_NOSIGNAL`,
+  короткую запись через границу сегментов, момент возврата результата
+  и терминальную ошибку `-EPIPE` для обоих режимов. На исходных заголовках
+  при обычной отправке наблюдался `IORING_OP_SENDMSG_ZC` вместо `IORING_OP_SENDMSG`.
+- GCC 16.2.1, ASan, UBSan, LSan, `ace_entry=true`.
+  `meson test -C /tmp/ace-post75/gcc --no-rebuild --suite ace --print-errorlogs -j6`
+  прошёл 756/756. Перемешанный запуск через `sanitized_test_runner.py`
+  с `--gtest_shuffle --gtest_random_seed=3012` прошёл 738/738.
+  Обе регрессии прошли ещё по пять отдельных запусков на GCC.
+  На Clang 23.1.7 с санитайзерами `timer.wait_contract` прошёл 5/5.
+  `python3 -B benchmarks/test_compare.py` прошёл 15/15.
+- Дополнительная проверка с одним потоком исполнения на раннер и привязкой
+  всего процесса к CPU 2,3 прошла пять раз для 1, 2 и 8 раннеров.
+  Каждый раннер одновременно выполнял 2 048 последовательных чтений
+  по 4 КиБ и 12 ожиданий по 1 мс. Всего проверены 112 640 чтений и
+  660 таймеров без раннего срабатывания. На каждом раннере таймер успевал
+  сработать во время обработки цепочки чтений.
+- В диагностической сборке с явным `MSG_ZEROCOPY` все четыре конфигурации
+  TCP с двумя сегментами прошли по два повтора. В release-сборке Clang
+  с `--benchmark_min_time=1x --benchmark_repetitions=2` прошли 22
+  конфигурации ACE, 22 Asio и 14 Asio с io_uring. JSON повторно
+  проверены анализатором `compare.observations`.
+- Doxygen с отдельным каталогом вывода завершился без предупреждений.

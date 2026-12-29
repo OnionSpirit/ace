@@ -268,6 +268,35 @@ TEST_F(kernel_storage_fixture, saturated_real_ring_cancels_without_external_even
 }
 
 namespace {
+ace::task controlled_scatter(bool zero_copy, int result) {
+    completion_observer operation;
+    char header[2]{}, body[5]{};
+    iovec segments[]{{header, sizeof(header)}, {body, sizeof(body)}};
+    msghdr message{};
+    message.msg_iov = segments;
+    message.msg_iovlen = 2;
+    const int flags = MSG_NOSIGNAL | (zero_copy ? MSG_ZEROCOPY : 0);
+    EXPECT_TRUE(controller::sendmsg(&operation, 42, &message, flags));
+    const auto request = kernel_ring_fixture::submitted(0);
+    EXPECT_EQ(zero_copy ? IORING_OP_SENDMSG_ZC : IORING_OP_SENDMSG, request.opcode);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(&message), request.addr);
+    EXPECT_NE(0u, request.msg_flags & MSG_NOSIGNAL);
+    kernel_ring_fixture::consume();
+    // A short write crosses the header boundary. Only an explicit zero-copy
+    // request must wait for the notification before the caller can retry.
+    const bool notify = zero_copy and result >= 0;
+    kernel_ring_fixture::complete(request, result, notify ? IORING_CQE_F_MORE : 0);
+    if (notify) {
+        EXPECT_TRUE(controller::inspect().ping());
+        EXPECT_EQ(0, operation.calls);
+        kernel_ring_fixture::complete(request, 0, IORING_CQE_F_NOTIF);
+    }
+    EXPECT_FALSE(controller::inspect().ping());
+    EXPECT_EQ(1, operation.calls);
+    EXPECT_EQ(result, operation.result);
+    co_return;
+}
+
 ace::task controlled_zero_copy(int notification_result, bool cancel_between, bool fail_immediately) {
     completion_observer operation, cancellation;
     std::array<char, 7> bytes{};
@@ -300,6 +329,19 @@ ace::task controlled_zero_copy(int notification_result, bool cancel_between, boo
     EXPECT_EQ(7, operation.result);
     co_return;
 }
+}
+
+// Ordinary scatter sends complete on the send CQE. Explicit zero-copy still protects both segments.
+TEST_F(kernel_storage_fixture, scatter_send_respects_zero_copy_request) {
+    for (bool zero_copy : {false, true}) {
+        // A terminal error has no release notification even for a zero-copy request.
+        for (int result : {3, -EPIPE}) {
+            kernel_ring_fixture ring;
+            ace::schedule(controlled_scatter(zero_copy, result));
+            ace::run();
+            EXPECT_TRUE(ace::empty());
+        }
+    }
 }
 
 // Verifies zero-copy notification payloads cannot replace the original sent byte count.

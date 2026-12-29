@@ -39,6 +39,7 @@
 #include <type_traits>
 #include <utility>
 #include <liburing.h>
+#include <sys/socket.h>
 
 #include "ace/core/tools/testing_toolkit.h"
 #include "ace/core/arena.h"
@@ -374,16 +375,20 @@ namespace ace::services {
 
         /**
          * @brief Send discontiguous buffers without assembling a contiguous payload.
-         * Allows sending data from multiple non-contiguous buffers (iovec)
-         * in a single syscall, avoiding extra copy for composite headers.
+         * Ordinary sends release the borrowed segments at send completion.
+         * Request @c MSG_ZEROCOPY explicitly to retain them through the kernel
+         * release notification, which may arrive well after the peer reads the data.
          * The deprecated buffer-index overload targets pre-registered buffers.
          * @param observer CQE completion handler
          * @param fd socket file descriptor
          * @param msg pointer to msghdr with iovec array
-         * @param flags send flags (MSG_ZEROCOPY etc.)
+         * @param flags Socket flags, including optional @c MSG_ZEROCOPY.
+         * @return True if accepted. On rejection no completion is delivered.
          */
         static bool sendmsg(kernel_observer* observer, const int fd, const msghdr* msg, const int flags) {
-            return submit(io_uring_prep_sendmsg_zc, observer, fd, msg, flags);
+            if ((flags & MSG_ZEROCOPY) != 0)
+                return submit(io_uring_prep_sendmsg_zc, observer, fd, msg, flags);
+            return submit(io_uring_prep_sendmsg, observer, fd, msg, flags);
         }
 
         [[deprecated("Not supported in liburing yet, may occur shitty bugs")]]
@@ -651,6 +656,11 @@ ping() {
     // liburing fills the returned number of entries; unused slots are never read.
     io_uring_cqe* cqe_s[max_entries];
     const auto cqe_count = io_uring_peek_batch_cqe(&_ring, cqe_s, max_entries);
+    if (cqe_count != 0) {
+        // A later empty poll in this round must not erase the earlier completion.
+        if (auto* owner = core::runner::get().as<core::runner>())
+            owner->_waiting.io_progress = true;
+    }
     for (unsigned i = 0; i < cqe_count; ++i) {
         const auto cqe = cqe_s[i];
         const auto observer = static_cast<kernel_observer*>(io_uring_cqe_get_data(cqe));

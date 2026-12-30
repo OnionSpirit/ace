@@ -2,9 +2,11 @@
 #include <ace/services/kernelic.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <climits>
 #include <cstdlib>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -149,6 +151,116 @@ TEST_F(kernel_storage_fixture, queued_parameters_destroy_all_typed_instances) {
 }
 
 #include "kernel_ring_fixture.h"
+namespace {
+struct ring_setup {
+    static inline thread_local unsigned attempts;
+    static inline thread_local int failure;
+    static inline thread_local int fallback;
+
+    static int initialize(unsigned entries, io_uring* ring, io_uring_params* params) {
+        ++attempts;
+        EXPECT_EQ(controller::max_entries, entries);
+        if (attempts == 1) {
+            EXPECT_EQ(unsigned(IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG), params->flags);
+            if (failure != 0) {
+                // A failed setup may already have populated output fields.
+                params->sq_entries = 17;
+                ring->flags = 42;
+                return failure;
+            }
+        } else {
+            EXPECT_EQ(2u, attempts);
+            EXPECT_EQ(0u, params->flags);
+            EXPECT_EQ(0u, params->sq_entries);
+            EXPECT_EQ(0u, ring->flags);
+            if (fallback != 0) return fallback;
+        }
+        return kernel_ring_fixture::initialize(entries, ring, params);
+    }
+
+    explicit ring_setup(int first = 0, int second = 0) {
+        attempts = 0;
+        failure = first;
+        fallback = second;
+        controller::set_queue_init_for_testing(initialize);
+    }
+    ~ring_setup() {
+        controller::set_queue_init_for_testing(nullptr);
+        kernel_ring_fixture::active = nullptr;
+    }
+};
+}
+
+// Cooperative completion processing needs a task-work signal for nonblocking CQ polling.
+TEST_F(kernel_storage_fixture, cooperative_ring_uses_taskrun_signal) {
+    ring_setup setup;
+    EXPECT_TRUE(controller::available());
+    EXPECT_EQ(0, controller::initialization_error());
+    EXPECT_EQ(1u, setup.attempts);
+}
+
+// Older kernels reject unknown flags. Retry once with clean input and cache the result.
+TEST_F(kernel_storage_fixture, cooperative_ring_retries_unsupported_flags) {
+    ring_setup setup(-EINVAL);
+    EXPECT_TRUE(controller::available());
+    EXPECT_EQ(0, controller::initialization_error());
+    EXPECT_EQ(2u, setup.attempts);
+}
+
+// A policy refusal is final, and a failed fallback must expose its own errno.
+TEST_F(kernel_storage_fixture, cooperative_ring_preserves_setup_errors) {
+    {
+        ring_setup setup(-EPERM);
+        EXPECT_FALSE(controller::available());
+        EXPECT_EQ(-EPERM, controller::initialization_error());
+        EXPECT_EQ(1u, setup.attempts);
+    }
+    ring_setup setup(-EINVAL, -EMFILE);
+    EXPECT_FALSE(controller::available());
+    EXPECT_EQ(-EMFILE, controller::initialization_error());
+    EXPECT_EQ(2u, setup.attempts);
+}
+
+namespace {
+ace::task delayed_pipe_read(int reader, int writer, char& byte, completion_observer& read) {
+    std::atomic<bool> submitted{false}, sent{false};
+    std::thread sender([writer, &submitted, &sent] {
+        while (not submitted.load()) std::this_thread::yield();
+        EXPECT_EQ(1, ::write(writer, "x", 1));
+        EXPECT_EQ(0, ::close(writer));
+        sent.store(true);
+    });
+    EXPECT_TRUE(controller::read(&read, reader, &byte, 1, std::uint64_t(-1)));
+    EXPECT_TRUE(controller::inspect().ping());
+    EXPECT_EQ(0, read.calls);
+    submitted.store(true);
+    // Joining or sleeping here could run cooperative task work on syscall
+    // return, hiding a CQ probe that failed to notice the task-work flag.
+    while (not sent.load()) {}
+    for (unsigned attempt = 0; attempt < 10000 and read.calls == 0; ++attempt)
+        (void)controller::inspect().ping();
+    EXPECT_EQ(1, read.calls);
+    sender.join();
+    co_return;
+}
+}
+
+// Delayed input from another thread must resume a reader even with an empty SQ.
+TEST_F(kernel_storage_fixture, delayed_read_completes_without_new_submissions) {
+    ASSERT_TRUE(controller::available());
+    int descriptors[2];
+    ASSERT_EQ(0, ::pipe(descriptors));
+    completion_observer read;
+    char byte{};
+    ace::schedule(delayed_pipe_read(descriptors[0], descriptors[1], byte, read));
+    ace::run();
+    EXPECT_EQ(0, ::close(descriptors[0]));
+    EXPECT_TRUE(ace::empty());
+    EXPECT_EQ(1, read.calls);
+    EXPECT_EQ(1, read.result);
+    EXPECT_EQ('x', byte);
+}
+
 namespace {
 ace::task controlled_deferred(kernel_ring_fixture&, bool cancel) {
     std::array<completion_observer, kernel_ring_fixture::capacity> original;

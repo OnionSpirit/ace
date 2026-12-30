@@ -79,8 +79,8 @@ of task queues, runners and slab nodes have changed.
 
 Each runner owns a thread-local `io_uring` controller. Check it before relying
 on I/O in an environment that may deny `io_uring` (for example, a sandboxed
-container). When called from a runner, the status check keeps the controller's
-polling service on that same runner/thread:
+container). The check initializes the ring on the calling thread without
+starting its polling service.
 
 ```cpp
 if (not ace::services::kernel_controller::available()) {
@@ -88,6 +88,12 @@ if (not ace::services::kernel_controller::available()) {
     // error is the negative errno returned by io_uring_queue_init_params().
 }
 ```
+
+ACE requests cooperative completion processing so the runner can handle pending
+work when it submits the next batch. A task-work signal also lets the runner
+make progress when it has nothing to submit. If setup returns `-EINVAL`, ACE
+retries once with the default ring flags for older kernels. All other setup
+errors are final. The status check reports the result of the last attempt.
 
 If initialization fails, ACE never accesses the uninitialized ring. Awaited I/O
 queries complete immediately with that same negative error; direct controller

@@ -152,7 +152,13 @@ namespace ace::services {
         static thread_local std::size_t _queries;         ///< Accepted operations awaiting terminal completion.
         static thread_local core::tools::queue<kernel_entity> _local_completions; ///< Locally canceled deferred operations.
 
-        /// @brief Initializes this thread's ring once and records its result.
+        /**
+         * @brief Let the submitting thread process pending completions on kernel entry.
+         *
+         * TASKRUN_FLAG lets liburing's nonblocking CQ probe notice outstanding work
+         * even when no new submissions arrive. Retry without the optional flags on
+         * EINVAL for older kernels and cache the final setup result for this thread.
+         */
         static void initialize() noexcept;
 
         /// @brief Create the calling thread's ring before accepting I/O.
@@ -564,15 +570,18 @@ ACE_SERVICES_KERNEL_CONTROLLER_MEMBER(void)
 initialize() noexcept {
     if (_init_attempted) return;
     _init_attempted = true;
-    memset(&_ring_params, 0, sizeof(_ring_params));
-    memset(&_ring, 0, sizeof(_ring));
-    const int result = []<typename toolkit_t = kernel_controller_testing::debug_tools> {
+    const auto setup = []<typename toolkit_t = kernel_controller_testing::debug_tools>(unsigned flags) {
+        memset(&_ring_params, 0, sizeof(_ring_params));
+        memset(&_ring, 0, sizeof(_ring));
+        _ring_params.flags = flags;
         if constexpr (is_debug)
             return toolkit_t::_ring_init_cb(max_entries, &_ring, &_ring_params);
         else
             return io_uring_queue_init_params(max_entries, &_ring, &_ring_params);
-    }();
-    _init_error = result == 0 ? 0 : result;
+    };
+    _init_error = setup(IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG);
+    if (_init_error == -EINVAL)
+        _init_error = setup(0);
 }
 
 ACE_SERVICES_KERNEL_CONTROLLER_MEMBER()
@@ -650,8 +659,14 @@ ping() {
         kernel_entity::_kernelic_entity_mempool.free(&node);
     }
 
-    if (io_uring_sq_ready(&_ring) != 0)
-        io_uring_submit(&_ring);
+    if (const unsigned ready = io_uring_sq_ready(&_ring); ready != 0) {
+        // When every request is still in the SQ there is no older work to flush.
+        // Otherwise let this kernel entry also process pending task work without waiting.
+        if (_queries == ready)
+            io_uring_submit(&_ring);
+        else
+            io_uring_submit_and_get_events(&_ring);
+    }
 
     // liburing fills the returned number of entries; unused slots are never read.
     io_uring_cqe* cqe_s[max_entries];

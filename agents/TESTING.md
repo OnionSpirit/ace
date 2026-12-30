@@ -5,7 +5,7 @@
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения
 > router_slot и перехода backup на локальный guard. В обычной конфигурации с ASan
-> с поддержкой `--wrap` зарегистрированы 749 проверок ACE, в том числе 738 GTest. Остальные
+> с поддержкой `--wrap` зарегистрированы 753 проверки ACE, в том числе 742 GTest. Остальные
 > проверяют обнаружение тестов, запуск с санитайзерами, анализ бенчмарков,
 > доступность LSan и контракты сборки. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
@@ -1165,7 +1165,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/io_entity_fixture.cpp` | `io_entity_fixture` | 51 |
 | `tests/frame_alignment_fixture.cpp` | `frame_alignment_fixture` | 7 |
 | `tests/io_submission_fixture.cpp` | `io_submission_fixture` | 29 |
-| `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 10 |
+| `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 14 |
 | `tests/io_hanged_fixture.cpp` | `io_hanged_fixture` | 5 |
 | `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 14 |
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
@@ -1183,7 +1183,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 41 файл** | | **738** |
+| **Итого: 41 файл** | | **742** |
 
 Порядок выдачи памяти после смешанной нагрузки проверяется без порога
 по времени. В `runner_fixture.wheel_mixed_expiry_restores_batch_locality`
@@ -1201,15 +1201,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 отказ выделения третьего, удержание отсоединённого узла, перенос между
 пулами, хранение у вызывающей стороны и выделение из деструктора.
 
-С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **749 проверок ACE**.
-Помимо 738 GTest в набор входят `router.size_contract`, `timer.wait_contract`,
+С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **753 проверки ACE**.
+В дополнение к 742 тестам Google Test в набор входят `router.size_contract`, `timer.wait_contract`,
 `kernel.storage_contract`, `buffer.conversion_contract`, `discover_tests.unit`,
 `sanitized_test_runner.unit`, `benchmarks.comparison`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`,
 `testing_toolkit.release` и `ace_tests.lsan_capability`. Если под ptrace
 недоступен LSan, последняя проверка получает статус SKIP. В автоматическом
 режиме остальные проверки в таком окружении выполняются с `detect_leaks=0`.
-Профиль TSan содержит 748 проверок. Проверка доступности LSan в него не входит.
+Профиль TSan содержит 752 проверки. Проверка доступности LSan в него не входит.
 Опция `ace_entry=true` добавляет семь проверок запуска приложения.
 
 `timer.wait_contract` собирается при поддержке линкером `--wrap`, иначе в
@@ -1344,7 +1344,7 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 python3 discover_tests.py discover tests/*_fixture.cpp
 ```
 
-Команда возвращает 738 уникальных имён GTest. Meson выполняет эту же
+Команда возвращает 742 уникальных имени GTest. Meson выполняет эту же
 команду при setup, регистрирует каждый name отдельным `--gtest_filter`, а
 `ace_tests.discovery_consistency` через `verify` подтверждает совпадение списка
 source declarations с `ace_tests --gtest_list_tests`.
@@ -2661,3 +2661,42 @@ ace_tests --gtest_filter='queue_fixture.full_drain_restores_slab_order:queue_fix
   конфигурации ACE, 22 Asio и 14 Asio с io_uring. JSON повторно
   проверены анализатором `compare.observations`.
 - Doxygen с отдельным каталогом вывода завершился без предупреждений.
+
+## 2026-12-30. Обработка завершений при пустой SQ
+
+В `kernel_storage_fixture` добавлены четыре теста. Три проверки
+`cooperative_ring_*` используют debug-инициализатор. Они проверяют
+запрос обоих флагов, очистку структур при повторе после `-EINVAL`,
+сохранение кода второй ошибки и отсутствие повтора при `-EPERM`.
+До изменения инициализатора все три упали на отсутствии флагов.
+После правки прошли 3/3. При выходе fixture восстанавливает стандартный
+инициализатор, как и остальные проверки с `kernel_ring_fixture`.
+Реального старого ядра в этом прогоне не было.
+
+`delayed_read_completes_without_new_submissions` использует настоящий
+pipe. Второй поток пишет только после отправки чтения в ядро. Владелец
+кольца проверяет получение ровно одного результата до `join()`, поскольку
+ожидание потока само может выполнить отложенную работу при выходе
+из ядра. Новых SQE после чтения нет. Пять отдельных запусков прошли.
+
+- GCC 16.2.1, ASan, UBSan и LSan, `ace_entry=true`.
+  `meson test -C <gcc> --no-rebuild --suite ace --print-errorlogs -j6`
+  прошёл 760/760 без пропусков. Прогон, начатый до добавления теста pipe,
+  выявил несовпадение списка тестов и бинарника. Итоговый прогон выполнен
+  после пересборки. В одном процессе через `sanitized_test_runner.py`
+  с `--gtest_shuffle --gtest_random_seed=3012` прошли 742/742.
+- `python3 -B discover_tests.py discover tests/*_fixture.cpp` вернул
+  742 имени, `python3 -B benchmarks/test_compare.py` прошёл 15/15.
+  Doxygen не выдал предупреждений.
+- `timer.wait_contract` прошёл по пять раз с GCC и Clang.
+  `scatter_send_respects_zero_copy_request` с GCC прошёл пять раз.
+  В дополнительной проверке на 1, 2 и 8 раннерах каждый раннер
+  прочёл 2 048 блоков по 4 КиБ с проверкой данных и обработал
+  12 таймеров. Выполнено пять серий. В Clang release при двух
+  повторах по одной партии проверены данные 22 конфигураций ACE,
+  22 Asio с epoll и 14 Asio с io_uring.
+- При одновременной сборке `timer_post` отверг партию с отправкой
+  вне окна таймера, хотя Meson вернул успех. Результат отброшен.
+  Последовательный повтор `meson test -C build-bench --benchmark
+  --no-rebuild -j1 --print-errorlogs` без сборки прошёл 8/8.
+  В выводе проверены 245 конфигураций без ошибок и пропусков.

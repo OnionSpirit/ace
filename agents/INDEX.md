@@ -726,9 +726,16 @@ Awaited queries держат coroutine frame до исходного CQE и, п�
 buffers и query objects сохраняют стабильный адрес до completion.
 
 `kernel_controller::available()` создаёт controller текущего потока при первом
-вызове, привязывает polling service к текущему runner и сообщает доступность
-ring; `initialization_error()` возвращает `0` либо точный отрицательный код
-`io_uring_queue_init_params()`. При init failure `submit`
+вызове без запуска polling service. С флагами `IORING_SETUP_COOP_TASKRUN` и
+`IORING_SETUP_TASKRUN_FLAG` раннер может обработать ожидающие завершения
+при отправке SQE. Если все активные запросы ещё находятся в SQ, достаточно
+`io_uring_submit()`. Иначе `io_uring_submit_and_get_events()` обрабатывает
+уже готовую работу без ожидания новых CQE. При пустой SQ сигнал `IORING_SQ_TASKRUN` позволяет
+`io_uring_peek_batch_cqe()` продвинуть отложенную работу без следующей отправки.
+При `-EINVAL` контроллер один раз повторяет инициализацию с чистыми структурами
+и нулевыми флагами для старых ядер. `initialization_error()` возвращает `0` либо
+точный отрицательный код последней попытки `io_uring_queue_init_params()`.
+При init failure `submit`
 возвращает `false`, registration APIs и awaited I/O queries передают этот код,
 `ping()` не касается ring и destructor не вызывает `queue_exit()`. Синхронные
 fire-and-forget file/socket/console writes сообщают ошибку через
@@ -1170,7 +1177,7 @@ yield_fixture.cpp
 Fixture classes и helper coroutine functions объявляются в
 `tests/environment.h`; каждый fixture source содержит относящиеся к нему
 `TEST`/`TEST_F`. Общие fault-injection scopes находятся в
-`tests/allocation_failure.h`. Всего [738 тестов Google Test](TESTING.md#карта-fixture-классов-итоговая).
+`tests/allocation_failure.h`. Всего [742 теста Google Test](TESTING.md#карта-fixture-классов-итоговая).
 Meson регистрирует каждый GTest отдельным процессом с точным `--gtest_filter`.
 
 Помимо source GTests, стандартная конфигурация регистрирует tooling tests:

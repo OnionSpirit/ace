@@ -44,8 +44,9 @@ Automatic `schedule()` uses bounded load-aware sampling, while an explicit
 runner target bypasses balancing. `schedule()` is safe for concurrent external
 producers, including producers that exit before the queued task completes.
 Work submitted while `run()` still has runnable tasks is included in that
-call. Before returning, the dispatcher lets workers finish their current
-rounds and checks for newly arrived work. Tasks submitted after `run()`
+call. A single runner checks its own runnable count directly. With multiple
+runners, the dispatcher lets workers finish their current rounds and checks
+for newly arrived work before returning. Tasks submitted after `run()`
 returns stay queued until the next `run()`. Suspended coroutines are routed
 to a timer, synchronization primitive, another runner, or an I/O service
 and are reattached when they can continue.
@@ -89,11 +90,12 @@ if (not ace::services::kernel_controller::available()) {
 }
 ```
 
-ACE requests cooperative completion processing so the runner can handle pending
-work when it submits the next batch. A task-work signal also lets the runner
-make progress when it has nothing to submit. If setup returns `-EINVAL`, ACE
-retries once with the default ring flags for older kernels. All other setup
-errors are final. The status check reports the result of the last attempt.
+Only the owning thread submits to its ring. ACE requests `IORING_SETUP_SINGLE_ISSUER`
+so the kernel can use that guarantee. Cooperative completion processing lets
+the runner handle pending work on submission or while polling an empty queue.
+On `-EINVAL`, ACE retries without the single-issuer flag. A second `-EINVAL`
+selects the default ring flags for older kernels. Other errors are final.
+The status check reports the result of the last attempt.
 
 If initialization fails, ACE never accesses the uninitialized ring. Awaited I/O
 queries complete immediately with that same negative error; direct controller

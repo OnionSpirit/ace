@@ -155,9 +155,11 @@ namespace ace::services {
         /**
          * @brief Let the submitting thread process pending completions on kernel entry.
          *
-         * TASKRUN_FLAG lets liburing's nonblocking CQ probe notice outstanding work
-         * even when no new submissions arrive. Retry without the optional flags on
-         * EINVAL for older kernels and cache the final setup result for this thread.
+         * Each thread submits only to its own ring, so the kernel can assume a
+         * single issuer even when a coroutine migrates between requests.
+         * TASKRUN_FLAG lets a nonblocking CQ probe notice outstanding work without
+         * new submissions. On EINVAL drop SINGLE_ISSUER first to retain cooperative
+         * completions on older kernels, then try the default flags.
          */
         static void initialize() noexcept;
 
@@ -579,7 +581,10 @@ initialize() noexcept {
         else
             return io_uring_queue_init_params(max_entries, &_ring, &_ring_params);
     };
-    _init_error = setup(IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG);
+    constexpr unsigned cooperative = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+    _init_error = setup(cooperative | IORING_SETUP_SINGLE_ISSUER);
+    if (_init_error == -EINVAL)
+        _init_error = setup(cooperative);
     if (_init_error == -EINVAL)
         _init_error = setup(0);
 }

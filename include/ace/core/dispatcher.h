@@ -222,7 +222,10 @@ namespace ace::core {
 
         /**
          * @brief Bind new runners to the dispatcher and configure their idle waits.
-         * @details Disable active waiting when runners outnumber CPUs allowed
+         * @details Only a pool with multiple runners needs an activity epoch
+         * to detect migration across an idle scan. A single runner still owns
+         * its wake sequence and interrupts timer waits on external publication.
+         * Disable active waiting when runners outnumber CPUs allowed
          * by the calling thread's affinity. If the affinity query fails, keep
          * the default budget. Later affinity changes do not reconfigure workers.
          */
@@ -424,8 +427,10 @@ inline void ace::core::dispatcher::bind_runners() noexcept {
         and _runners.size() > static_cast<std::size_t>(CPU_COUNT(&cpus));
     for (auto& runner : _runners) {
         if (oversubscribed) runner._waiting.spins = 0;
-        runner.bind_activity_epoch(&_activity_epoch);
-        runner._waiting.shared_epoch = true;
+        if (_runners.size() > 1) {
+            runner.bind_activity_epoch(&_activity_epoch);
+            runner._waiting.shared_epoch = true;
+        }
     }
 }
 
@@ -593,7 +598,9 @@ namespace ace {
      * @brief Execute all scheduled tasks — blocks until the queue is empty.
      * @details Launches worker threads for runners 1..N-1, runs runner 0
      * on the calling thread, and polls until all runners report no tasks in a
-     * stable activity snapshot. Wait for previous worker pulls to end so a
+     * stable activity snapshot. With a single runner its acquire load alone
+     * defines that snapshot, since no other runner can transfer a task to it.
+     * Wait for previous worker pulls to end so a
      * submission after return cannot run before the next call. Workers start
      * executing only after all threads have been constructed. A startup
      * exception leaves scheduled tasks untouched, so the caller can retry run().
@@ -608,6 +615,15 @@ namespace ace {
                 expected, true, std::memory_order_acq_rel))
             throw std::logic_error { "ace::run() is already active" };
 
+        std::uint32_t polling_rounds = 0;
+        if (self._runners.size() == 1) {
+            auto& main_runner = self._runners.front();
+            while (not main_runner.quiescent())
+                core::dispatcher::run_round(main_runner, polling_rounds);
+            self._run_active.store(false, std::memory_order_release);
+            return;
+        }
+
         try {
             self.ensure_workers();
         } catch (...) {
@@ -615,9 +631,8 @@ namespace ace {
             throw;
         }
 
-        if (not self._workers.empty()) self.open_rounds();
+        self.open_rounds();
 
-        std::uint32_t polling_rounds = 0;
         while (true) {
             auto& main_runner = self._runners[0];
             if (not main_runner.quiescent()) {
@@ -632,7 +647,7 @@ namespace ace {
                 // if no 0->1 or 1->0 transition occurred during the scan.
                 if (self._activity_epoch.load(std::memory_order_acquire) != observed)
                     continue;
-                if (self._workers.empty() or self.close_rounds(observed)) break;
+                if (self.close_rounds(observed)) break;
                 self.open_rounds();
                 continue;
             }

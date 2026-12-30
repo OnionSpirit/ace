@@ -156,32 +156,32 @@ struct ring_setup {
     static inline thread_local unsigned attempts;
     static inline thread_local int failure;
     static inline thread_local int fallback;
+    static inline thread_local int last;
 
     static int initialize(unsigned entries, io_uring* ring, io_uring_params* params) {
         ++attempts;
         EXPECT_EQ(controller::max_entries, entries);
-        if (attempts == 1) {
-            EXPECT_EQ(unsigned(IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG), params->flags);
-            if (failure != 0) {
-                // A failed setup may already have populated output fields.
-                params->sq_entries = 17;
-                ring->flags = 42;
-                return failure;
-            }
-        } else {
-            EXPECT_EQ(2u, attempts);
-            EXPECT_EQ(0u, params->flags);
-            EXPECT_EQ(0u, params->sq_entries);
-            EXPECT_EQ(0u, ring->flags);
-            if (fallback != 0) return fallback;
+        constexpr unsigned cooperative = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+        EXPECT_LE(attempts, 3u);
+        EXPECT_EQ(attempts == 1 ? cooperative | IORING_SETUP_SINGLE_ISSUER :
+                  attempts == 2 ? cooperative : 0u, params->flags);
+        EXPECT_EQ(0u, params->sq_entries);
+        EXPECT_EQ(0u, ring->flags);
+        const int error = attempts == 1 ? failure : attempts == 2 ? fallback : last;
+        if (error != 0) {
+            // A failed setup may already have populated output fields.
+            params->sq_entries = 17;
+            ring->flags = 42;
+            return error;
         }
         return kernel_ring_fixture::initialize(entries, ring, params);
     }
 
-    explicit ring_setup(int first = 0, int second = 0) {
+    explicit ring_setup(int first = 0, int second = 0, int third = 0) {
         attempts = 0;
         failure = first;
         fallback = second;
+        last = third;
         controller::set_queue_init_for_testing(initialize);
     }
     ~ring_setup() {
@@ -199,12 +199,20 @@ TEST_F(kernel_storage_fixture, cooperative_ring_uses_taskrun_signal) {
     EXPECT_EQ(1u, setup.attempts);
 }
 
-// Older kernels reject unknown flags. Retry once with clean input and cache the result.
-TEST_F(kernel_storage_fixture, cooperative_ring_retries_unsupported_flags) {
+// Kernels predating SINGLE_ISSUER may still support cooperative task work.
+TEST_F(kernel_storage_fixture, cooperative_ring_keeps_supported_flags) {
     ring_setup setup(-EINVAL);
     EXPECT_TRUE(controller::available());
     EXPECT_EQ(0, controller::initialization_error());
     EXPECT_EQ(2u, setup.attempts);
+}
+
+// Kernels without either feature must still get a clean default ring.
+TEST_F(kernel_storage_fixture, cooperative_ring_retries_unsupported_flags) {
+    ring_setup setup(-EINVAL, -EINVAL);
+    EXPECT_TRUE(controller::available());
+    EXPECT_EQ(0, controller::initialization_error());
+    EXPECT_EQ(3u, setup.attempts);
 }
 
 // A policy refusal is final, and a failed fallback must expose its own errno.
@@ -215,10 +223,16 @@ TEST_F(kernel_storage_fixture, cooperative_ring_preserves_setup_errors) {
         EXPECT_EQ(-EPERM, controller::initialization_error());
         EXPECT_EQ(1u, setup.attempts);
     }
-    ring_setup setup(-EINVAL, -EMFILE);
+    {
+        ring_setup setup(-EINVAL, -EMFILE);
+        EXPECT_FALSE(controller::available());
+        EXPECT_EQ(-EMFILE, controller::initialization_error());
+        EXPECT_EQ(2u, setup.attempts);
+    }
+    ring_setup setup(-EINVAL, -EINVAL, -EMFILE);
     EXPECT_FALSE(controller::available());
     EXPECT_EQ(-EMFILE, controller::initialization_error());
-    EXPECT_EQ(2u, setup.attempts);
+    EXPECT_EQ(3u, setup.attempts);
 }
 
 namespace {

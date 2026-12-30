@@ -5,7 +5,7 @@
 > **Статус:** GCC 16 coverage union от 2026-12-22 покрывает **3232/3333 =
 > 96.97%** уникальных исполняемых строк `include/ace/**`. Это замер до изменения
 > router_slot и перехода backup на локальный guard. В обычной конфигурации с ASan
-> с поддержкой `--wrap` зарегистрированы 753 проверки ACE, в том числе 742 GTest. Остальные
+> с поддержкой `--wrap` зарегистрированы 755 проверок ACE, в том числе 744 GTest. Остальные
 > проверяют обнаружение тестов, запуск с санитайзерами, анализ бенчмарков,
 > доступность LSan и контракты сборки. B29/B38/B66/B68
 > regressions проходят; successful-I/O tests всё ещё требуют доступного
@@ -1155,7 +1155,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/cross_mechanic_fixture.cpp` | `cross_mechanic_fixture` | 15 |
 | `tests/cutex_extra_fixture.cpp` | `cutex_extra_fixture` | 23 |
 | `tests/cutex_fixture.cpp` | `cutex_fixture` | 5 |
-| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 30 |
+| `tests/dispatcher_fixture.cpp` | `dispatcher_fixture` | 31 |
 | `tests/fs_fixture.cpp` | `fs_fixture` | 20 |
 | `tests/future_traits_fixture.cpp` | `future_traits_fixture` | 8 |
 | `tests/get_runner_fixture.cpp` | `get_runner_fixture` | 1 |
@@ -1165,7 +1165,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/io_entity_fixture.cpp` | `io_entity_fixture` | 51 |
 | `tests/frame_alignment_fixture.cpp` | `frame_alignment_fixture` | 7 |
 | `tests/io_submission_fixture.cpp` | `io_submission_fixture` | 29 |
-| `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 14 |
+| `tests/kernel_storage_fixture.cpp` | `kernel_storage_fixture` | 15 |
 | `tests/io_hanged_fixture.cpp` | `io_hanged_fixture` | 5 |
 | `tests/omniptr_fixture.cpp` | `omniptr_fixture` | 14 |
 | `tests/promise_traits_fixture.cpp` | `promise_traits_fixture` | 16 |
@@ -1183,7 +1183,7 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 | `tests/nukes_alignment_fixture.cpp` | `nukes_alignment_fixture` | 6 |
 | `tests/nukes_concurrency_fixture.cpp` | `nukes_concurrency_fixture` | 11 |
 | `tests/testing_toolkit_fixture.cpp` | `testing_toolkit_fixture` | 2 |
-| **Итого: 41 файл** | | **742** |
+| **Итого: 41 файл** | | **744** |
 
 Порядок выдачи памяти после смешанной нагрузки проверяется без порога
 по времени. В `runner_fixture.wheel_mixed_expiry_restores_batch_locality`
@@ -1201,15 +1201,15 @@ unexpected names. Дубликаты, malformed declarations и parameterized ma
 отказ выделения третьего, удержание отсоединённого узла, перенос между
 пулами, хранение у вызывающей стороны и выделение из деструктора.
 
-С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **753 проверки ACE**.
-В дополнение к 742 тестам Google Test в набор входят `router.size_contract`, `timer.wait_contract`,
+С ASan, поддержкой `--wrap` и `ace_entry=false` Meson регистрирует **755 проверок ACE**.
+В дополнение к 744 тестам Google Test в набор входят `router.size_contract`, `timer.wait_contract`,
 `kernel.storage_contract`, `buffer.conversion_contract`, `discover_tests.unit`,
 `sanitized_test_runner.unit`, `benchmarks.comparison`,
 `ace_tests.discovery_consistency`, `testing_toolkit.debug`,
 `testing_toolkit.release` и `ace_tests.lsan_capability`. Если под ptrace
 недоступен LSan, последняя проверка получает статус SKIP. В автоматическом
 режиме остальные проверки в таком окружении выполняются с `detect_leaks=0`.
-Профиль TSan содержит 752 проверки. Проверка доступности LSan в него не входит.
+Профиль TSan содержит 754 проверки. Проверка доступности LSan в него не входит.
 Опция `ace_entry=true` добавляет семь проверок запуска приложения.
 
 `timer.wait_contract` собирается при поддержке линкером `--wrap`, иначе в
@@ -1344,7 +1344,7 @@ successful-I/O failures с `-EPERM`; B38 crash не воспроизводитс
 python3 discover_tests.py discover tests/*_fixture.cpp
 ```
 
-Команда возвращает 742 уникальных имени GTest. Meson выполняет эту же
+Команда возвращает 744 уникальных имени GTest. Meson выполняет эту же
 команду при setup, регистрирует каждый name отдельным `--gtest_filter`, а
 `ace_tests.discovery_consistency` через `verify` подтверждает совпадение списка
 source declarations с `ace_tests --gtest_list_tests`.
@@ -2700,3 +2700,43 @@ pipe. Второй поток пишет только после отправк�
   Последовательный повтор `meson test -C build-bench --benchmark
   --no-rebuild -j1 --print-errorlogs` без сборки прошёл 8/8.
   В выводе проверены 245 конфигураций без ошибок и пропусков.
+
+## 2026-12-30. Пустой запуск, пробуждение и режим единственного отправителя
+
+Добавлен `dispatcher_fixture.single_runner_idle_cycles_preserve_external_wakeup`.
+Он проверяет запрет вложенного `run()`, несколько пустых запусков
+с припаркованным читателем, отказ сменить число раннеров и последующую
+публикацию из другого потока. До очередного запуска читатель остаётся
+в очереди, а после двух запусков значение доставлено ровно один раз.
+Затем проверяется переход к двум раннерам. Этот контракт проходил и до
+оптимизации. Её эффект измеряется на `bm_repeated_short_run` и
+`bm_channel_cancel_storm`.
+
+В `kernel_storage_fixture` добавлен `cooperative_ring_keeps_supported_flags`
+и расширены проверки остальных исходов инициализации. До изменения
+`kernelic.h` обе проверки повторной инициализации упали на первом наборе
+флагов. Проверены три варианта успешной инициализации, очистка структур
+и сохранение ошибки на каждой ступени. Отказы старых ядер имитировались
+отладочным инициализатором. Реального прогона на старом ядре не было.
+
+- GCC 16.2.1, ASan, UBSan и LSan, `ace_entry=true`.
+  Диспетчер и три проверки инициализации с `--repeat 3` прошли 12/12.
+  `meson test -C <gcc> --no-rebuild --suite ace --print-errorlogs -j6`
+  прошёл 762/762 без пропусков. В одном процессе через
+  `tests/sanitized_test_runner.py` с `--gtest_shuffle --gtest_random_seed=3012`
+  прошли 744/744.
+- `python3 -B discover_tests.py discover tests/*_fixture.cpp` вернул
+  744 имени. `python3 -B benchmarks/test_compare.py` прошёл 15/15.
+  Doxygen не выдал предупреждений.
+- `timer.wait_contract` прошёл по пять раз с GCC и Clang.
+  `scatter_send_respects_zero_copy_request` прошёл пять раз с GCC.
+  При совместной нагрузке чтением и таймерами на 1, 2 и 8 раннерах
+  выполнено пять серий по 2 048 чтений и 12 таймеров на раннер.
+  На Clang release при двух повторах по одной партии проверены данные
+  22 конфигураций ACE, 22 Asio с epoll и 14 Asio с io_uring.
+- `meson test -C build-bench --benchmark --no-rebuild -j1 --print-errorlogs`
+  прошёл 8/8. В выводе всех целей проверено наличие 245 конфигураций
+  без `ERROR OCCURRED` и `SKIPPED`.
+
+После ревью дополнено пояснение проверок публикации и повторного запуска
+в тесте диспетчера. После пересборки этот тест прошёл ещё 3/3 раза.

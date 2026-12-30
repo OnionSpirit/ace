@@ -92,6 +92,41 @@ TEST_F(dispatcher_fixture, empty_after_run) {
     EXPECT_TRUE(ace::empty());
 }
 
+// An idle single runner must retain a parked reader and drain a later foreign wake exactly once.
+TEST_F(dispatcher_fixture, single_runner_idle_cycles_preserve_external_wakeup) {
+    ace::cfg::g_config._runners_amount = 1;
+    ASSERT_TRUE(ace::reload());
+    ace::bus<int, 1> source;
+    int received = 0;
+    auto consume = [&]() -> ace::task {
+        EXPECT_THROW(ace::run(), std::logic_error);
+        received += co_await source.pull();
+    };
+    ace::schedule(consume());
+    ace::run();
+    ASSERT_TRUE(ace::empty());
+    ace::run();
+    // The parked reader has no runnable load but still pins its runner.
+    ace::cfg::g_config._runners_amount = 2;
+    EXPECT_FALSE(ace::reload());
+    std::thread sender([&] { EXPECT_TRUE(source.push(42)); });
+    sender.join();
+    // Publication queues work without executing the reader on the sender.
+    // A second drain must not redeliver the notification from the first.
+    EXPECT_EQ(0, received);
+    EXPECT_FALSE(ace::empty());
+    ace::run();
+    ace::run();
+    EXPECT_EQ(42, received);
+    ASSERT_TRUE(ace::reload());
+    // Switching back to a worker pool must restore cross-runner idle detection.
+    std::atomic_size_t count{};
+    for (int i = 0; i < 32; ++i) ace::schedule(increment(count));
+    ace::run();
+    EXPECT_EQ(32u, count.load());
+    EXPECT_TRUE(ace::empty());
+}
+
 // Verifies that reload() can increase the configured runner count and still execute work.
 TEST_F(dispatcher_fixture, reload_increase) {
     ace::cfg::g_config._runners_amount = 2;
